@@ -24,6 +24,8 @@
   let wavePhase = $state(0);
   let captionBodyEl = $state<HTMLDivElement | null>(null);
   let userScrolledCaption = $state(false);
+  let lastCaptionMessageId: string | null = null;
+  let smoothCaptionScroll = 0;
 
   function applyHudTheme(theme: ThemeMode): void {
     if (typeof document === 'undefined') return;
@@ -192,16 +194,19 @@
   }
 
   $effect(() => {
-    void hud.agentMessageId;
-    userScrolledCaption = false;
-    if (captionBodyEl) {
-      captionBodyEl.scrollTop = 0;
+    const nextId = hud.phase === 'speaking' ? (hud.agentMessageId ?? null) : null;
+    if (nextId !== lastCaptionMessageId) {
+      lastCaptionMessageId = nextId;
+      userScrolledCaption = false;
+      smoothCaptionScroll = 0;
+      if (captionBodyEl) {
+        captionBodyEl.scrollTop = 0;
+      }
     }
   });
 
   $effect(() => {
     if (hud.phase !== 'speaking') {
-      userScrolledCaption = false;
       return;
     }
     let rafId = 0;
@@ -216,12 +221,9 @@
           const p = Math.max(0, Math.min(1, hud.playbackProgress ?? 0));
           const ratio = p <= 0.12 ? 0 : p >= 0.88 ? 1 : (p - 0.12) / 0.76;
           const target = maxScroll * ratio;
-          const diff = target - el.scrollTop;
-          if (Math.abs(diff) < 0.5) {
-            el.scrollTop = target;
-          } else {
-            el.scrollTop += diff * Math.min(1, dt * 8);
-          }
+          const nextPos = smoothCaptionScroll + (target - smoothCaptionScroll) * Math.min(1, dt * 6);
+          smoothCaptionScroll = Math.max(smoothCaptionScroll, Math.min(maxScroll, nextPos));
+          el.scrollTop = smoothCaptionScroll;
         }
       }
       rafId = window.requestAnimationFrame(step);

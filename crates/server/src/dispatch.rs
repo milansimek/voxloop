@@ -1509,16 +1509,32 @@ fn score_one_session(
         }
     }
 
-    // For multi-word comma/colon direct addresses where at least one token already matched
-    // cleanly without fuzzy (e.g. "Main claw, ..." or "Main antagonity, ..."), allow phonetic
-    // disambiguation against harness/nickname tokens only — never generic words or title tokens.
-    if fuzzy_mode == FuzzyMode::DirectVocative && unique_query.len() >= 2 && matched_tokens >= 1 {
+    // For multi-word direct addresses (comma/colon or period) where at least one token already
+    // matched cleanly without fuzzy (e.g. "Main claw, ...", "Grow dashboards. ..."), allow
+    // phonetic/edit disambiguation on remaining non-stopword tokens against nickname, harness,
+    // non-generic project, and title.
+    if matches!(
+        fuzzy_mode,
+        FuzzyMode::DirectVocative | FuzzyMode::DirectPeriod
+    ) && unique_query.len() >= 2
+        && matched_tokens >= 1
+    {
         for (idx, &qt) in unique_query.iter().enumerate() {
-            if matched_flags[idx] {
+            if matched_flags[idx] || FALLBACK_STOPWORDS.contains(&qt) {
                 continue;
             }
+            let project_disambig = if project_is_generic {
+                0
+            } else {
+                match_field_score(qt, &project_tokens, 60, 40, 40, 28, true, false)
+            };
             let disambig_candidates = [
                 ("name", match_nickname_score(qt, &nickname_tokens, true)),
+                ("project", project_disambig),
+                (
+                    "title",
+                    match_field_score(qt, &title_tokens, 55, 36, 38, 28, true, false),
+                ),
                 (
                     "harness",
                     match_field_score(qt, &harness_tokens, 40, 28, 34, 24, true, false),
@@ -1593,7 +1609,13 @@ fn score_one_session(
                     best_field = Some("title");
                 }
             } else if allow_full_fuzzy
-                || (fuzzy_mode == FuzzyMode::DirectVocative && unique_query.len() >= 2)
+                || (fuzzy_mode == FuzzyMode::DirectVocative
+                    && unique_query.len() >= 2
+                    && !unique_query.iter().any(|qt| FALLBACK_STOPWORDS.contains(qt)))
+                || (fuzzy_mode == FuzzyMode::DirectPeriod
+                    && unique_query.len() >= 2
+                    && query_joined.len() >= 8
+                    && !unique_query.iter().any(|qt| FALLBACK_STOPWORDS.contains(qt)))
             {
                 let mut best_joined_fuzzy: Option<(&'static str, u32)> = None;
                 if !nickname_joined.is_empty() {
@@ -1611,8 +1633,10 @@ fn score_one_session(
                     }
                 }
                 if allow_full_fuzzy
-                    || (fuzzy_mode == FuzzyMode::DirectVocative
-                        && unique_query.len() >= 2
+                    || (matches!(
+                        fuzzy_mode,
+                        FuzzyMode::DirectVocative | FuzzyMode::DirectPeriod
+                    ) && unique_query.len() >= 2
                         && query_joined.len() >= 8)
                 {
                     let title_fuzzy =
@@ -1721,6 +1745,39 @@ fn match_nickname_score(
     best
 }
 
+/// Simple English singular/plural equivalence for tokens with base length >= 4
+/// (e.g. "dashboard" <-> "dashboards", "report" <-> "reports", "branch" <-> "branches",
+/// "story" <-> "stories").
+fn is_simple_plural_equivalent(a: &str, b: &str) -> bool {
+    let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if shorter.len() < 4 {
+        return false;
+    }
+    if let Some(stem) = longer.strip_suffix('s')
+        && stem == shorter
+    {
+        return true;
+    }
+    if let Some(stem) = longer.strip_suffix("es")
+        && stem == shorter
+        && (shorter.ends_with('s')
+            || shorter.ends_with('x')
+            || shorter.ends_with('z')
+            || shorter.ends_with("ch")
+            || shorter.ends_with("sh"))
+    {
+        return true;
+    }
+    if let Some(y_stem) = shorter.strip_suffix('y')
+        && let Some(ies_stem) = longer.strip_suffix("ies")
+        && y_stem == ies_stem
+        && y_stem.len() >= 3
+    {
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn match_field_score(
     query_token: &str,
@@ -1744,6 +1801,9 @@ fn match_field_score(
         }
         if generic_tok {
             continue;
+        }
+        if is_simple_plural_equivalent(query_token, ft) {
+            return exact_pts;
         }
         let flen = ft.len();
         let min_len = qlen.min(flen);
@@ -2951,5 +3011,107 @@ mod tests {
         );
         assert!(resp.explicit_address);
         assert_eq!(resp.cleaned_body, "can you give me an update please?");
+    }
+
+    #[test]
+    fn matches_multi_word_direct_period_and_plural_title_while_guarding_openers() {
+        let now = Utc::now();
+        let make = |peer: &str, harness: HarnessKind, project: &str, title: &str| RoutableSession {
+            id: format!("agent-bus:{peer}"),
+            peer: peer.to_string(),
+            harness,
+            host: "dev-box".to_string(),
+            project: project.to_string(),
+            title: Some(title.to_string()),
+            nickname: None,
+            source: SessionSource::AgentBus,
+            listening: true,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        };
+        let sessions = vec![
+            make(
+                "agy-platform-9419",
+                HarnessKind::Agy,
+                "acme-platform",
+                "Growth Dashboard",
+            ),
+            make(
+                "agy-scratch-3337",
+                HarnessKind::Agy,
+                "scratch",
+                "OPS dashboard & Dev",
+            ),
+            make(
+                "claude-finance-dashboard",
+                HarnessKind::Claude,
+                "Personal_Finance_Dashboard",
+                "Personal Finance Dashboard",
+            ),
+            make(
+                "agy-scratch-c658",
+                HarnessKind::Agy,
+                "scratch",
+                "VoxLoop: Architecture & Interactive Mockups",
+            ),
+        ];
+
+        // Period-split STT truncation + pluralization must override active_notify.
+        let period_repro = "Grow dashboards. I approved the new product description but I don't see it updated on the site yet so is the cron job running or do you need to trigger it manually?";
+        let resp = match_dispatch_at_with_fallback(
+            period_repro,
+            &sessions,
+            now,
+            None,
+            Some("agy-scratch-c658"),
+            Some(15),
+        );
+        assert_eq!(
+            resp.matched
+                .as_ref()
+                .expect("expected Growth Dashboard match")
+                .session
+                .peer,
+            "agy-platform-9419"
+        );
+        assert!(resp.explicit_address);
+        assert_eq!(resp.routed_by.as_deref(), Some("rules"));
+        assert_eq!(
+            resp.cleaned_body,
+            "I approved the new product description but I don't see it updated on the site yet so is the cron job running or do you need to trigger it manually?"
+        );
+
+        // Vocative pluralization routes cleanly too.
+        let vocative = match_dispatch_at("Growth dashboards, check the cron job", &sessions, now);
+        assert_eq!(
+            vocative
+                .matched
+                .as_ref()
+                .expect("expected Growth Dashboard vocative match")
+                .session
+                .peer,
+            "agy-platform-9419"
+        );
+        assert!(vocative.explicit_address);
+        assert_eq!(vocative.cleaned_body, "check the cron job");
+
+        // Negative guards: stopword + ambiguous dashboards and normal period openers must NOT route.
+        for opener in [
+            "Check dashboards. Everything looks fine.",
+            "Good morning. Can you check the build?",
+            "Great work. Thanks!",
+            "Wait. Can you check the build?",
+            "Great. Can you check the build?",
+        ] {
+            let guard = match_dispatch_at(opener, &sessions, now);
+            assert!(
+                guard.matched.is_none() && !guard.explicit_address,
+                "expected no hijack for '{opener}', got: {:?}",
+                guard.matched
+            );
+        }
     }
 }

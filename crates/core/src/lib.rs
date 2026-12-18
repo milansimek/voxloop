@@ -273,6 +273,12 @@ pub struct RoutableSession {
     pub last_seen_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_voice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_style_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +391,12 @@ pub struct DispatchWaitResponse {
     pub peer: String,
     pub dispatches: Vec<InboundDispatch>,
     pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_style_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +532,12 @@ pub struct CreateMessageResponse {
     pub message: VoiceMessage,
     #[serde(default)]
     pub tts_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_style_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -711,6 +729,8 @@ pub struct VoicePreset {
     pub gender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tempo: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1256,6 +1276,9 @@ mod tests {
             listening: true,
             last_seen_at: Utc::now(),
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         assert!(json.contains("\"source\":\"voxloop\""));

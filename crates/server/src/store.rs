@@ -1622,6 +1622,9 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<RoutableSe
         listening: listening != 0,
         last_seen_at,
         last_voice_id: None,
+        assigned_voice: None,
+        voice_label: None,
+        voice_style_hint: None,
     });
 
     Ok(parsed)

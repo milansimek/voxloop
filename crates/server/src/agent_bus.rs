@@ -237,6 +237,9 @@ pub fn parse_agent_bus_list_json(
             listening,
             last_seen_at,
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         });
     }
 
@@ -355,6 +358,15 @@ fn merge_duplicate_sessions(a: RoutableSession, b: RoutableSession) -> RoutableS
     if primary.last_voice_id.is_none() {
         primary.last_voice_id = secondary.last_voice_id;
     }
+    if primary.assigned_voice.is_none() {
+        primary.assigned_voice = secondary.assigned_voice;
+    }
+    if primary.voice_label.is_none() {
+        primary.voice_label = secondary.voice_label;
+    }
+    if primary.voice_style_hint.is_none() {
+        primary.voice_style_hint = secondary.voice_style_hint;
+    }
 
     primary
 }
@@ -465,6 +477,9 @@ mod tests {
             listening: true,
             last_seen_at: now,
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         }];
         let bus = vec![
             RoutableSession {
@@ -479,6 +494,9 @@ mod tests {
                 listening: false,
                 last_seen_at: now,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:claude-docs-2222".to_string(),
@@ -492,6 +510,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
         ];
 
@@ -527,6 +548,9 @@ mod tests {
                 listening: false,
                 last_seen_at: older,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:claude-main-ws".to_string(),
@@ -540,6 +564,9 @@ mod tests {
                 listening: true,
                 last_seen_at: older,
                 last_voice_id: Some("bm_george".to_string()),
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
         ];
 
@@ -557,6 +584,9 @@ mod tests {
                 listening: true,
                 last_seen_at: newer,
                 last_voice_id: Some("af_heart".to_string()),
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
             // Same harness + matching case-insensitive trimmed title
             RoutableSession {
@@ -571,6 +601,9 @@ mod tests {
                 listening: false,
                 last_seen_at: newer,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
             // Different harness with same 4-hex suffix MUST NOT be merged
             RoutableSession {
@@ -585,6 +618,9 @@ mod tests {
                 listening: false,
                 last_seen_at: older,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
         ];
 
@@ -631,6 +667,9 @@ mod tests {
                 listening: false,
                 last_seen_at: older,
                 last_voice_id: Some("bm_george".to_string()),
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:agy-live-1234".to_string(),
@@ -644,6 +683,9 @@ mod tests {
                 listening: true,
                 last_seen_at: older,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
         ];
 
@@ -660,6 +702,9 @@ mod tests {
                 listening: true,
                 last_seen_at: newer,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:agy-live-1234".to_string(),
@@ -673,6 +718,9 @@ mod tests {
                 listening: true,
                 last_seen_at: newer,
                 last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             },
         ];
 

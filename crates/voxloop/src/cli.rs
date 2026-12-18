@@ -406,6 +406,16 @@ async fn handle_ask(
     if let Some(warning) = &created.tts_warning {
         eprintln!("warning: {warning}");
     }
+    if let Some(persona_hint) = format_voice_persona_hint(
+        created
+            .assigned_voice
+            .as_deref()
+            .or(Some(created.message.voice_id.as_str())),
+        created.voice_label.as_deref(),
+        created.voice_style_hint.as_deref(),
+    ) {
+        eprintln!("{persona_hint}");
+    }
 
     let Some(timeout) = wait_timeout else {
         if args.json {
@@ -524,6 +534,16 @@ async fn handle_notify(
 
     if let Some(warning) = &created.tts_warning {
         eprintln!("warning: {warning}");
+    }
+    if let Some(persona_hint) = format_voice_persona_hint(
+        created
+            .assigned_voice
+            .as_deref()
+            .or(Some(created.message.voice_id.as_str())),
+        created.voice_label.as_deref(),
+        created.voice_style_hint.as_deref(),
+    ) {
+        eprintln!("{persona_hint}");
     }
 
     if args.json {
@@ -667,12 +687,31 @@ async fn handle_listen(
         .await
         .map_err(|e| e.to_string())?;
 
-    eprintln!(
-        "voxloop: listening as {} (project: {})",
-        registered.peer, registered.project
-    );
+    if let Some(voice) = registered
+        .assigned_voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        eprintln!(
+            "voxloop: listening as {} (project: {}, voice: {voice})",
+            registered.peer, registered.project
+        );
+    } else {
+        eprintln!(
+            "voxloop: listening as {} (project: {})",
+            registered.peer, registered.project
+        );
+    }
     eprintln!("{LISTEN_STARTUP_WORKFLOW_HINT}");
     eprintln!("{LISTEN_STARTUP_SPEECH_HINT}");
+    if let Some(persona_hint) = format_voice_persona_hint(
+        registered.assigned_voice.as_deref(),
+        registered.voice_label.as_deref(),
+        registered.voice_style_hint.as_deref(),
+    ) {
+        eprintln!("{persona_hint}");
+    }
 
     let mut waited = client
         .wait_for_dispatch(&registered.peer, total_timeout)
@@ -711,6 +750,13 @@ async fn handle_listen(
         }
     }
     eprintln!("{LISTEN_DISPATCH_HINT}");
+    if let Some(persona_hint) = format_voice_persona_hint(
+        waited.assigned_voice.as_deref(),
+        waited.voice_label.as_deref(),
+        waited.voice_style_hint.as_deref(),
+    ) {
+        eprintln!("{persona_hint}");
+    }
     Ok(EXIT_OK)
 }
 
@@ -1243,6 +1289,20 @@ pub fn validate_speed(speed: Option<f32>) -> Result<Option<f32>, String> {
         )),
         other => Ok(other),
     }
+}
+
+fn format_voice_persona_hint(
+    assigned_voice: Option<&str>,
+    voice_label: Option<&str>,
+    voice_style_hint: Option<&str>,
+) -> Option<String> {
+    let hint = voice_style_hint.map(str::trim).filter(|s| !s.is_empty())?;
+    let name = voice_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| assigned_voice.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("assigned voice");
+    Some(format!("voxloop hint: voice persona ({name}) — {hint}"))
 }
 
 fn normalize_name_flag(raw: Option<String>) -> Option<String> {

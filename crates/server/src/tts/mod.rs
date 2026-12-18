@@ -291,6 +291,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "American".to_string(),
             gender: "Female".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "af_bella".to_string(),
@@ -299,6 +300,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "American".to_string(),
             gender: "Female".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "bf_emma".to_string(),
@@ -307,6 +309,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "British".to_string(),
             gender: "Female".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "bf_isabella".to_string(),
@@ -315,6 +318,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "British".to_string(),
             gender: "Female".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "am_adam".to_string(),
@@ -323,6 +327,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "American".to_string(),
             gender: "Male".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "am_michael".to_string(),
@@ -331,6 +336,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "American".to_string(),
             gender: "Male".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "bm_george".to_string(),
@@ -339,6 +345,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "British".to_string(),
             gender: "Male".to_string(),
             tempo: None,
+            style_hint: None,
         },
         VoicePreset {
             id: "bm_lewis".to_string(),
@@ -347,6 +354,7 @@ pub fn default_kokoro_presets() -> Vec<VoicePreset> {
             accent: "British".to_string(),
             gender: "Male".to_string(),
             tempo: None,
+            style_hint: None,
         },
     ]
 }

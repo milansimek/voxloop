@@ -569,5 +569,8 @@ fn dispatch_timeout_response(peer: &str) -> DispatchWaitResponse {
         peer: peer.to_string(),
         dispatches: Vec::new(),
         timed_out: true,
+        assigned_voice: None,
+        voice_label: None,
+        voice_style_hint: None,
     }
 }

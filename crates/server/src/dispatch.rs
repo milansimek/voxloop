@@ -1832,6 +1832,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(1),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:claude-mobile-designer-fcc3".to_string(),
@@ -1845,6 +1848,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(2),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:agy-ops-3337".to_string(),
@@ -1858,6 +1864,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:opencode-billing-11aa".to_string(),
@@ -1871,6 +1880,9 @@ mod tests {
                 listening: false,
                 last_seen_at: now - ChronoDuration::hours(2),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:hermes-analytics-99bb".to_string(),
@@ -1884,6 +1896,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(10),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:claude-docs-77cc".to_string(),
@@ -1897,6 +1912,9 @@ mod tests {
                 listening: false,
                 last_seen_at: now - ChronoDuration::hours(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
         ]
     }
@@ -1915,6 +1933,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(1),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:agy-main-ws".to_string(),
@@ -1928,6 +1949,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(2),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:claude-main-ws".to_string(),
@@ -1941,6 +1965,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(1),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:agy-ops-3337".to_string(),
@@ -1954,6 +1981,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(3),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "voxloop:claude-theme-88dd".to_string(),
@@ -1967,6 +1997,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::minutes(4),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
         ]
     }
@@ -2088,6 +2121,9 @@ mod tests {
             listening: true,
             last_seen_at: now,
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         });
 
         let transcript =
@@ -2250,6 +2286,9 @@ mod tests {
             listening: true,
             last_seen_at: now,
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         });
 
         let unaddressed = "Check why the staging build failed";
@@ -2353,6 +2392,9 @@ mod tests {
             listening: true,
             last_seen_at: now - ChronoDuration::seconds(10),
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         });
 
         let transcript = "Yes, go ahead and apply it";
@@ -2465,6 +2507,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:agy-config-8d03".to_string(),
@@ -2478,6 +2523,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:agy-voxloop-c658".to_string(),
@@ -2491,6 +2539,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
         ];
 
@@ -2563,6 +2614,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
         ];
         let partial_mismatch = match_dispatch_at_with_fallback(
@@ -2671,6 +2725,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(10),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:agy-scratch-c658".to_string(),
@@ -2684,6 +2741,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(5),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:claude-main-ws".to_string(),
@@ -2697,6 +2757,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(15),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
             RoutableSession {
                 id: "agent-bus:agy-titles-99cc".to_string(),
@@ -2710,6 +2773,9 @@ mod tests {
                 listening: true,
                 last_seen_at: now - ChronoDuration::seconds(20),
                 last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
             },
         ];
 
@@ -2803,6 +2869,9 @@ mod tests {
             listening: true,
             last_seen_at: now,
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         };
         let sessions = vec![
             make(
@@ -2857,6 +2926,9 @@ mod tests {
             listening: true,
             last_seen_at: now,
             last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         };
         let sessions = vec![
             make("agy-growth-9419", "Growth Dashboard"),

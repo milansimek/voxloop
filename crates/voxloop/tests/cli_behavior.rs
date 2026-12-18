@@ -154,6 +154,9 @@ async fn ask_wait_exits_0_when_reply_arrives_after_wait_slice() {
                         &parsed.spoken_text,
                     ),
                     tts_warning: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
                 };
                 send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap())
                     .await;
@@ -259,6 +262,9 @@ async fn ask_wait_exits_4_on_timeout_and_prints_json() {
                             &parsed.spoken_text,
                         ),
                         tts_warning: None,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
                     };
                     send_json_response(
                         &mut stream,
@@ -342,6 +348,9 @@ async fn ask_warns_non_blockingly_on_code_fence_and_supports_stdin() {
                 &parsed.spoken_text,
             ),
             tts_warning: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
         };
         send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
     });
@@ -398,6 +407,9 @@ async fn notify_reply_done_and_list_hit_expected_endpoints() {
                             &parsed.spoken_text,
                         ),
                         tts_warning: None,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
                     };
                     send_json_response(
                         &mut stream,
@@ -600,6 +612,9 @@ async fn listen_registers_and_exits_0_on_dispatch_and_4_on_timeout_and_sessions_
                             listening: true,
                             last_seen_at: Utc::now(),
                             last_voice_id: None,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         }];
                         send_json_response(
                             &mut stream,
@@ -624,6 +639,9 @@ async fn listen_registers_and_exits_0_on_dispatch_and_4_on_timeout_and_sessions_
                             listening: true,
                             last_seen_at: Utc::now(),
                             last_voice_id: None,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         };
                         send_json_response(
                             &mut stream,
@@ -641,6 +659,9 @@ async fn listen_registers_and_exits_0_on_dispatch_and_4_on_timeout_and_sessions_
                                 peer: "agy-demo-1234".to_string(),
                                 dispatches: Vec::new(),
                                 timed_out: true,
+                                assigned_voice: None,
+                                voice_label: None,
+                                voice_style_hint: None,
                             }
                         } else {
                             DispatchWaitResponse {
@@ -654,6 +675,9 @@ async fn listen_registers_and_exits_0_on_dispatch_and_4_on_timeout_and_sessions_
                                     attachments: Vec::new(),
                                 }],
                                 timed_out: false,
+                                assigned_voice: None,
+                                voice_label: None,
+                                voice_style_hint: None,
                             }
                         };
                         send_json_response(
@@ -671,6 +695,9 @@ async fn listen_registers_and_exits_0_on_dispatch_and_4_on_timeout_and_sessions_
                             peer: "agy-timeout".to_string(),
                             dispatches: Vec::new(),
                             timed_out: true,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         };
                         send_json_response(
                             &mut stream,
@@ -825,6 +852,9 @@ async fn ask_and_notify_send_repeatable_links_and_reject_invalid_scheme() {
             let resp = CreateMessageResponse {
                 message: msg,
                 tts_warning: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap())
                 .await;
@@ -945,6 +975,9 @@ async fn ask_and_notify_forward_speed_and_reject_out_of_range_locally() {
                     &parsed.spoken_text,
                 ),
                 tts_warning: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap())
                 .await;
@@ -1062,6 +1095,9 @@ async fn ask_notify_and_listen_forward_name_as_nickname() {
                             &parsed.spoken_text,
                         ),
                         tts_warning: None,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
                     };
                     send_json_response(
                         &mut stream,
@@ -1086,6 +1122,9 @@ async fn ask_notify_and_listen_forward_name_as_nickname() {
                             &parsed.spoken_text,
                         ),
                         tts_warning: None,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
                     };
                     send_json_response(
                         &mut stream,
@@ -1113,6 +1152,9 @@ async fn ask_notify_and_listen_forward_name_as_nickname() {
                         listening: true,
                         last_seen_at: Utc::now(),
                         last_voice_id: None,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
                     };
                     send_json_response(
                         &mut stream,
@@ -1135,6 +1177,9 @@ async fn ask_notify_and_listen_forward_name_as_nickname() {
                             attachments: Vec::new(),
                         }],
                         timed_out: false,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
                     };
                     send_json_response(
                         &mut stream,
@@ -1234,6 +1279,9 @@ async fn ask_wait_json_keeps_stdout_pure_json_and_writes_reply_hint_to_stderr() 
                         &parsed.spoken_text,
                     ),
                     tts_warning: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
                 };
                 send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap())
                     .await;
@@ -1424,6 +1472,7 @@ async fn voices_command_requests_agent_filtered_and_prints_preferred_provider() 
                 accent: "UK".to_string(),
                 gender: "male".to_string(),
                 tempo: None,
+                style_hint: None,
             }],
             default_voice: Some("en-GB-Chirp3-HD-Charon".to_string()),
             intro_voice: None,
@@ -1508,6 +1557,9 @@ async fn listen_auto_materializes_attachments_and_attachment_subcommand_download
                             listening: true,
                             last_seen_at: Utc::now(),
                             last_voice_id: None,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         };
                         send_json_response(
                             &mut stream,
@@ -1539,6 +1591,9 @@ async fn listen_auto_materializes_attachments_and_attachment_subcommand_download
                                 }],
                             }],
                             timed_out: false,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         };
                         send_json_response(
                             &mut stream,
@@ -1743,6 +1798,9 @@ async fn listen_and_attachment_cmd_preserve_broad_developer_file_extensions() {
                             listening: true,
                             last_seen_at: Utc::now(),
                             last_voice_id: None,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         };
                         send_json_response(
                             &mut stream,
@@ -1806,6 +1864,9 @@ async fn listen_and_attachment_cmd_preserve_broad_developer_file_extensions() {
                                 ],
                             }],
                             timed_out: false,
+                            assigned_voice: None,
+                            voice_label: None,
+                            voice_style_hint: None,
                         };
                         send_json_response(
                             &mut stream,
@@ -1930,4 +1991,257 @@ async fn listen_and_attachment_cmd_preserve_broad_developer_file_extensions() {
     server.abort();
     let _ = std::fs::remove_dir_all(&xdg_listen);
     let _ = std::fs::remove_dir_all(&xdg_fetch);
+}
+
+#[tokio::test]
+async fn cli_surfaces_assigned_voice_and_persona_hint_only_when_present() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/api/v1/voice/sessions/register") => {
+                    let parsed: RegisterSessionRequest = serde_json::from_str(&req.body).unwrap();
+                    let resp = RoutableSession {
+                        id: format!("voxloop:{}", parsed.peer),
+                        peer: parsed.peer,
+                        harness: parsed.harness,
+                        host: parsed.host,
+                        project: parsed.project,
+                        title: parsed.title,
+                        nickname: parsed.nickname,
+                        source: SessionSource::Voxloop,
+                        listening: true,
+                        last_seen_at: Utc::now(),
+                        last_voice_id: None,
+                        assigned_voice: Some("pirate_narrator".to_string()),
+                        voice_label: Some("Pirate Narrator".to_string()),
+                        voice_style_hint: Some(
+                            "Speak like a friendly sea captain; keep updates short.".to_string(),
+                        ),
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                ("GET", target)
+                    if target.starts_with("/api/v1/voice/sessions/agy-persona-1234/wait?") =>
+                {
+                    let resp = DispatchWaitResponse {
+                        peer: "agy-persona-1234".to_string(),
+                        dispatches: vec![InboundDispatch {
+                            id: "disp-01PERSONA".to_string(),
+                            peer: "agy-persona-1234".to_string(),
+                            text: "Give me a status update".to_string(),
+                            from_device: Some("phone-1".to_string()),
+                            created_at: Utc::now(),
+                            attachments: Vec::new(),
+                        }],
+                        timed_out: false,
+                        assigned_voice: Some("excited_announcer".to_string()),
+                        voice_label: Some("Excited Announcer".to_string()),
+                        voice_style_hint: Some(
+                            "Deliver updates with upbeat stadium energy.".to_string(),
+                        ),
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                ("POST", "/api/v1/voice/messages") => {
+                    let parsed: CreateMessageRequest = serde_json::from_str(&req.body).unwrap();
+                    let has_persona = parsed.agent_peer == "agy-persona-1234";
+                    let mut msg = sample_message(
+                        if has_persona {
+                            "msg-01PERSONA"
+                        } else {
+                            "msg-01PLAIN"
+                        },
+                        parsed.mode,
+                        MessageStatus::Waiting,
+                        &parsed.spoken_text,
+                    );
+                    msg.voice_id = if has_persona {
+                        "pirate_narrator".to_string()
+                    } else {
+                        "plain_studio".to_string()
+                    };
+                    let resp = CreateMessageResponse {
+                        message: msg,
+                        tts_warning: None,
+                        assigned_voice: Some(if has_persona {
+                            "pirate_narrator".to_string()
+                        } else {
+                            "plain_studio".to_string()
+                        }),
+                        voice_label: Some(if has_persona {
+                            "Pirate Narrator".to_string()
+                        } else {
+                            "Plain Studio".to_string()
+                        }),
+                        voice_style_hint: has_persona.then(|| {
+                            "Speak like a friendly sea captain; keep updates short.".to_string()
+                        }),
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let url_clone = server_url.clone();
+    tokio::task::spawn_blocking(move || {
+        // 1. voxloop listen prints voice in banner + startup persona hint + post-dispatch updated persona hint.
+        let listen_out = Command::new(voxloop_bin())
+            .args([
+                "listen",
+                "--peer",
+                "agy-persona-1234",
+                "--project",
+                "demo",
+                "--timeout",
+                "5s",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            listen_out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&listen_out.stderr)
+        );
+        let waited: DispatchWaitResponse = serde_json::from_slice(&listen_out.stdout).unwrap();
+        assert_eq!(
+            waited.assigned_voice.as_deref(),
+            Some("excited_announcer")
+        );
+        let listen_stderr = String::from_utf8_lossy(&listen_out.stderr);
+        assert!(
+            listen_stderr.contains(
+                "voxloop: listening as agy-persona-1234 (project: demo, voice: pirate_narrator)"
+            ),
+            "expected assigned voice in listen banner, got:\n{listen_stderr}"
+        );
+        assert!(
+            listen_stderr.contains(
+                "voxloop hint: voice persona (Pirate Narrator) — Speak like a friendly sea captain; keep updates short."
+            ),
+            "expected startup persona hint on stderr, got:\n{listen_stderr}"
+        );
+        assert!(
+            listen_stderr.contains(
+                "voxloop hint: voice persona (Excited Announcer) — Deliver updates with upbeat stadium energy."
+            ),
+            "expected updated post-dispatch persona hint on stderr, got:\n{listen_stderr}"
+        );
+
+        // 2. voxloop notify with persona voice prints persona hint to stderr and keeps stdout clean.
+        let notify_persona = Command::new(voxloop_bin())
+            .args([
+                "notify",
+                "Ahoy, tests passed.",
+                "--peer",
+                "agy-persona-1234",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(notify_persona.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&notify_persona.stdout).trim(),
+            "msg-01PERSONA"
+        );
+        let notify_persona_err = String::from_utf8_lossy(&notify_persona.stderr);
+        assert!(
+            notify_persona_err.contains(
+                "voxloop hint: voice persona (Pirate Narrator) — Speak like a friendly sea captain; keep updates short."
+            ),
+            "expected persona hint on notify stderr, got:\n{notify_persona_err}"
+        );
+
+        // 3. voxloop ask with persona voice prints persona hint to stderr and keeps stdout clean JSON.
+        let ask_persona = Command::new(voxloop_bin())
+            .args([
+                "ask",
+                "Ahoy, ship it?",
+                "--peer",
+                "agy-persona-1234",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ask_persona.status.code(), Some(0));
+        let ask_json: CreateMessageResponse = serde_json::from_slice(&ask_persona.stdout).unwrap();
+        assert_eq!(ask_json.assigned_voice.as_deref(), Some("pirate_narrator"));
+        let ask_persona_err = String::from_utf8_lossy(&ask_persona.stderr);
+        assert!(
+            ask_persona_err.contains(
+                "voxloop hint: voice persona (Pirate Narrator) — Speak like a friendly sea captain; keep updates short."
+            ),
+            "expected persona hint on ask stderr, got:\n{ask_persona_err}"
+        );
+
+        // 4. Plain voice (no style_hint) produces ZERO persona hint lines on notify and ask.
+        let notify_plain = Command::new(voxloop_bin())
+            .args([
+                "notify",
+                "Tests passed cleanly.",
+                "--peer",
+                "agy-plain-5678",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(notify_plain.status.code(), Some(0));
+        assert!(
+            !String::from_utf8_lossy(&notify_plain.stderr).contains("voice persona"),
+            "unexpected persona hint for plain voice on notify: {}",
+            String::from_utf8_lossy(&notify_plain.stderr)
+        );
+
+        let ask_plain = Command::new(voxloop_bin())
+            .args([
+                "ask",
+                "Ready to deploy?",
+                "--peer",
+                "agy-plain-5678",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(ask_plain.status.code(), Some(0));
+        assert!(
+            !String::from_utf8_lossy(&ask_plain.stderr).contains("voice persona"),
+            "unexpected persona hint for plain voice on ask: {}",
+            String::from_utf8_lossy(&ask_plain.stderr)
+        );
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
 }

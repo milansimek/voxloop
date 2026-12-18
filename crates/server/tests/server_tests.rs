@@ -8901,3 +8901,258 @@ async fn device_auto_prune_removes_stale_offline_and_preserves_online() {
     drop(sse_web);
     drop(sse_phone);
 }
+
+#[tokio::test]
+async fn assigned_voice_and_style_hint_propagate_to_register_create_and_wait_responses() {
+    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
+
+    let mock_tts = Router::new()
+        .route(
+            "/v1/audio/voices",
+            get(|| async {
+                Json(json!({
+                    "active_model": "test-tts-1",
+                    "voices": [
+                        {
+                            "id": "pirate_narrator",
+                            "label": "Pirate Narrator",
+                            "description": "Theatrical sea captain narrator",
+                            "accent": "British",
+                            "gender": "Male",
+                            "style_hint": "Use light nautical phrasing like 'Ahoy!' while keeping updates short and accurate."
+                        },
+                        {
+                            "id": "excited_announcer",
+                            "label": "Excited Announcer",
+                            "description": "High-energy sports announcer",
+                            "accent": "American",
+                            "gender": "Male",
+                            "style_hint": "Deliver updates with upbeat stadium energy and crisp punchy sentences."
+                        },
+                        {
+                            "id": "plain_studio",
+                            "label": "Plain Studio",
+                            "description": "Neutral studio voice",
+                            "accent": "American",
+                            "gender": "Female"
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/audio/speech",
+            post(|| async {
+                (
+                    [(header::CONTENT_TYPE, "audio/ogg;codecs=opus")],
+                    b"FAKE-OPUS-AUDIO".to_vec(),
+                )
+            }),
+        );
+
+    let tts_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tts_addr = tts_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(tts_listener, mock_tts).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut config = test_config(&tmp, Some("voice-hint-tok"), TtsProviderKind::OpenaiCompat);
+    config.default_voice = Some("plain_studio".to_string());
+    config.intro_voice = None;
+    let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
+    let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
+    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let tts: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
+        format!("http://{tts_addr}"),
+        None,
+        "test-tts-1",
+        Some("plain_studio".to_string()),
+    ));
+    let state = AppState::with_components(config, store, Some(tts), stt, push)
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer voice-hint-tok";
+    let peer = "agy-persona-1234";
+
+    // 1. GET /voices preserves style_hint on persona voices and omits it on plain voices.
+    let catalog_raw: Value = client
+        .get(format!("{base}/voices"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let voices = catalog_raw["voices"].as_array().unwrap();
+    let pirate = voices.iter().find(|v| v["id"] == "pirate_narrator").unwrap();
+    assert_eq!(
+        pirate["style_hint"],
+        "Use light nautical phrasing like 'Ahoy!' while keeping updates short and accurate."
+    );
+    let plain = voices.iter().find(|v| v["id"] == "plain_studio").unwrap();
+    assert!(plain.get("style_hint").is_none());
+
+    // 2. Without a session override, default voice (plain_studio) reports assigned_voice + voice_label and omits voice_style_hint.
+    let reg_plain_raw: Value = client
+        .post(format!("{base}/sessions/register"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&RegisterSessionRequest {
+            peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: "demo".to_string(),
+            title: Some("Demo".to_string()),
+            nickname: None,
+            listening: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg_plain_raw["assigned_voice"], "plain_studio");
+    assert_eq!(reg_plain_raw["voice_label"], "Plain Studio");
+    assert!(reg_plain_raw.get("voice_style_hint").is_none());
+
+    // 3. Pin session_voices[peer] = "pirate_narrator" -> register, create_message, and wait_dispatch all return assigned_voice + voice_label + voice_style_hint.
+    let pin_resp = client
+        .put(format!("{base}/voices/config"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&UpdateVoiceConfigRequest {
+            session_voice: Some(SessionVoiceUpdate {
+                peer: peer.to_string(),
+                voice_id: Some("pirate_narrator".to_string()),
+            }),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pin_resp.status(), StatusCode::OK);
+
+    let reg_pirate: RoutableSession = client
+        .post(format!("{base}/sessions/register"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&RegisterSessionRequest {
+            peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: "demo".to_string(),
+            title: Some("Demo".to_string()),
+            nickname: None,
+            listening: true,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg_pirate.assigned_voice.as_deref(), Some("pirate_narrator"));
+    assert_eq!(reg_pirate.voice_label.as_deref(), Some("Pirate Narrator"));
+    assert_eq!(
+        reg_pirate.voice_style_hint.as_deref(),
+        Some("Use light nautical phrasing like 'Ahoy!' while keeping updates short and accurate.")
+    );
+
+    let created_pirate: CreateMessageResponse = client
+        .post(format!("{base}/messages"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&CreateMessageRequest {
+            mode: MessageMode::Notify,
+            agent_peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: "demo".to_string(),
+            session_title: Some("Demo".to_string()),
+            nickname: None,
+            spoken_text: "Ahoy, tests passed cleanly.".to_string(),
+            lang: "en".to_string(),
+            voice_id: None,
+            speed: None,
+            choices: Vec::new(),
+            links: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_pirate.message.voice_id, "pirate_narrator");
+    assert_eq!(
+        created_pirate.assigned_voice.as_deref(),
+        Some("pirate_narrator")
+    );
+    assert_eq!(
+        created_pirate.voice_label.as_deref(),
+        Some("Pirate Narrator")
+    );
+    assert_eq!(
+        created_pirate.voice_style_hint.as_deref(),
+        Some("Use light nautical phrasing like 'Ahoy!' while keeping updates short and accurate.")
+    );
+
+    // 4. Switch peer mid-session to "excited_announcer" and send a dispatch -> wait returns the updated voice + style_hint!
+    let switch_resp = client
+        .put(format!("{base}/voices/config"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&UpdateVoiceConfigRequest {
+            session_voice: Some(SessionVoiceUpdate {
+                peer: peer.to_string(),
+                voice_id: Some("excited_announcer".to_string()),
+            }),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_resp.status(), StatusCode::OK);
+
+    let send_resp = client
+        .post(format!("{base}/dispatch/send"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&DispatchSendRequest {
+            peer: peer.to_string(),
+            source: SessionSource::Voxloop,
+            text: "Check the release status".to_string(),
+            device_id: Some("desktop-1".to_string()),
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), StatusCode::OK);
+
+    let waited: DispatchWaitResponse = client
+        .get(format!("{base}/sessions/{peer}/wait?timeout=5"))
+        .header(header::AUTHORIZATION, auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!waited.timed_out);
+    assert_eq!(waited.dispatches.len(), 1);
+    assert_eq!(
+        waited.assigned_voice.as_deref(),
+        Some("excited_announcer")
+    );
+    assert_eq!(waited.voice_label.as_deref(), Some("Excited Announcer"));
+    assert_eq!(
+        waited.voice_style_hint.as_deref(),
+        Some("Deliver updates with upbeat stadium energy and crisp punchy sentences.")
+    );
+}

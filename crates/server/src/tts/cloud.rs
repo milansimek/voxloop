@@ -355,6 +355,8 @@ struct OpenAiVoiceEntry {
     gender: Option<String>,
     #[serde(default)]
     tempo: Option<f32>,
+    #[serde(default)]
+    style_hint: Option<String>,
 }
 
 #[async_trait]
@@ -481,6 +483,12 @@ impl TtsProvider for OpenAiCompatProvider {
                     .map(str::trim)
                     .unwrap_or_default()
                     .to_string();
+                let style_hint = entry
+                    .style_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 Some(VoicePreset {
                     id,
                     label,
@@ -488,6 +496,7 @@ impl TtsProvider for OpenAiCompatProvider {
                     accent,
                     gender,
                     tempo: entry.tempo,
+                    style_hint,
                 })
             })
             .collect();
@@ -1535,6 +1544,7 @@ fn build_google_chirp_preset(
         accent,
         gender: gender.to_string(),
         tempo: None,
+        style_hint: None,
     }
 }
 
@@ -2689,5 +2699,67 @@ mod tests {
             2,
             "set_active_model() must invalidate catalog cache"
         );
+    }
+
+    #[tokio::test]
+    async fn openai_compat_fetch_catalog_parses_optional_style_hint_and_trims_blank_values() {
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/v1/audio/voices",
+            get(|| async {
+                Json(json!({
+                    "active_model": "qwen3-tts-0.6b",
+                    "voices": [
+                        {
+                            "id": "pirate_narrator",
+                            "label": "Pirate Narrator",
+                            "description": "Swashbuckling theatrical narrator",
+                            "accent": "British",
+                            "gender": "Male",
+                            "style_hint": "  Speak like a friendly sea captain; open with 'Ahoy!' while keeping technical updates concise.  "
+                        },
+                        {
+                            "id": "blank_hint_voice",
+                            "label": "Blank Hint",
+                            "style_hint": "   "
+                        },
+                        {
+                            "id": "plain_voice",
+                            "label": "Plain Voice",
+                            "description": "Neutral voice"
+                        }
+                    ]
+                }))
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = OpenAiCompatProvider::new(
+            format!("http://{addr}"),
+            None,
+            "qwen3-tts-0.6b",
+            None,
+        );
+
+        let catalog = provider.fetch_catalog().await.expect("catalog expected");
+        assert_eq!(catalog.voices.len(), 3);
+
+        assert_eq!(catalog.voices[0].id, "pirate_narrator");
+        assert_eq!(
+            catalog.voices[0].style_hint.as_deref(),
+            Some("Speak like a friendly sea captain; open with 'Ahoy!' while keeping technical updates concise.")
+        );
+
+        assert_eq!(catalog.voices[1].id, "blank_hint_voice");
+        assert_eq!(catalog.voices[1].style_hint, None);
+
+        assert_eq!(catalog.voices[2].id, "plain_voice");
+        assert_eq!(catalog.voices[2].style_hint, None);
     }
 }

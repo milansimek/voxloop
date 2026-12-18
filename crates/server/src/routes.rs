@@ -763,10 +763,18 @@ async fn fetch_catalog_voices(
     }
 }
 
-async fn resolve_message_voice_id(
+#[derive(Debug, Clone, Default)]
+struct ResolvedVoiceMetadata {
+    voice_id: String,
+    voice_label: Option<String>,
+    style_hint: Option<String>,
+}
+
+fn resolve_message_voice_id_with_catalog(
     state: &AppState,
     agent_peer: &str,
     requested_voice: Option<&str>,
+    catalog_voices: &[VoicePreset],
 ) -> String {
     // User's manual per-session voice pin always takes precedence.
     if let Some(pinned) = effective_session_voice(state, agent_peer) {
@@ -795,10 +803,10 @@ async fn resolve_message_voice_id(
         return candidate;
     }
 
-    let (catalog_voices, _, _) = fetch_catalog_voices(state).await;
     let matching: Vec<VoicePreset> = catalog_voices
-        .into_iter()
+        .iter()
         .filter(|v| voice_matches_provider_preference(voice_provider_for_id(&v.id), pref))
+        .cloned()
         .collect();
 
     if matching.is_empty() {
@@ -823,6 +831,43 @@ async fn resolve_message_voice_id(
     deterministic_pick_voice(agent_peer, pool)
         .map(str::to_string)
         .unwrap_or(candidate)
+}
+
+async fn resolve_peer_voice_metadata(
+    state: &AppState,
+    agent_peer: &str,
+    requested_voice: Option<&str>,
+) -> ResolvedVoiceMetadata {
+    let (catalog_voices, _, _) = fetch_catalog_voices(state).await;
+    let voice_id = resolve_message_voice_id_with_catalog(
+        state,
+        agent_peer,
+        requested_voice,
+        &catalog_voices,
+    );
+    let matched = catalog_voices
+        .iter()
+        .find(|v| v.id == voice_id)
+        .or_else(|| {
+            catalog_voices
+                .iter()
+                .find(|v| v.id.eq_ignore_ascii_case(&voice_id))
+        });
+    let voice_label = matched
+        .map(|v| v.label.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let style_hint = matched
+        .and_then(|v| v.style_hint.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    ResolvedVoiceMetadata {
+        voice_id,
+        voice_label,
+        style_hint,
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1291,7 +1336,9 @@ async fn create_message(
             Some(deterministic_friendly_name_for_peer(&agent_peer).to_string())
         });
 
-    let voice_id = resolve_message_voice_id(&state, &agent_peer, req.voice_id.as_deref()).await;
+    let resolved_voice =
+        resolve_peer_voice_metadata(&state, &agent_peer, req.voice_id.as_deref()).await;
+    let voice_id = resolved_voice.voice_id.clone();
 
     let lang = if req.lang.trim().is_empty() {
         "en".to_string()
@@ -1484,6 +1531,9 @@ async fn create_message(
         Json(CreateMessageResponse {
             message,
             tts_warning,
+            assigned_voice: Some(resolved_voice.voice_id),
+            voice_label: resolved_voice.voice_label,
+            voice_style_hint: resolved_voice.style_hint,
         }),
     ))
 }
@@ -2853,6 +2903,11 @@ async fn register_session(
             .or_else(|| Some(deterministic_friendly_name_for_peer(&session.peer).to_string()));
     }
 
+    let resolved_voice = resolve_peer_voice_metadata(&state, &session.peer, None).await;
+    session.assigned_voice = Some(resolved_voice.voice_id);
+    session.voice_label = resolved_voice.voice_label;
+    session.voice_style_hint = resolved_voice.style_hint;
+
     Ok(Json(session))
 }
 
@@ -2885,6 +2940,23 @@ fn drain_and_broadcast_delivered(
     Ok(dispatches)
 }
 
+async fn build_dispatch_wait_response(
+    state: &AppState,
+    peer: String,
+    dispatches: Vec<InboundDispatch>,
+    timed_out: bool,
+) -> DispatchWaitResponse {
+    let resolved_voice = resolve_peer_voice_metadata(state, &peer, None).await;
+    DispatchWaitResponse {
+        peer,
+        dispatches,
+        timed_out,
+        assigned_voice: Some(resolved_voice.voice_id),
+        voice_label: resolved_voice.voice_label,
+        voice_style_hint: resolved_voice.style_hint,
+    }
+}
+
 async fn wait_for_session_dispatch(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2908,19 +2980,15 @@ async fn wait_for_session_dispatch(
 
     let pending = drain_and_broadcast_delivered(&state, &peer)?;
     if !pending.is_empty() {
-        return Ok(Json(DispatchWaitResponse {
-            peer,
-            dispatches: pending,
-            timed_out: false,
-        }));
+        return Ok(Json(
+            build_dispatch_wait_response(&state, peer, pending, false).await,
+        ));
     }
 
     if wait_dur.is_zero() {
-        return Ok(Json(DispatchWaitResponse {
-            peer,
-            dispatches: Vec::new(),
-            timed_out: true,
-        }));
+        return Ok(Json(
+            build_dispatch_wait_response(&state, peer, Vec::new(), true).await,
+        ));
     }
 
     let deadline = Instant::now() + wait_dur;
@@ -2929,41 +2997,33 @@ async fn wait_for_session_dispatch(
             Ok(Ok(notified_peer)) if notified_peer == peer => {
                 let dispatches = drain_and_broadcast_delivered(&state, &peer)?;
                 if !dispatches.is_empty() {
-                    return Ok(Json(DispatchWaitResponse {
-                        peer,
-                        dispatches,
-                        timed_out: false,
-                    }));
+                    return Ok(Json(
+                        build_dispatch_wait_response(&state, peer, dispatches, false).await,
+                    ));
                 }
             }
             Ok(Ok(_)) => continue,
             Ok(Err(RecvError::Lagged(_))) => {
                 let dispatches = drain_and_broadcast_delivered(&state, &peer)?;
                 if !dispatches.is_empty() {
-                    return Ok(Json(DispatchWaitResponse {
-                        peer,
-                        dispatches,
-                        timed_out: false,
-                    }));
+                    return Ok(Json(
+                        build_dispatch_wait_response(&state, peer, dispatches, false).await,
+                    ));
                 }
             }
             Ok(Err(RecvError::Closed)) => {
                 let dispatches = drain_and_broadcast_delivered(&state, &peer)?;
                 let timed_out = dispatches.is_empty();
-                return Ok(Json(DispatchWaitResponse {
-                    peer,
-                    dispatches,
-                    timed_out,
-                }));
+                return Ok(Json(
+                    build_dispatch_wait_response(&state, peer, dispatches, timed_out).await,
+                ));
             }
             Err(_) => {
                 let dispatches = drain_and_broadcast_delivered(&state, &peer)?;
                 let timed_out = dispatches.is_empty();
-                return Ok(Json(DispatchWaitResponse {
-                    peer,
-                    dispatches,
-                    timed_out,
-                }));
+                return Ok(Json(
+                    build_dispatch_wait_response(&state, peer, dispatches, timed_out).await,
+                ));
             }
         }
     }

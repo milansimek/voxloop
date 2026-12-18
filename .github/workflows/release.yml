@@ -27,25 +27,29 @@ jobs:
       matrix:
         include:
           - label: linux-x86_64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
             bin_ext: ""
+            cli_only: false
           - label: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive_ext: zip
             bin_ext: ".exe"
+            cli_only: false
           - label: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             archive_ext: tar.gz
             bin_ext: ""
+            cli_only: false
           - label: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
             archive_ext: tar.gz
             bin_ext: ""
+            cli_only: true
     steps:
       - uses: actions/checkout@v4
 
@@ -70,8 +74,14 @@ jobs:
           key: server-cli-${{ matrix.label }}
 
       - name: Build voxloop-server and voxloop
+        if: ${{ !matrix.cli_only }}
         run: |
           cargo build --release --target ${{ matrix.target }} --bin voxloop-server --bin voxloop
+
+      - name: Build voxloop CLI (Intel macOS)
+        if: ${{ matrix.cli_only }}
+        run: |
+          cargo build --release --target ${{ matrix.target }} --bin voxloop
 
       - name: Package Unix tarballs + SHA-256
         if: matrix.archive_ext == 'tar.gz'
@@ -89,13 +99,15 @@ jobs:
           cp skill/SKILL.md "${CLI_STAGE}/skill/SKILL.md"
           tar -C "${CLI_STAGE}" -czf "dist/voxloop-${{ matrix.label }}.tar.gz" .
 
-          # Package voxloop-server + embedded web/dist PWA
-          SRV_STAGE="$(mktemp -d)"
-          cp "${BIN_DIR}/voxloop-server" "${SRV_STAGE}/voxloop-server"
-          cp LICENSE README.md "${SRV_STAGE}/"
-          mkdir -p "${SRV_STAGE}/web"
-          cp -R web/dist "${SRV_STAGE}/web/dist"
-          tar -C "${SRV_STAGE}" -czf "dist/voxloop-server-${{ matrix.label }}.tar.gz" .
+          # Package voxloop-server + embedded web/dist PWA (when server was built)
+          if [ -f "${BIN_DIR}/voxloop-server" ]; then
+            SRV_STAGE="$(mktemp -d)"
+            cp "${BIN_DIR}/voxloop-server" "${SRV_STAGE}/voxloop-server"
+            cp LICENSE README.md "${SRV_STAGE}/"
+            mkdir -p "${SRV_STAGE}/web"
+            cp -R web/dist "${SRV_STAGE}/web/dist"
+            tar -C "${SRV_STAGE}" -czf "dist/voxloop-server-${{ matrix.label }}.tar.gz" .
+          fi
 
           (
             cd dist
@@ -149,7 +161,7 @@ jobs:
       matrix:
         include:
           - label: linux-x86_64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             bundles: deb,rpm,appimage
           - label: windows-x86_64
@@ -203,14 +215,11 @@ jobs:
           workspaces: crates/desktop/src-tauri
           key: desktop-${{ matrix.label }}
 
-      - name: Install Tauri CLI v2
-        uses: taiki-e/install-action@cargo-tauri
-
       - name: Build Tauri desktop bundles
         working-directory: crates/desktop
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect and normalize desktop bundles (Unix)
         if: runner.os != 'Windows'

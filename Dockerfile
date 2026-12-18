@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Stage 1: Build Svelte 5 PWA static bundle
-FROM node:22-bookworm-slim AS web-builder
+FROM node:22-trixie-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -9,7 +9,7 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Compile voxloop-server and voxloop (Rust 2024 edition)
-FROM rust:1-bookworm AS rust-builder
+FROM rust:1-trixie AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/core ./crates/core
@@ -18,7 +18,7 @@ COPY crates/voxloop ./crates/voxloop
 RUN cargo build --release --bin voxloop-server --bin voxloop
 
 # Stage 3: Minimal Debian runtime with embedded PWA + ffmpeg (for STT decode)
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
       curl \

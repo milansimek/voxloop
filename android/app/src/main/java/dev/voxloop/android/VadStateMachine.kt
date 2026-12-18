@@ -25,7 +25,7 @@ data class VadFrameResult(
  * - 400 ms circular pre-roll buffer so initial consonants are never clipped.
  * - Adaptive ambient noise floor + configurable sensitivity threshold.
  * - 180 ms speech-onset confirmation to reject brief taps, clicks, or bumps.
- * - Configurable trailing silence timeout (default 3000 ms) + 45 s max utterance cap.
+ * - Configurable trailing silence timeout (default 3000 ms) + 180 s (3 min) max utterance cap.
  * - Self-playback echo gate (active during TTS playback + 450 ms post-playback cooldown).
  */
 class VadStateMachine(
@@ -187,7 +187,7 @@ class VadStateMachine(
         const val PRE_ROLL_FRAME_COUNT = (PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 20 frames
         const val SPEECH_ONSET_MS = 180L
         const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 9 frames
-        const val MAX_UTTERANCE_MS = 45_000L
+        const val MAX_UTTERANCE_MS = 180_000L
         const val TTS_ECHO_COOLDOWN_MS = 450L
 
         private const val TAIL_KEEP_MS = 240L

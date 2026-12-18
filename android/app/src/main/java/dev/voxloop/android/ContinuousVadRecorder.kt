@@ -258,7 +258,7 @@ class ContinuousVadRecorder(
 
 object ManualPttAudioPolicy {
     const val MIN_DURATION_MS = 250L
-    const val MAX_DURATION_MS = 90_000L
+    const val MAX_DURATION_MS = 180_000L
 
     fun minSamples(sampleRateHz: Int = VadStateMachine.SAMPLE_RATE_HZ): Int =
         ((sampleRateHz.toLong() * MIN_DURATION_MS) / 1000L).toInt()

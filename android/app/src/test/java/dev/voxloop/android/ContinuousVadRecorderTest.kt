@@ -154,14 +154,15 @@ class ContinuousVadRecorderTest {
     }
 
     @Test
-    fun vadEnforcesMaxUtteranceCapAt45Seconds() {
+    fun vadEnforcesMaxUtteranceCapAt180Seconds() {
         val vad = VadStateMachine(silenceTimeoutMs = 2000L, sensitivity = VadSensitivity.MEDIUM)
+        val frame = speechFrame(0.25)
         var now = 1_000L
         var emitted: ShortArray? = null
 
-        // Continuous speech for 46 seconds (2300 frames)
-        for (i in 0 until 2300) {
-            val res = vad.processFrame(speechFrame(0.25), now)
+        // Continuous speech for 181 seconds (9050 frames @ 20ms)
+        for (i in 0 until 9_050) {
+            val res = vad.processFrame(frame, now)
             if (res.completedUtterancePcm != null) {
                 emitted = res.completedUtterancePcm
                 break
@@ -169,7 +170,7 @@ class ContinuousVadRecorderTest {
             now += 20L
         }
 
-        assertNotNull("Expected max 45s utterance cap to flush automatically", emitted)
+        assertNotNull("Expected max 180s utterance cap to flush automatically", emitted)
         assertEquals(
             (VadStateMachine.MAX_UTTERANCE_MS / VadStateMachine.FRAME_DURATION_MS).toInt() *
                 VadStateMachine.FRAME_SAMPLES,

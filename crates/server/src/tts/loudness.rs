@@ -1032,7 +1032,7 @@ mod tests {
 
         let max_abs = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
         assert!(
-            max_abs <= 0.90 && max_abs < 1.0,
+            max_abs <= 0.90,
             "expected peak <= 0.90 with zero hard clipping, got {max_abs}"
         );
         // Verify smooth monotonic compression inside the soft knee (0.78..0.891)

@@ -1,0 +1,305 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use voxloop_core::DEFAULT_PREVIEW_SECS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "snake_case")]
+pub enum TtsProviderKind {
+    LocalKokoro,
+    FishAudio,
+    Deepgram,
+    OpenaiCompat,
+    Elevenlabs,
+    GoogleChirp,
+    None,
+}
+
+impl TtsProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LocalKokoro => "local_kokoro",
+            Self::FishAudio => "fish_audio",
+            Self::Deepgram => "deepgram",
+            Self::OpenaiCompat => "openai_compat",
+            Self::Elevenlabs => "elevenlabs",
+            Self::GoogleChirp => "google_chirp",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum ModelTarget {
+    All,
+    Kokoro,
+    Parakeet,
+    Speaker,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "voxloop-server",
+    version,
+    about = "Central VoxLoop server (HTTP/SSE + SQLite WAL + Kokoro TTS + Parakeet STT + Web Push)"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
+    #[command(flatten)]
+    pub serve: ServeArgs,
+}
+
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum Command {
+    /// Start the HTTP + SSE server (default when no subcommand is given)
+    Serve(ServeArgs),
+    /// Download local ONNX models (Kokoro-82M Q8 TTS and/or Parakeet TDT 0.6B v3 STT)
+    DownloadModels(DownloadModelsArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServeArgs {
+    /// Bind address for the HTTP server
+    #[arg(long, env = "VOXLOOP_BIND", default_value = "127.0.0.1:8787")]
+    pub bind: SocketAddr,
+
+    /// Persistent data directory for SQLite DB, audio cache, and ONNX models
+    #[arg(long, env = "VOXLOOP_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+
+    /// Optional directory containing the built static PWA (e.g. web/dist)
+    #[arg(long, env = "VOXLOOP_WEB_DIR")]
+    pub web_dir: Option<PathBuf>,
+
+    /// Optional Bearer write token protecting agent CLI endpoints (POST /messages)
+    #[arg(long, env = "VOXLOOP_TOKEN")]
+    pub token: Option<String>,
+
+    /// TTS synthesis backend
+    #[arg(
+        long,
+        env = "TTS_PROVIDER",
+        value_enum,
+        default_value_t = TtsProviderKind::LocalKokoro
+    )]
+    pub tts_provider: TtsProviderKind,
+
+    /// Optional default TTS voice overriding deterministic per-peer voice selection
+    #[arg(long, env = "TTS_DEFAULT_VOICE")]
+    pub default_voice: Option<String>,
+
+    /// Optional announcer voice for prepending "New message from <session>." (set to "none" to disable)
+    #[arg(long, env = "TTS_INTRO_VOICE", default_value = "bf_emma")]
+    pub intro_voice: String,
+
+    /// Silent lead-in milliseconds prepended to spoken messages to wake Bluetooth audio links (0 disables)
+    #[arg(long, env = "TTS_LEAD_IN_MS", default_value_t = 0)]
+    pub lead_in_ms: u32,
+
+    /// Default auto-send preview countdown seconds after STT completes
+    #[arg(
+        long,
+        env = "VOXLOOP_DEFAULT_PREVIEW_SECS",
+        default_value_t = DEFAULT_PREVIEW_SECS
+    )]
+    pub default_preview_secs: u32,
+
+    /// VAPID contact subject for Web Push JWTs (mailto: or https:// URI)
+    #[arg(
+        long,
+        env = "VOXLOOP_VAPID_SUBJECT",
+        default_value = "mailto:voxloop@example.com"
+    )]
+    pub vapid_subject: String,
+
+    /// Optional OpenAI-compatible chat completions base URL for Stage-2 dispatch routing
+    #[arg(long, env = "DISPATCH_LLM_URL")]
+    pub dispatch_llm_url: Option<String>,
+
+    /// Optional model name for Stage-2 dispatch LLM routing
+    #[arg(long, env = "DISPATCH_LLM_MODEL")]
+    pub dispatch_llm_model: Option<String>,
+
+    /// Optional Bearer API key for Stage-2 dispatch LLM routing
+    #[arg(long, env = "DISPATCH_LLM_API_KEY")]
+    pub dispatch_llm_api_key: Option<String>,
+
+    /// Timeout in milliseconds for Stage-2 dispatch LLM routing calls
+    #[arg(long, env = "DISPATCH_LLM_TIMEOUT_MS", default_value_t = 1500)]
+    pub dispatch_llm_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DownloadModelsArgs {
+    /// Which model bundle(s) to download
+    #[arg(long, value_enum, default_value_t = ModelTarget::All)]
+    pub models: ModelTarget,
+
+    /// Persistent data directory where models/<name> will be stored
+    #[arg(long, env = "VOXLOOP_DATA_DIR")]
+    pub data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub bind: SocketAddr,
+    pub data_dir: PathBuf,
+    pub web_dir: Option<PathBuf>,
+    pub token: Option<String>,
+    pub tts_provider: TtsProviderKind,
+    pub default_voice: Option<String>,
+    pub intro_voice: Option<String>,
+    pub lead_in_ms: u32,
+    pub default_preview_secs: u32,
+    pub vapid_subject: String,
+    pub dispatch_llm_url: Option<String>,
+    pub dispatch_llm_model: Option<String>,
+    pub dispatch_llm_api_key: Option<String>,
+    pub dispatch_llm_timeout_ms: u64,
+}
+
+impl ServerConfig {
+    pub fn from_serve_args(args: ServeArgs) -> Self {
+        let data_dir = resolve_data_dir(args.data_dir);
+        let web_dir = args.web_dir.or_else(|| {
+            let candidate = PathBuf::from("web/dist");
+            if candidate.is_dir() {
+                Some(candidate)
+            } else {
+                None
+            }
+        });
+        let token = args.token.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+
+        let default_voice = args.default_voice.and_then(|v| {
+            let trimmed = v.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+
+        let intro_voice = {
+            let trimmed = args.intro_voice.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("false")
+            {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
+        let trim_non_empty = |opt: Option<String>| -> Option<String> {
+            opt.and_then(|v| {
+                let trimmed = v.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            })
+        };
+
+        let dispatch_llm_url = trim_non_empty(args.dispatch_llm_url);
+        let dispatch_llm_model = trim_non_empty(args.dispatch_llm_model);
+        let dispatch_llm_api_key = trim_non_empty(args.dispatch_llm_api_key);
+        let dispatch_llm_timeout_ms = if args.dispatch_llm_timeout_ms == 0 {
+            1500
+        } else {
+            args.dispatch_llm_timeout_ms
+        };
+
+        Self {
+            bind: args.bind,
+            data_dir,
+            web_dir,
+            token,
+            tts_provider: args.tts_provider,
+            default_voice,
+            intro_voice,
+            lead_in_ms: args.lead_in_ms,
+            default_preview_secs: args.default_preview_secs,
+            vapid_subject: args.vapid_subject,
+            dispatch_llm_url,
+            dispatch_llm_model,
+            dispatch_llm_api_key,
+            dispatch_llm_timeout_ms,
+        }
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("voxloop.db")
+    }
+
+    pub fn audio_dir(&self) -> PathBuf {
+        self.data_dir.join("audio")
+    }
+
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.data_dir.join("attachments")
+    }
+
+    pub fn models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    pub fn kokoro_dir(&self) -> PathBuf {
+        self.models_dir().join("kokoro")
+    }
+
+    pub fn parakeet_dir(&self) -> PathBuf {
+        self.models_dir().join("parakeet-v3")
+    }
+
+    pub fn speaker_dir(&self) -> PathBuf {
+        self.models_dir().join("speaker")
+    }
+}
+
+pub fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(dir) = override_dir {
+        return dir;
+    }
+    if let Some(base) = dirs::data_dir() {
+        return base.join("voxloop");
+    }
+    PathBuf::from(".voxloop-data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_google_chirp_tts_provider_cli_flag() {
+        let cli = Cli::try_parse_from(["voxloop-server", "--tts-provider", "google_chirp"])
+            .expect("google_chirp should parse");
+        assert_eq!(cli.serve.tts_provider, TtsProviderKind::GoogleChirp);
+        assert_eq!(cli.serve.tts_provider.as_str(), "google_chirp");
+    }
+
+    #[test]
+    fn lead_in_ms_defaults_to_zero_and_remains_configurable() {
+        let default_cli = Cli::try_parse_from(["voxloop-server"]).expect("default args");
+        assert_eq!(default_cli.serve.lead_in_ms, 0);
+
+        let override_cli = Cli::try_parse_from(["voxloop-server", "--lead-in-ms", "500"])
+            .expect("override args");
+        assert_eq!(override_cli.serve.lead_in_ms, 500);
+    }
+}

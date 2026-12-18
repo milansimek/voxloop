@@ -1,0 +1,1328 @@
+import { matchDispatchTarget, transcribeAudio } from './api';
+import {
+  cancelNativeRecording,
+  hasNativeAudioCapture,
+  isTauri,
+  startNativeRecording,
+  stopNativeRecording,
+  subscribeNativeAudioLevel,
+} from './tauri';
+import {
+  DEFAULT_PREVIEW_SECS,
+  type ComposerMode,
+  type DispatchCandidate,
+  type DispatchMatchResponse,
+  type PreviewSecs,
+  type ReplyVia,
+  type RoutableSession,
+  type VoiceMessage,
+} from './types';
+import { encodeMonoWav16k } from './vad.svelte';
+
+export type PttPhase = 'idle' | 'recording' | 'transcribing' | 'matching' | 'preview';
+
+function computeMessageAgeSecs(createdAt: string): number | null {
+  const ts = Date.parse(createdAt);
+  if (Number.isNaN(ts)) return null;
+  return Math.max(0, Math.floor((Date.now() - ts) / 1000));
+}
+
+export function formatMatchReason(
+  res: DispatchMatchResponse | null,
+  selectedTarget: RoutableSession | null,
+): string | null {
+  if (!res || !selectedTarget) return null;
+  if (res.matched && res.matched.session.peer === selectedTarget.peer) {
+    const reason = res.matched.reason?.trim() || res.routed_by?.trim();
+    return reason ? reason.replace(/_/g, ' ') : null;
+  }
+  const cand = res.candidates?.find((c) => c.session.peer === selectedTarget.peer);
+  if (cand?.reason?.trim()) {
+    return cand.reason.trim().replace(/_/g, ' ');
+  }
+  return null;
+}
+
+const HOLD_THRESHOLD_MS = 260;
+const MIN_AUDIO_MS = 180;
+const MIN_AUDIO_BYTES = 600;
+const RESTART_COOLDOWN_MS = 180;
+const GET_USER_MEDIA_TIMEOUT_MS = 6000;
+const VU_INTERVAL_MS = 40;
+const IDLE_VU = [0.16, 0.16, 0.16, 0.16, 0.16];
+
+export interface PttControllerHooks {
+  getBaseUrl: () => string;
+  getPreviewSecs: () => PreviewSecs;
+  getStripFillers: () => boolean;
+  getVerifySpeaker?: () => boolean;
+  getComposerMode: () => ComposerMode;
+  getActiveReplyMessage: () => VoiceMessage | undefined;
+  getPinnedDispatchTarget: () => RoutableSession | null;
+  getActiveStickyTarget?: () => RoutableSession | null;
+  getSessions: () => RoutableSession[];
+  refreshSessions: () => Promise<RoutableSession[]>;
+  canRecord: () => boolean;
+  onBeforeRecord: () => void;
+  onCommitReply: (text: string, via: ReplyVia) => Promise<boolean>;
+  onCommitDispatch: (
+    target: RoutableSession,
+    text: string,
+    opts?: { routingNote?: string },
+  ) => Promise<boolean>;
+}
+
+function pickRecorderMime(): { mimeType: string; ext: string } {
+  if (typeof MediaRecorder === 'undefined') {
+    return { mimeType: '', ext: 'webm' };
+  }
+  const candidates: Array<{ mimeType: string; ext: string }> = [
+    { mimeType: 'audio/webm;codecs=opus', ext: 'webm' },
+    { mimeType: 'audio/ogg;codecs=opus', ext: 'ogg' },
+    { mimeType: 'audio/webm', ext: 'webm' },
+    { mimeType: 'audio/mp4', ext: 'm4a' },
+  ];
+  for (const c of candidates) {
+    if (MediaRecorder.isTypeSupported(c.mimeType)) {
+      return c;
+    }
+  }
+  return { mimeType: '', ext: 'webm' };
+}
+
+export class PttController {
+  phase = $state<PttPhase>('idle');
+  vuBars = $state<number[]>([...IDLE_VU]);
+  recordingMs = $state(0);
+  toggleLocked = $state(false);
+
+  previewMode = $state<ComposerMode>('reply');
+  previewText = $state('');
+  previewPaused = $state(false);
+  previewRemainingMs = $state(0);
+  previewTotalMs = $state(0);
+  dispatchMatch = $state<DispatchMatchResponse | null>(null);
+  dispatchCandidates = $state<DispatchCandidate[]>([]);
+  selectedTarget = $state<RoutableSession | null>(null);
+  addressPhrase = $state<string | null>(null);
+  autoRoutedFromNotify = $state(false);
+  routedBySticky = $state(false);
+  overrideSourcePeer = $state<string | null>(null);
+  originalTranscript = $state('');
+  lastInferenceMs = $state<number | null>(null);
+  lastDetectedLang = $state<string | null>(null);
+  submitting = $state(false);
+  error = $state<string | null>(null);
+
+  private hooks: PttControllerHooks;
+  private recordingMode: ComposerMode = 'reply';
+  private recorder: MediaRecorder | null = null;
+  private stream: MediaStream | null = null;
+  private audioCtx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private pcmNode: ScriptProcessorNode | null = null;
+  private pcmMuteGain: GainNode | null = null;
+  private pcmChunks: Float32Array[] = [];
+  private pcmSampleRate = 48000;
+  private usingPcmFallback = false;
+  private usingNativeCapture = false;
+  private nativeAudioSupported: boolean | null = null;
+  private unlistenNativeLevel: (() => void) | null = null;
+  private nativeLevelListenerPromise: Promise<void> | null = null;
+  private nativeClosingPromise: Promise<void> | null = null;
+  private recorderStopTimer: number | null = null;
+  private vuTimerId: number | null = null;
+  private wakeLock: WakeLockSentinel | null = null;
+  private chunks: Blob[] = [];
+  private recordStartedAt = 0;
+  private pressStartedAt = 0;
+  private recordExt = 'webm';
+  private recordMime = 'audio/webm;codecs=opus';
+  private discardRecording = false;
+  private countdownTimer: number | null = null;
+  private lastTickAt = 0;
+  private recClockTimer: number | null = null;
+  private closingPromise: Promise<void> | null = null;
+  private lastStopAt = 0;
+  private startingRecording = $state(false);
+  private externalHeld = false;
+  private startingExternal = false;
+  private pendingStop = false;
+  private pendingCancel = false;
+  private startAttemptId = 0;
+
+  constructor(hooks: PttControllerHooks) {
+    this.hooks = hooks;
+  }
+
+  get isStartingRecording(): boolean {
+    return this.startingRecording;
+  }
+
+  get isRecording(): boolean {
+    return this.phase === 'recording' || this.startingRecording;
+  }
+
+  get previewProgress(): number {
+    if (this.previewTotalMs <= 0) return 0;
+    return Math.max(0, Math.min(1, this.previewRemainingMs / this.previewTotalMs));
+  }
+
+  async onPointerDown(event: PointerEvent): Promise<void> {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    if (!this.hooks.canRecord()) return;
+
+    const target = event.currentTarget as HTMLElement | null;
+    if (target && typeof target.setPointerCapture === 'function') {
+      try {
+        target.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore capture failures
+      }
+    }
+
+    if (this.phase === 'recording') {
+      // Second tap in toggle-locked mode stops recording
+      if (this.toggleLocked) {
+        this.stopRecording(false);
+      }
+      return;
+    }
+
+    if (this.phase === 'transcribing' || this.phase === 'matching') return;
+
+    if (this.phase === 'preview') {
+      this.cancelPreview();
+    }
+
+    this.pressStartedAt = performance.now();
+    this.toggleLocked = false;
+    this.pendingStop = false;
+    this.pendingCancel = false;
+    await this.startRecording();
+    if (this.pendingCancel && (this.phase as PttPhase) === 'recording') {
+      this.stopRecording(true);
+    } else if (this.pendingStop && !this.toggleLocked && (this.phase as PttPhase) === 'recording') {
+      this.stopRecording(false);
+    }
+  }
+
+  onPointerUp(): void {
+    if (this.startingRecording && this.phase !== 'recording') {
+      const heldMs = performance.now() - this.pressStartedAt;
+      if (heldMs < HOLD_THRESHOLD_MS) {
+        this.toggleLocked = true;
+      } else {
+        this.pendingStop = true;
+      }
+      return;
+    }
+    if (this.phase !== 'recording') return;
+    if (this.toggleLocked) return;
+
+    const heldMs = performance.now() - this.pressStartedAt;
+    if (heldMs < HOLD_THRESHOLD_MS) {
+      // Quick click/tap switches into hands-free toggle recording mode
+      this.toggleLocked = true;
+      return;
+    }
+
+    this.stopRecording(false);
+  }
+
+  onPointerCancel(): void {
+    if (this.startingRecording && !this.toggleLocked) {
+      this.pendingStop = true;
+      return;
+    }
+    if (this.phase !== 'recording') return;
+    if (!this.toggleLocked) {
+      this.stopRecording(false);
+    }
+  }
+
+  async startExternal(): Promise<void> {
+    if (!this.hooks.canRecord()) return;
+    if (
+      this.startingExternal ||
+      this.startingRecording ||
+      this.phase === 'recording' ||
+      this.phase === 'transcribing' ||
+      this.phase === 'matching'
+    ) {
+      return;
+    }
+    if (this.lastStopAt > 0 && performance.now() - this.lastStopAt < RESTART_COOLDOWN_MS) {
+      return;
+    }
+    if (this.phase === 'preview') {
+      this.cancelPreview();
+    }
+    this.toggleLocked = false;
+    this.externalHeld = true;
+    this.pendingStop = false;
+    this.pendingCancel = false;
+    this.startingExternal = true;
+    try {
+      await this.startRecording();
+    } finally {
+      this.startingExternal = false;
+    }
+    // If key was released or cancelled while getUserMedia was still opening, finish cleanly right away.
+    if (this.pendingCancel && (this.phase as PttPhase) === 'recording') {
+      this.stopRecording(true);
+    } else if ((!this.externalHeld || this.pendingStop) && (this.phase as PttPhase) === 'recording') {
+      this.stopRecording(false);
+    }
+  }
+
+  stopExternal(): void {
+    this.externalHeld = false;
+    this.pendingStop = true;
+    if (this.phase === 'recording') {
+      this.stopRecording(false);
+      return;
+    }
+    if (this.startingRecording) {
+      // Abort in-flight mic startup immediately so the HUD never stays stuck on "Listening".
+      this.startAttemptId += 1;
+      this.startingRecording = false;
+      this.startingExternal = false;
+      if (this.nativeAudioSupported) {
+        void cancelNativeRecording();
+      }
+    }
+  }
+
+  cancelRecording(): void {
+    this.externalHeld = false;
+    this.pendingCancel = true;
+    this.pendingStop = false;
+    if (this.phase === 'recording') {
+      this.stopRecording(true);
+      return;
+    }
+    if (this.startingRecording) {
+      this.startAttemptId += 1;
+      this.startingRecording = false;
+      this.startingExternal = false;
+      this.error = null;
+      if (this.nativeAudioSupported) {
+        void cancelNativeRecording();
+      }
+    }
+  }
+
+  pausePreview(): void {
+    if (this.phase !== 'preview') return;
+    this.previewPaused = true;
+    this.clearCountdownTimer();
+  }
+
+  updatePreviewText(next: string): void {
+    this.previewText = next;
+    this.pausePreview();
+  }
+
+  selectDispatchTarget(session: RoutableSession): void {
+    this.selectedTarget = session;
+    this.routedBySticky = false;
+    this.error = null;
+    this.pausePreview();
+  }
+
+  switchBackToReply(): void {
+    if (this.phase !== 'preview' || !this.autoRoutedFromNotify) return;
+    const restored = this.originalTranscript || this.previewText;
+    this.previewMode = 'reply';
+    this.previewText = restored;
+    this.clearDispatchState();
+    this.error = null;
+    this.pausePreview();
+  }
+
+  async checkNotifyTextOverride(text: string, activeMsg: VoiceMessage): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (this.phase === 'recording' || this.phase === 'transcribing' || this.phase === 'matching') {
+      return false;
+    }
+    if (this.phase === 'preview') {
+      this.cancelPreview();
+    }
+    this.lastInferenceMs = null;
+    this.lastDetectedLang = null;
+    const rerouted = await this.tryReplySmartOverride(trimmed, activeMsg, false, false);
+    if (!rerouted) {
+      this.phase = 'idle';
+      return false;
+    }
+    return true;
+  }
+
+  async previewTextDispatch(text: string): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    if (this.phase === 'recording' || this.phase === 'transcribing' || this.phase === 'matching') {
+      return false;
+    }
+    if (this.phase === 'preview') {
+      this.cancelPreview();
+    }
+    this.lastInferenceMs = null;
+    this.lastDetectedLang = null;
+    await this.resolveDispatchPreview(trimmed, false);
+    return this.phase === 'preview';
+  }
+
+  cancelPreview(): void {
+    this.clearCountdownTimer();
+    this.previewText = '';
+    this.previewPaused = false;
+    this.previewRemainingMs = 0;
+    this.previewTotalMs = 0;
+    this.clearDispatchState();
+    this.error = null;
+    if (this.phase === 'preview') {
+      this.phase = 'idle';
+    }
+  }
+
+  async commitPreview(): Promise<void> {
+    if (this.phase !== 'preview' || this.submitting) return;
+    const text = this.previewText.trim();
+    if (!text) {
+      this.cancelPreview();
+      return;
+    }
+
+    if (this.previewMode === 'dispatch' && !this.selectedTarget) {
+      this.error = 'Choose a target agent session first.';
+      this.pausePreview();
+      return;
+    }
+
+    this.clearCountdownTimer();
+    this.submitting = true;
+    this.error = null;
+    try {
+      const routingNote =
+        this.previewMode === 'dispatch'
+          ? this.routedBySticky
+            ? '60s lock'
+            : this.autoRoutedFromNotify
+              ? (formatMatchReason(this.dispatchMatch, this.selectedTarget) ?? 'explicit address')
+              : undefined
+          : undefined;
+      const ok =
+        this.previewMode === 'dispatch' && this.selectedTarget
+          ? await this.hooks.onCommitDispatch(
+              this.selectedTarget,
+              text,
+              routingNote ? { routingNote } : undefined,
+            )
+          : await this.hooks.onCommitReply(text, 'voice');
+      if (ok) {
+        this.previewText = '';
+        this.previewPaused = false;
+        this.previewRemainingMs = 0;
+        this.previewTotalMs = 0;
+        this.clearDispatchState();
+        this.phase = 'idle';
+      } else {
+        this.previewPaused = true;
+      }
+    } finally {
+      this.submitting = false;
+    }
+  }
+
+  destroy(): void {
+    this.clearCountdownTimer();
+    this.clearRecorderStopTimer();
+    this.stopRecording(true);
+    this.unlistenNativeLevel?.();
+    this.unlistenNativeLevel = null;
+    this.nativeLevelListenerPromise = null;
+  }
+
+  private async ensureNativeAudioSupport(): Promise<boolean> {
+    if (this.nativeAudioSupported !== null) {
+      return this.nativeAudioSupported;
+    }
+    if (!isTauri()) {
+      this.nativeAudioSupported = false;
+      return false;
+    }
+    this.nativeAudioSupported = await hasNativeAudioCapture();
+    return this.nativeAudioSupported;
+  }
+
+  private async ensureNativeLevelListener(): Promise<void> {
+    if (this.unlistenNativeLevel) return;
+    if (!this.nativeLevelListenerPromise) {
+      this.nativeLevelListenerPromise = subscribeNativeAudioLevel((level) => {
+        if (!this.usingNativeCapture || this.phase !== 'recording') return;
+        if (level.vuBars.length > 0) {
+          this.vuBars = level.vuBars;
+        }
+        if (Number.isFinite(level.elapsedMs) && level.elapsedMs >= 0) {
+          this.recordingMs = level.elapsedMs;
+        }
+      }).then((fn) => {
+        this.unlistenNativeLevel = fn;
+      });
+    }
+    await this.nativeLevelListenerPromise;
+  }
+
+  private clearRecorderStopTimer(): void {
+    if (this.recorderStopTimer !== null) {
+      window.clearTimeout(this.recorderStopTimer);
+      this.recorderStopTimer = null;
+    }
+  }
+
+  private requestMicStream(): Promise<MediaStream> {
+    return new Promise<MediaStream>((resolve, reject) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(
+          new Error(
+            'Microphone did not respond. Open VoxLoop and check microphone permissions.',
+          ),
+        );
+      }, GET_USER_MEDIA_TIMEOUT_MS);
+
+      navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
+        .then(
+          (stream) => {
+            window.clearTimeout(timer);
+            if (settled) {
+              for (const track of stream.getTracks()) {
+                track.stop();
+              }
+              return;
+            }
+            settled = true;
+            resolve(stream);
+          },
+          (err) => {
+            window.clearTimeout(timer);
+            if (settled) return;
+            settled = true;
+            reject(err);
+          },
+        );
+    });
+  }
+
+  private async startRecording(): Promise<void> {
+    if (this.startingRecording) return;
+    const attemptId = ++this.startAttemptId;
+    this.startingRecording = true;
+    this.error = null;
+    this.recordingMs = 0;
+    this.vuBars = [...IDLE_VU];
+    this.recordingMode = this.hooks.getComposerMode();
+    this.hooks.onBeforeRecord();
+
+    const useNative = await this.ensureNativeAudioSupport();
+    if (
+      attemptId !== this.startAttemptId ||
+      this.pendingCancel ||
+      this.pendingStop ||
+      (this.startingExternal && !this.externalHeld)
+    ) {
+      if (attemptId === this.startAttemptId) {
+        this.startingRecording = false;
+      }
+      return;
+    }
+
+    if (useNative) {
+      try {
+        if (this.nativeClosingPromise) {
+          await this.nativeClosingPromise;
+        }
+        if (
+          attemptId !== this.startAttemptId ||
+          this.pendingCancel ||
+          this.pendingStop ||
+          (this.startingExternal && !this.externalHeld)
+        ) {
+          return;
+        }
+
+        await this.ensureNativeLevelListener();
+        await startNativeRecording();
+
+        if (
+          attemptId !== this.startAttemptId ||
+          this.pendingCancel ||
+          this.pendingStop ||
+          (this.startingExternal && !this.externalHeld)
+        ) {
+          void cancelNativeRecording();
+          return;
+        }
+
+        this.usingNativeCapture = true;
+        this.usingPcmFallback = false;
+        this.recorder = null;
+        this.discardRecording = false;
+        this.recordMime = 'audio/wav';
+        this.recordExt = 'wav';
+        this.recordStartedAt = performance.now();
+        this.recordingMs = 0;
+        this.phase = 'recording';
+        this.startRecordingClock();
+        void this.acquireWakeLock();
+      } catch (err) {
+        if (attemptId !== this.startAttemptId || this.pendingCancel) {
+          return;
+        }
+        this.usingNativeCapture = false;
+        this.phase = 'idle';
+        const msg = err instanceof Error ? err.message : String(err || 'Microphone capture failed.');
+        this.error = msg || 'Microphone capture failed.';
+      } finally {
+        if (attemptId === this.startAttemptId) {
+          this.startingRecording = false;
+        }
+      }
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.startingRecording = false;
+      this.error = 'Microphone capture is unavailable in this browser context.';
+      return;
+    }
+
+    try {
+      if (this.closingPromise) {
+        await this.closingPromise;
+      }
+      if (this.lastStopAt > 0) {
+        const remaining = RESTART_COOLDOWN_MS - (performance.now() - this.lastStopAt);
+        if (remaining > 0) {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, remaining);
+          });
+        }
+      }
+      if (
+        attemptId !== this.startAttemptId ||
+        this.pendingCancel ||
+        this.pendingStop ||
+        (this.startingExternal && !this.externalHeld)
+      ) {
+        return;
+      }
+
+      const stream = await this.requestMicStream();
+      if (
+        attemptId !== this.startAttemptId ||
+        this.pendingCancel ||
+        this.pendingStop ||
+        (this.startingExternal && !this.externalHeld)
+      ) {
+        for (const track of stream.getTracks()) {
+          track.stop();
+        }
+        return;
+      }
+      this.stream = stream;
+
+      const picked = pickRecorderMime();
+      this.recordMime = picked.mimeType || 'audio/webm';
+      this.recordExt = picked.ext;
+      this.chunks = [];
+      this.pcmChunks = [];
+      this.usingPcmFallback = false;
+      this.usingNativeCapture = false;
+      this.discardRecording = false;
+      this.recordStartedAt = performance.now();
+      this.recordingMs = 0;
+
+      let startedNativeRecorder = false;
+      if (typeof MediaRecorder !== 'undefined') {
+        try {
+          const options: MediaRecorderOptions = picked.mimeType
+            ? { mimeType: picked.mimeType }
+            : {};
+          const recorder = new MediaRecorder(stream, options);
+          this.recorder = recorder;
+
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) {
+              this.chunks.push(ev.data);
+            }
+          };
+
+          recorder.onerror = () => {
+            this.clearRecorderStopTimer();
+            this.chunks = [];
+            this.releaseMediaResources();
+            if (this.phase === 'recording') {
+              this.phase = 'idle';
+              this.error = 'Microphone recording failed. Try again.';
+            }
+          };
+
+          recorder.onstop = () => {
+            this.clearRecorderStopTimer();
+            const elapsed = performance.now() - this.recordStartedAt;
+            const shouldDiscard = this.discardRecording;
+            const mime = recorder.mimeType || this.recordMime;
+            const blob = new Blob(this.chunks, { type: mime });
+            this.chunks = [];
+            this.releaseMediaResources();
+
+            if (shouldDiscard) {
+              this.phase = 'idle';
+              return;
+            }
+            if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+              this.phase = 'idle';
+              this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
+              return;
+            }
+            void this.transcribeBlob(blob);
+          };
+
+          recorder.start(100);
+          startedNativeRecorder = true;
+        } catch {
+          // WebKitGTK on Linux compiles without MediaRecorder; fall back to Web Audio PCM -> WAV
+          this.recorder = null;
+        }
+      }
+
+      if (!startedNativeRecorder) {
+        this.usingPcmFallback = true;
+        this.recordMime = 'audio/wav';
+        this.recordExt = 'wav';
+      }
+
+      this.phase = 'recording';
+      this.startVuMeter(stream, this.usingPcmFallback);
+      this.startRecordingClock();
+      void this.acquireWakeLock();
+    } catch (err) {
+      if (attemptId !== this.startAttemptId || this.pendingCancel) {
+        return;
+      }
+      this.releaseMediaResources();
+      this.phase = 'idle';
+      const msg = err instanceof Error ? err.message : 'Microphone permission denied.';
+      this.error = msg.includes('Permission') || msg.includes('NotAllowed')
+        ? 'Microphone permission denied. Allow microphone access to use Hold-to-Talk.'
+        : msg;
+    } finally {
+      if (attemptId === this.startAttemptId) {
+        this.startingRecording = false;
+      }
+    }
+  }
+
+  private async finishNativeRecording(elapsed: number): Promise<void> {
+    const stopOnly = stopNativeRecording().finally(() => {
+      this.lastStopAt = performance.now();
+    });
+    const prevClosing = this.nativeClosingPromise;
+    const nextClosing = (prevClosing ?? Promise.resolve())
+      .then(() => stopOnly.then(() => undefined, () => undefined))
+      .finally(() => {
+        if (this.nativeClosingPromise === nextClosing) {
+          this.nativeClosingPromise = null;
+        }
+      });
+    this.nativeClosingPromise = nextClosing;
+
+    try {
+      const wavBuf = await stopOnly;
+      if (this.discardRecording || this.pendingCancel) {
+        this.phase = 'idle';
+        return;
+      }
+      const blob = new Blob([wavBuf], { type: 'audio/wav' });
+      if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+        this.phase = 'idle';
+        this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
+        return;
+      }
+      await this.transcribeBlob(blob);
+    } catch (err) {
+      this.phase = 'idle';
+      this.error =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Microphone capture stopped unexpectedly.';
+    }
+  }
+
+  private stopRecording(discard: boolean): void {
+    this.discardRecording = discard;
+    this.toggleLocked = false;
+    this.clearRecordingClock();
+
+    if (this.usingNativeCapture && this.phase === 'recording') {
+      const elapsed = performance.now() - this.recordStartedAt;
+      this.usingNativeCapture = false;
+      this.vuBars = [...IDLE_VU];
+      if (this.wakeLock) {
+        void this.wakeLock.release().catch(() => {});
+        this.wakeLock = null;
+      }
+      if (discard) {
+        this.phase = 'idle';
+        const cancelPromise = cancelNativeRecording().finally(() => {
+          this.lastStopAt = performance.now();
+        });
+        this.nativeClosingPromise = cancelPromise;
+        return;
+      }
+      // Transition out of 'recording' immediately so the HUD flips to "Transcribing…" without delay.
+      this.phase = 'transcribing';
+      this.error = null;
+      void this.finishNativeRecording(elapsed);
+      return;
+    }
+
+    if (this.recorder && this.recorder.state !== 'inactive') {
+      try {
+        this.clearRecorderStopTimer();
+        this.recorderStopTimer = window.setTimeout(() => {
+          this.recorderStopTimer = null;
+          if (this.phase === 'recording') {
+            this.chunks = [];
+            this.releaseMediaResources();
+            this.phase = 'idle';
+            this.error = 'Recording did not finalize cleanly. Try again.';
+          }
+        }, 1500);
+        this.recorder.stop();
+      } catch {
+        this.clearRecorderStopTimer();
+        this.releaseMediaResources();
+        this.phase = 'idle';
+      }
+      return;
+    }
+
+    if (this.usingPcmFallback && this.phase === 'recording') {
+      const elapsed = performance.now() - this.recordStartedAt;
+      const chunks = this.pcmChunks;
+      const sampleRate = this.pcmSampleRate;
+      this.pcmChunks = [];
+      this.usingPcmFallback = false;
+      this.releaseMediaResources();
+
+      if (discard) {
+        this.phase = 'idle';
+        return;
+      }
+      const blob = encodeMonoWav16k(chunks, sampleRate);
+      if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+        this.phase = 'idle';
+        this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
+        return;
+      }
+      void this.transcribeBlob(blob);
+      return;
+    }
+
+    this.releaseMediaResources();
+    if (this.phase === 'recording') {
+      this.phase = 'idle';
+    }
+  }
+
+  private async transcribeBlob(blob: Blob): Promise<void> {
+    this.phase = 'transcribing';
+    this.error = null;
+    try {
+      const resp = await transcribeAudio(
+        this.hooks.getBaseUrl(),
+        blob,
+        `reply.${this.recordExt}`,
+        this.hooks.getStripFillers(),
+        this.hooks.getVerifySpeaker?.() ?? false,
+      );
+      if (resp.speaker_rejected) {
+        this.phase = 'idle';
+        const scorePart =
+          typeof resp.speaker_score === 'number' ? ` (${resp.speaker_score.toFixed(2)})` : '';
+        this.error = `Ignored · other voice${scorePart}`;
+        return;
+      }
+      const trimmed = resp.text.trim();
+      this.lastInferenceMs = resp.inference_ms;
+      this.lastDetectedLang = resp.language ?? null;
+
+      if (!trimmed) {
+        this.phase = 'idle';
+        this.error = 'No speech detected. Speak closer to the microphone and try again.';
+        return;
+      }
+
+      if (this.recordingMode === 'dispatch') {
+        await this.resolveDispatchPreview(trimmed, true);
+        return;
+      }
+
+      const activeMsg = this.hooks.getActiveReplyMessage();
+      if (activeMsg) {
+        const rerouted = await this.tryReplySmartOverride(
+          trimmed,
+          activeMsg,
+          true,
+          activeMsg.mode === 'notify',
+        );
+        if (rerouted) {
+          return;
+        }
+      }
+
+      this.previewMode = 'reply';
+      this.clearDispatchState();
+
+      const previewSecs = this.hooks.getPreviewSecs();
+      if (previewSecs === 0) {
+        const ok = await this.hooks.onCommitReply(trimmed, 'voice');
+        if (ok) {
+          this.phase = 'idle';
+          return;
+        }
+        // If send failed, fall back to manual preview so the transcript is not lost
+        this.enterPreview(trimmed, -1);
+        return;
+      }
+
+      this.enterPreview(trimmed, previewSecs);
+    } catch (err) {
+      this.phase = 'idle';
+      if (err instanceof Error && err.message) {
+        this.error = /transcri/i.test(err.message)
+          ? err.message
+          : `Transcription failed: ${err.message}`;
+      } else {
+        this.error = 'Transcription failed.';
+      }
+    }
+  }
+
+  private async tryReplySmartOverride(
+    transcript: string,
+    activeMsg: VoiceMessage,
+    allowAutoSendZero: boolean,
+    allowStickyOverride: boolean,
+  ): Promise<boolean> {
+    this.phase = 'matching';
+    this.error = null;
+
+    try {
+      const hadSessions = this.hooks.getSessions().length > 0;
+      const sessionsPromise = this.hooks.refreshSessions();
+      const res = await matchDispatchTarget(
+        this.hooks.getBaseUrl(),
+        transcript,
+        activeMsg.mode === 'notify'
+          ? {
+              activeNotifyPeer: activeMsg.agent_peer,
+              activeNotifyAgeSecs: computeMessageAgeSecs(activeMsg.created_at),
+            }
+          : undefined,
+      );
+
+      let targetSession: RoutableSession | null = null;
+      let body = '';
+      let isSticky = false;
+
+      if (res.explicit_address && res.matched && res.matched.session.peer !== activeMsg.agent_peer) {
+        targetSession = res.matched.session;
+        body = (res.cleaned_body ?? '').trim();
+      } else if (!res.explicit_address && allowStickyOverride) {
+        const sticky = this.hooks.getActiveStickyTarget?.() ?? null;
+        if (sticky && sticky.peer !== activeMsg.agent_peer) {
+          targetSession = sticky;
+          body = transcript;
+          isSticky = true;
+        }
+      }
+
+      if (!targetSession) {
+        return false;
+      }
+
+      if (!hadSessions) {
+        await sessionsPromise;
+        if (isSticky) {
+          targetSession = this.hooks.getActiveStickyTarget?.() ?? targetSession;
+        }
+      }
+
+      this.previewMode = 'dispatch';
+      this.dispatchMatch = res;
+      this.dispatchCandidates = res.candidates ?? [];
+      this.addressPhrase = isSticky ? null : (res.address_phrase ?? null);
+      this.selectedTarget = targetSession;
+      this.autoRoutedFromNotify = true;
+      this.routedBySticky = isSticky;
+      this.overrideSourcePeer = activeMsg.agent_peer;
+      this.originalTranscript = transcript;
+
+      const previewSecs = this.hooks.getPreviewSecs();
+      const routingNote = isSticky
+        ? '60s lock'
+        : (formatMatchReason(res, targetSession) ?? 'explicit address');
+
+      if (allowAutoSendZero && previewSecs === 0 && body) {
+        const ok = await this.hooks.onCommitDispatch(targetSession, body, {
+          routingNote,
+        });
+        if (ok) {
+          this.clearDispatchState();
+          this.phase = 'idle';
+          return true;
+        }
+        this.enterPreview(body, -1);
+        return true;
+      }
+
+      if (body) {
+        const durationSecs: PreviewSecs =
+          !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
+        this.enterPreview(body, durationSecs);
+      } else {
+        this.enterPreview('', -1);
+      }
+      return true;
+    } catch {
+      // Matcher error should never break replying to an active card
+      return false;
+    }
+  }
+
+  private async resolveDispatchPreview(
+    transcript: string,
+    allowAutoSendZero: boolean,
+  ): Promise<void> {
+    this.phase = 'matching';
+    this.error = null;
+    this.previewMode = 'dispatch';
+    this.autoRoutedFromNotify = false;
+    this.routedBySticky = false;
+    this.overrideSourcePeer = null;
+    this.originalTranscript = '';
+
+    const previewSecs = this.hooks.getPreviewSecs();
+    const pinned = this.hooks.getPinnedDispatchTarget();
+
+    if (pinned) {
+      this.dispatchMatch = null;
+      this.dispatchCandidates = [];
+      this.addressPhrase = null;
+      this.selectedTarget = pinned;
+      if (this.hooks.getSessions().length === 0) {
+        void this.hooks.refreshSessions();
+      }
+      if (allowAutoSendZero && previewSecs === 0) {
+        const ok = await this.hooks.onCommitDispatch(pinned, transcript);
+        if (ok) {
+          this.clearDispatchState();
+          this.phase = 'idle';
+          return;
+        }
+        this.enterPreview(transcript, -1);
+        return;
+      }
+      const durationSecs: PreviewSecs =
+        !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
+      this.enterPreview(transcript, durationSecs);
+      return;
+    }
+
+    try {
+      const hadSessions = this.hooks.getSessions().length > 0;
+      const sessionsPromise = this.hooks.refreshSessions();
+      const res = await matchDispatchTarget(this.hooks.getBaseUrl(), transcript);
+      if (!hadSessions) {
+        await sessionsPromise;
+      }
+
+      this.dispatchMatch = res;
+      this.dispatchCandidates = res.candidates ?? [];
+
+      let body: string;
+      const sticky = !res.explicit_address ? (this.hooks.getActiveStickyTarget?.() ?? null) : null;
+
+      if (res.explicit_address && res.matched) {
+        this.addressPhrase = res.address_phrase ?? null;
+        this.selectedTarget = res.matched.session;
+        this.routedBySticky = false;
+        body = (res.cleaned_body ?? '').trim();
+      } else if (sticky) {
+        this.addressPhrase = null;
+        this.selectedTarget = sticky;
+        this.routedBySticky = true;
+        body = transcript;
+      } else {
+        this.addressPhrase = res.address_phrase ?? null;
+        this.selectedTarget = res.matched?.session ?? null;
+        this.routedBySticky = false;
+        const cleaned = (res.cleaned_body ?? '').trim();
+        body = cleaned || (res.matched ? '' : transcript);
+      }
+
+      if (!this.selectedTarget && this.dispatchCandidates.length === 0) {
+        await sessionsPromise;
+      }
+
+      if (allowAutoSendZero && previewSecs === 0 && this.selectedTarget && body) {
+        const ok = await this.hooks.onCommitDispatch(
+          this.selectedTarget,
+          body,
+          this.routedBySticky ? { routingNote: '60s lock' } : undefined,
+        );
+        if (ok) {
+          this.clearDispatchState();
+          this.phase = 'idle';
+          return;
+        }
+        this.enterPreview(body, -1);
+        return;
+      }
+
+      if (this.selectedTarget && body) {
+        const durationSecs: PreviewSecs =
+          !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
+        this.enterPreview(body, durationSecs);
+      } else {
+        this.enterPreview(body, -1);
+      }
+    } catch (err) {
+      await this.hooks.refreshSessions();
+      this.clearDispatchState();
+      this.error =
+        err instanceof Error
+          ? `Could not auto-match agent (${err.message}). Pick a target below.`
+          : 'Could not auto-match agent. Pick a target below.';
+      this.enterPreview(transcript, -1);
+    }
+  }
+
+  private clearDispatchState(): void {
+    this.dispatchMatch = null;
+    this.dispatchCandidates = [];
+    this.selectedTarget = null;
+    this.addressPhrase = null;
+    this.autoRoutedFromNotify = false;
+    this.routedBySticky = false;
+    this.overrideSourcePeer = null;
+    this.originalTranscript = '';
+  }
+
+  private enterPreview(text: string, previewSecs: PreviewSecs): void {
+    this.clearCountdownTimer();
+    this.previewText = text;
+    this.phase = 'preview';
+
+    if (previewSecs <= 0) {
+      this.previewPaused = true;
+      this.previewTotalMs = 0;
+      this.previewRemainingMs = 0;
+      return;
+    }
+
+    this.previewPaused = false;
+    this.previewTotalMs = previewSecs * 1000;
+    this.previewRemainingMs = this.previewTotalMs;
+    this.lastTickAt = performance.now();
+
+    this.countdownTimer = window.setInterval(() => {
+      if (this.previewPaused || this.phase !== 'preview') return;
+      const now = performance.now();
+      const delta = now - this.lastTickAt;
+      this.lastTickAt = now;
+      this.previewRemainingMs = Math.max(0, this.previewRemainingMs - delta);
+
+      if (this.previewRemainingMs <= 0) {
+        this.clearCountdownTimer();
+        void this.commitPreview();
+      }
+    }, 50);
+  }
+
+  private startVuMeter(stream: MediaStream, capturePcm: boolean): void {
+    try {
+      const AudioContextCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext })
+          .webkitAudioContext;
+      if (!AudioContextCtor) return;
+      const ctx = new AudioContextCtor();
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      analyser.smoothingTimeConstant = 0.68;
+      source.connect(analyser);
+
+      if (capturePcm) {
+        this.pcmSampleRate = ctx.sampleRate;
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const muteGain = ctx.createGain();
+        muteGain.gain.value = 0;
+        processor.onaudioprocess = (ev) => {
+          if (this.phase !== 'recording') return;
+          const input = ev.inputBuffer.getChannelData(0);
+          this.pcmChunks.push(new Float32Array(input));
+        };
+        source.connect(processor);
+        processor.connect(muteGain);
+        muteGain.connect(ctx.destination);
+        this.pcmNode = processor;
+        this.pcmMuteGain = muteGain;
+      }
+
+      this.audioCtx = ctx;
+      this.analyser = analyser;
+
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      // Use setInterval rather than requestAnimationFrame so live VU levels keep streaming
+      // to the floating Recording HUD even while the "main" window stays hidden.
+      const sampleVu = () => {
+        if (!this.analyser || this.phase !== 'recording') return;
+        if (this.audioCtx?.state === 'suspended') {
+          void this.audioCtx.resume().catch(() => {});
+        }
+        this.analyser.getByteFrequencyData(data);
+        const step = Math.max(1, Math.floor(data.length / 5));
+        const levels: number[] = [];
+        for (let b = 0; b < 5; b += 1) {
+          let sum = 0;
+          for (let j = 0; j < step; j += 1) {
+            sum += data[b * step + j] ?? 0;
+          }
+          const avg = sum / step / 255;
+          levels.push(Math.max(0.16, Math.min(1, 0.16 + avg * 1.45)));
+        }
+        this.vuBars = levels;
+      };
+      sampleVu();
+      this.vuTimerId = window.setInterval(sampleVu, VU_INTERVAL_MS);
+    } catch {
+      this.vuBars = [...IDLE_VU];
+    }
+  }
+
+  private startRecordingClock(): void {
+    this.clearRecordingClock();
+    this.recClockTimer = window.setInterval(() => {
+      if (this.phase === 'recording') {
+        this.recordingMs = Math.max(0, performance.now() - this.recordStartedAt);
+      }
+    }, 100);
+  }
+
+  private clearRecordingClock(): void {
+    if (this.recClockTimer !== null) {
+      window.clearInterval(this.recClockTimer);
+      this.recClockTimer = null;
+    }
+  }
+
+  private clearCountdownTimer(): void {
+    if (this.countdownTimer !== null) {
+      window.clearInterval(this.countdownTimer);
+      this.countdownTimer = null;
+    }
+  }
+
+  private async acquireWakeLock(): Promise<void> {
+    if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) return;
+    try {
+      this.wakeLock = await navigator.wakeLock.request('screen');
+    } catch {
+      this.wakeLock = null;
+    }
+  }
+
+  private releaseMediaResources(): void {
+    const hadMedia = Boolean(
+      this.audioCtx || this.stream || this.recorder || this.pcmNode || this.pcmMuteGain,
+    );
+    this.clearRecordingClock();
+
+    if (this.vuTimerId !== null) {
+      window.clearInterval(this.vuTimerId);
+      this.vuTimerId = null;
+    }
+    this.vuBars = [...IDLE_VU];
+
+    if (this.pcmNode) {
+      this.pcmNode.onaudioprocess = null;
+      try {
+        this.pcmNode.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.pcmNode = null;
+    }
+    if (this.pcmMuteGain) {
+      try {
+        this.pcmMuteGain.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+      this.pcmMuteGain = null;
+    }
+
+    if (this.audioCtx) {
+      const ctx = this.audioCtx;
+      this.audioCtx = null;
+      this.analyser = null;
+      const prevClosing = this.closingPromise;
+      const nextClosing = (prevClosing ?? Promise.resolve())
+        .then(() => ctx.close().catch(() => {}))
+        .finally(() => {
+          if (this.closingPromise === nextClosing) {
+            this.closingPromise = null;
+          }
+        });
+      this.closingPromise = nextClosing;
+    }
+
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) {
+        track.stop();
+      }
+      this.stream = null;
+    }
+
+    this.recorder = null;
+
+    if (hadMedia) {
+      this.lastStopAt = performance.now();
+    }
+
+    if (this.wakeLock) {
+      void this.wakeLock.release().catch(() => {});
+      this.wakeLock = null;
+    }
+  }
+}

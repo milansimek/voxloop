@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VoxLoop" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/vi_ground</item>
+        <item name="android:colorBackground">@color/vi_ground</item>
+        <item name="android:statusBarColor">@color/vi_ground</item>
+        <item name="android:navigationBarColor">@color/vi_ground</item>
+        <item name="colorPrimary">@color/vi_signal</item>
+        <item name="colorOnPrimary">@color/vi_ground</item>
+        <item name="colorSecondary">@color/vi_amber</item>
+        <item name="colorOnSecondary">@color/vi_ground</item>
+        <item name="colorSurface">@color/vi_surface</item>
+        <item name="colorOnSurface">@color/vi_ink</item>
+        <item name="colorOutline">@color/vi_border</item>
+    </style>
+
+    <style name="Theme.VoxLoop.BottomSheet" parent="ThemeOverlay.Material3.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.VoxLoop.BottomSheet</item>
+        <item name="colorPrimary">@color/vi_signal</item>
+        <item name="colorOnPrimary">@color/vi_ground</item>
+        <item name="colorSecondary">@color/vi_amber</item>
+        <item name="colorSurface">@color/vi_surface</item>
+        <item name="colorOnSurface">@color/vi_ink</item>
+        <item name="colorOutline">@color/vi_border</item>
+    </style>
+
+    <style name="Widget.VoxLoop.BottomSheet" parent="Widget.Material3.BottomSheet.Modal">
+        <item name="backgroundTint">@color/vi_surface</item>
+    </style>
+</resources>

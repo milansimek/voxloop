@@ -1,0 +1,15 @@
+[Desktop Entry]
+Categories={{#if categories}}{{{categories}}}{{else}}Utility;Audio;{{/if}}
+Comment={{#if comment}}{{{comment}}}{{else}}VoxLoop system tray companion for coding agents{{/if}}
+Exec=/usr/bin/voxloop-launch
+Icon={{{icon}}}
+Name={{{name}}}
+Terminal=false
+Type=Application
+StartupNotify=false
+StartupWMClass=voxloop-desktop
+Actions=Toggle;
+
+[Desktop Action Toggle]
+Name=Toggle VoxLoop
+Exec=/usr/bin/voxloop-launch --toggle

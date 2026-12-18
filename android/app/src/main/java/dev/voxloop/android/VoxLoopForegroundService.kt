@@ -1,0 +1,2173 @@
+package dev.voxloop.android
+
+import android.Manifest
+import android.app.ActivityOptions
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.PixelFormat
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Response
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.time.Instant
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
+
+class VoxLoopForegroundService : Service() {
+
+    private lateinit var prefs: VoxLoopPrefs
+    private lateinit var apiClient: VoxLoopApiClient
+    private lateinit var ttsPlayer: TtsAudioPlayer
+    private lateinit var externalMediaDetector: ExternalMediaDetector
+    private lateinit var vadRecorder: ContinuousVadRecorder
+    private lateinit var manualRecorder: ManualPttRecorder
+    private lateinit var notificationManager: NotificationManager
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val pttControlExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "voxloop-ptt-ctrl")
+    }
+    private val manualRecordingRequested = AtomicBoolean(false)
+    private val ourTtsPlaying = AtomicBoolean(false)
+    private var floatingBubble: FloatingPttBubble? = null
+    private val tempBalOverlayViews = mutableListOf<View>()
+    private var serviceDestroyed = false
+
+    private val openUrlDeduper = RecentUrlDeduper()
+    private val waitingMessages = ConcurrentHashMap<String, TrackedWaitingMessage>()
+    private val stickyRouter = StickyConversationRouter(STICKY_TARGET_TTL_MS)
+    private val alertNotificationId = AtomicInteger(2000)
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var activeEventSource: EventSource? = null
+    private var reconnectJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var stickyExpiryJob: Job? = null
+    private val vadRecoveryLock = Any()
+    private var vadRecoveryJob: Job? = null
+    private var vadRecoveryAttempt = 0
+    private var reconnectAttempt = 0
+    private val lastStreamActivityAt = AtomicLong(0L)
+    @Volatile private var lastNotificationSummary = ""
+    @Volatile private var lastKnownActiveSpeakerId = ""
+
+    private val userSpeakingLock = Any()
+    private var vadSpeaking = false
+    private var manualRecording = false
+    private var activeTranscriptions = 0
+    @Volatile private var activeRecordingStartedWallMs: Long = 0L
+
+    private val pendingRecordingAttachmentLock = Any()
+    private val pendingRecordingAttachmentIds = ArrayList<String>()
+    private var pendingSharedTextPrefix: String? = null
+    private val screenshotCaptureInFlight = AtomicBoolean(false)
+    private val recordingSessionToken = AtomicLong(0L)
+    @Volatile private var activeAttachmentUploadJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = VoxLoopPrefs(this)
+        apiClient = VoxLoopApiClient()
+        notificationManager = getSystemService(NotificationManager::class.java)
+        createNotificationChannels()
+
+        vadRecorder = ContinuousVadRecorder(
+            onStateUpdate = { phase, level ->
+                if (manualRecordingRequested.get()) return@ContinuousVadRecorder
+                val isSpeakingNow = phase == VadPhase.SPEAKING
+                if (isSpeakingNow && !vadSpeaking) {
+                    activeRecordingStartedWallMs = System.currentTimeMillis()
+                }
+                VoxLoopStateBus.update { st ->
+                    st.copy(vadPhase = phase, micLevel = level)
+                }
+                updateVadSpeaking(isSpeakingNow)
+                maybeUpdateNotification()
+            },
+            onUtteranceCaptured = { wavBytes ->
+                val startedAtMs = activeRecordingStartedWallMs
+                activeRecordingStartedWallMs = 0L
+                submitCapturedUtterance(
+                    wavBytes = wavBytes,
+                    isPtt = false,
+                    recordingStartedAtMs = startedAtMs,
+                )
+            },
+            onError = { errMsg ->
+                activeRecordingStartedWallMs = 0L
+                VoxLoopStateBus.update { it.copy(error = errMsg, vadPhase = VadPhase.IDLE, micLevel = 0f) }
+                updateVadSpeaking(false)
+                maybeUpdateNotification()
+            },
+            onInterrupted = { reason ->
+                scheduleVadRecovery(reason)
+            },
+            onAudioActive = {
+                synchronized(vadRecoveryLock) {
+                    vadRecoveryAttempt = 0
+                }
+                VoxLoopStateBus.update { st ->
+                    if (st.error?.startsWith("Microphone interrupted") == true) {
+                        st.copy(error = null)
+                    } else {
+                        st
+                    }
+                }
+            },
+        )
+
+        manualRecorder = ManualPttRecorder(
+            onLevelUpdate = { level ->
+                if (!manualRecordingRequested.get()) return@ManualPttRecorder
+                VoxLoopStateBus.update { st ->
+                    if (st.manualRecording) st.copy(micLevel = level) else st
+                }
+            },
+            onMaxDurationReached = { pcm ->
+                if (manualRecordingRequested.compareAndSet(true, false)) {
+                    val startedAtMs = activeRecordingStartedWallMs
+                    runOnPttExecutor {
+                        finishManualCaptureLocked(
+                            pcm = pcm,
+                            sendIfLongEnough = true,
+                            recordingStartedAtMs = startedAtMs,
+                        )
+                    }
+                }
+            },
+            onError = { errMsg ->
+                Log.w(TAG, "Manual PTT error: $errMsg")
+                manualRecordingRequested.set(false)
+                activeRecordingStartedWallMs = 0L
+                recordingSessionToken.incrementAndGet()
+                clearPendingRecordingAttachments()
+                updateManualRecording(false)
+                VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f, error = errMsg) }
+                runOnPttExecutor {
+                    if (prefs.alwaysListening && hasMicPermission()) {
+                        syncVadRecorder(true)
+                    }
+                }
+                maybeUpdateNotification(force = true)
+            },
+        )
+
+        ttsPlayer = TtsAudioPlayer(
+            context = this,
+            apiClient = apiClient,
+            getServerUrl = { prefs.serverUrl },
+            getToken = { prefs.token },
+            onPlayingChanged = { playing, messageId ->
+                ourTtsPlaying.set(playing)
+                vadRecorder.setTtsPlaying(playing)
+                VoxLoopStateBus.update { it.copy(isPlayingTts = playing) }
+                if (playing && messageId != null) {
+                    mainHandler.post { floatingBubble?.onMessagePlaybackStarted(messageId) }
+                } else if (!playing && ::externalMediaDetector.isInitialized) {
+                    externalMediaDetector.refresh()
+                }
+                maybeUpdateNotification()
+            },
+            onMessageFinished = { messageId, cancelled ->
+                if (!cancelled) {
+                    mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId) }
+                }
+            },
+        )
+
+        externalMediaDetector = ExternalMediaDetector(
+            context = this,
+            isOurTtsPlaying = { ourTtsPlaying.get() },
+            onExternalMediaChanged = { active ->
+                val hold = prefs.pauseDuringMediaPlayback && active
+                ttsPlayer.setExternalMediaPlaying(hold)
+                mainHandler.post { floatingBubble?.setMediaPausedIndicator(hold) }
+            },
+        )
+        externalMediaDetector.start()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                prefs.alwaysListening = false
+                prefs.backgroundServiceEnabled = false
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_LISTEN -> {
+                val next = !prefs.alwaysListening
+                if (next && !hasMicPermission()) {
+                    VoxLoopStateBus.update {
+                        it.copy(error = "Grant Microphone permission in VoxLoop to enable Hands-Free Listening.")
+                    }
+                } else {
+                    prefs.alwaysListening = next
+                }
+            }
+            ACTION_SET_LISTENING -> {
+                val enabled = intent.getBooleanExtra(EXTRA_ENABLED, false)
+                if (enabled && !hasMicPermission()) {
+                    VoxLoopStateBus.update {
+                        it.copy(error = "Microphone permission required.")
+                    }
+                } else {
+                    prefs.alwaysListening = enabled
+                }
+            }
+            ACTION_SET_FLOATING_BUBBLE -> {
+                val enabled = intent.getBooleanExtra(EXTRA_ENABLED, true)
+                prefs.floatingBubbleEnabled = enabled
+            }
+            ACTION_TOGGLE_FLOATING_BUBBLE -> {
+                val next = !prefs.floatingBubbleEnabled
+                if (next && !Settings.canDrawOverlays(this)) {
+                    prefs.floatingBubbleEnabled = false
+                    mainHandler.post {
+                        Toast.makeText(
+                            this,
+                            "Enable 'Display over other apps' in VoxLoop Settings.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } else {
+                    prefs.floatingBubbleEnabled = next
+                }
+            }
+            ACTION_RECONFIGURE -> {
+                // Reload prefs below and reconnect if server URL or token changed.
+                lastKnownActiveSpeakerId = ""
+                clearStickyTarget()
+            }
+        }
+
+        if (!prefs.isConfigured()) {
+            promoteToForeground(includeMicrophone = false)
+            VoxLoopStateBus.update {
+                it.copy(
+                    serviceRunning = true,
+                    connected = false,
+                    alwaysListening = false,
+                    floatingBubbleVisible = false,
+                    error = "Configure VoxLoop Server URL in Settings.",
+                )
+            }
+            cancelManualRecording()
+            stopListeningInternal()
+            syncFloatingBubble()
+            closeEventStream()
+            maybeUpdateNotification(force = true)
+            return START_STICKY
+        }
+
+        val isSharedRecordingAction = intent?.action == ACTION_START_SHARED_RECORDING
+        val wantVad = prefs.alwaysListening && hasMicPermission()
+        val wantBubble = prefs.floatingBubbleEnabled && Settings.canDrawOverlays(this)
+        val wantMicFgType = hasMicPermission() &&
+            (wantVad || wantBubble || manualRecordingRequested.get() || isSharedRecordingAction)
+        promoteToForeground(includeMicrophone = wantMicFgType)
+        acquireWakeLock()
+
+        VoxLoopStateBus.update {
+            it.copy(
+                serviceRunning = true,
+                alwaysListening = wantVad,
+                error = null,
+            )
+        }
+
+        syncVadRecorder(wantVad)
+        syncExternalMediaGate()
+        syncFloatingBubble()
+        if (!prefs.autoPlayAudio) {
+            ttsPlayer.clearAll()
+        }
+        if (intent?.action == ACTION_RECONFIGURE || activeEventSource == null) {
+            reconnectAttempt = 0
+            connectEventStream()
+        } else {
+            val explicitAutoPlayClaim = intent?.getBooleanExtra(EXTRA_CLAIM_ACTIVE_SPEAKER, false) == true
+            val isStartAction = intent?.action == ACTION_START
+            if (ActiveSpeakerPolicy.shouldClaimOnServiceStart(
+                    autoPlayAudio = prefs.autoPlayAudio,
+                    isAppInForeground = VoxLoopStateBus.isAppInForeground,
+                    isActiveSpeaker = VoxLoopStateBus.state.value.isActiveSpeaker,
+                    explicitAutoPlayEnabled = explicitAutoPlayClaim,
+                    isStartAction = isStartAction,
+                    lastKnownActiveSpeakerId = lastKnownActiveSpeakerId,
+                )
+            ) {
+                claimActiveSpeakerAsync("service start")
+            }
+        }
+        if (intent?.action == ACTION_STOP_MANUAL_RECORDING_AND_SEND) {
+            stopManualRecordingAndSend()
+        } else if (isSharedRecordingAction) {
+            val sharedUri = intent?.data ?: intent?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            val sharedMime = intent?.getStringExtra(EXTRA_SHARED_MIME)
+            val sharedTextPrefix = intent?.getStringExtra(EXTRA_SHARED_TEXT_PREFIX)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (sharedUri != null) {
+                startRecordingWithSharedFile(sharedUri, sharedMime, sharedTextPrefix)
+            } else if (sharedTextPrefix != null) {
+                startRecordingWithSharedText(sharedTextPrefix)
+            }
+        }
+        maybeUpdateNotification(force = true)
+
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        serviceDestroyed = true
+        removeAllTempBalOverlays()
+        hideFloatingBubbleImmediate()
+        manualRecordingRequested.set(false)
+        clearPendingRecordingAttachments()
+        manualRecorder.cancel()
+        pttControlExecutor.shutdownNow()
+        closeEventStream()
+        cancelVadRecovery(resetBackoff = true)
+        stopListeningInternal()
+        clearStickyTarget()
+        if (::externalMediaDetector.isInitialized) {
+            externalMediaDetector.stop()
+        }
+        ttsPlayer.release()
+        apiClient.shutdown()
+        releaseWakeLock()
+        lastKnownActiveSpeakerId = ""
+        scope.cancel()
+        VoxLoopStateBus.reset()
+        super.onDestroy()
+    }
+
+    fun startManualRecording(): Boolean {
+        if (!prefs.isConfigured()) {
+            VoxLoopStateBus.update { it.copy(error = "Configure VoxLoop Server URL in Settings.") }
+            return false
+        }
+        if (!hasMicPermission()) {
+            val msg = "Grant Microphone permission in VoxLoop to use Push-to-Talk."
+            VoxLoopStateBus.update { it.copy(error = msg) }
+            mainHandler.post {
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+            return false
+        }
+        if (!manualRecordingRequested.compareAndSet(false, true)) {
+            return true
+        }
+        cancelVadRecovery(resetBackoff = true)
+        recordingSessionToken.incrementAndGet()
+        clearPendingRecordingAttachments()
+
+        activeRecordingStartedWallMs = System.currentTimeMillis()
+        if (ActiveSpeakerPolicy.shouldClaimOnManualPtt(
+                autoPlayAudio = prefs.autoPlayAudio,
+                isActiveSpeaker = VoxLoopStateBus.state.value.isActiveSpeaker,
+            )
+        ) {
+            claimActiveSpeakerAsync("manual PTT start")
+        }
+        updateManualRecording(true)
+        VoxLoopStateBus.update {
+            it.copy(
+                manualRecording = true,
+                vadPhase = VadPhase.IDLE,
+                micLevel = 0f,
+                error = null,
+            )
+        }
+        maybeUpdateNotification(force = true)
+
+        runOnPttExecutor {
+            if (!manualRecordingRequested.get()) return@runOnPttExecutor
+
+            // Pause Always-Listening VAD temporarily so there is zero double-capture.
+            if (vadRecorder.isRunning()) {
+                vadRecorder.stop()
+                updateVadSpeaking(false)
+            }
+
+            runCatching { promoteToForeground(includeMicrophone = true) }
+
+            val started = manualRecorder.start()
+            if (!started) {
+                manualRecordingRequested.set(false)
+                activeRecordingStartedWallMs = 0L
+                recordingSessionToken.incrementAndGet()
+                clearPendingRecordingAttachments()
+                updateManualRecording(false)
+                VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
+                if (prefs.alwaysListening && hasMicPermission()) {
+                    syncVadRecorder(true)
+                }
+                maybeUpdateNotification(force = true)
+            }
+        }
+        return true
+    }
+
+    fun stopManualRecordingAndSend() {
+        if (!manualRecordingRequested.compareAndSet(true, false)) {
+            return
+        }
+        val startedAtMs = activeRecordingStartedWallMs
+        // Update UI state immediately on release while the 220ms post-release tail captures.
+        VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
+        maybeUpdateNotification(force = true)
+        runOnPttExecutor {
+            val pcm = manualRecorder.stopAndCollectPcm(ManualPttRecorder.DEFAULT_RELEASE_TAIL_MS)
+            finishManualCaptureLocked(
+                pcm = pcm,
+                sendIfLongEnough = true,
+                recordingStartedAtMs = startedAtMs,
+            )
+        }
+    }
+
+    fun cancelManualRecording() {
+        if (!manualRecordingRequested.compareAndSet(true, false)) {
+            return
+        }
+        activeRecordingStartedWallMs = 0L
+        recordingSessionToken.incrementAndGet()
+        clearPendingRecordingAttachments(clearShared = true)
+        updateManualRecording(false)
+        VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
+        maybeUpdateNotification(force = true)
+        runOnPttExecutor {
+            manualRecorder.cancel()
+            finishManualCaptureLocked(
+                pcm = ShortArray(0),
+                sendIfLongEnough = false,
+                recordingStartedAtMs = 0L,
+            )
+        }
+    }
+
+    private fun finishManualCaptureLocked(
+        pcm: ShortArray,
+        sendIfLongEnough: Boolean,
+        recordingStartedAtMs: Long,
+    ) {
+        if (sendIfLongEnough && ManualPttAudioPolicy.shouldSendCapturedPcm(pcm.size)) {
+            if (ActiveSpeakerPolicy.shouldClaimOnManualPtt(
+                    autoPlayAudio = prefs.autoPlayAudio,
+                    isActiveSpeaker = VoxLoopStateBus.state.value.isActiveSpeaker,
+                )
+            ) {
+                claimActiveSpeakerAsync("manual PTT send")
+            }
+            val wav = WavEncoder.encodePcm16MonoWav(pcm, VadStateMachine.SAMPLE_RATE_HZ)
+            val pendingUpload = activeAttachmentUploadJob
+            // Keep ttsPlayer.setUserSpeaking(true) continuously across recording -> STT.
+            submitCapturedUtterance(
+                wavBytes = wav,
+                isPtt = true,
+                recordingStartedAtMs = recordingStartedAtMs,
+                pendingAttachmentUploadJob = pendingUpload,
+            )
+        } else {
+            clearPendingRecordingAttachments()
+        }
+
+        if (!manualRecordingRequested.get()) {
+            activeRecordingStartedWallMs = 0L
+            updateManualRecording(false)
+            VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
+
+            if (prefs.alwaysListening && hasMicPermission()) {
+                syncVadRecorder(true)
+            }
+            maybeUpdateNotification(force = true)
+        }
+    }
+
+    private fun submitCapturedUtterance(
+        wavBytes: ByteArray,
+        isPtt: Boolean,
+        recordingStartedAtMs: Long,
+        pendingAttachmentUploadJob: Job? = null,
+    ) {
+        beginTranscription()
+        val job = scope.launch {
+            handleCapturedUtterance(
+                wavBytes = wavBytes,
+                isPtt = isPtt,
+                recordingStartedAtMs = recordingStartedAtMs,
+                pendingAttachmentUploadJob = pendingAttachmentUploadJob,
+            )
+        }
+        job.invokeOnCompletion {
+            endTranscription()
+        }
+    }
+
+    private fun startRecordingWithSharedFile(
+        sharedUri: Uri,
+        intentMime: String?,
+        textPrefix: String? = null,
+    ) {
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) {
+            mainHandler.post {
+                Toast.makeText(this, "Configure VoxLoop Server URL before sharing.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val recordingStarted = if (manualRecordingRequested.get()) {
+            true
+        } else {
+            startManualRecording()
+        }
+        if (!recordingStarted) {
+            return
+        }
+
+        synchronized(pendingRecordingAttachmentLock) {
+            pendingSharedTextPrefix = textPrefix
+        }
+
+        val sessionToken = recordingSessionToken.get()
+        val token = prefs.token
+        mainHandler.post {
+            floatingBubble?.performRecordingStartHaptic()
+        }
+
+        val previousJob = activeAttachmentUploadJob
+        val job = scope.launch {
+            previousJob?.cancel()
+            try {
+                val displayFilename = SharedContentResolver.resolveDisplayFilename(
+                    context = applicationContext,
+                    uri = sharedUri,
+                    intentMime = intentMime,
+                )
+                if (recordingSessionToken.get() == sessionToken) {
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            "Listening with $displayFilename — speak now, tap to send!",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+
+                val payloadResult = SharedContentResolver.readSharedFilePayload(
+                    context = applicationContext,
+                    uri = sharedUri,
+                    intentMime = intentMime,
+                )
+                val payload = payloadResult.getOrElse { err ->
+                    val reason = ImageAttachmentEncoder.shortErrorReason(err)
+                    Log.w(TAG, "Couldn't read shared file $sharedUri: $reason", err)
+                    if (recordingSessionToken.get() == sessionToken) {
+                        val toastMsg = if (err is FileTooLargeException) {
+                            reason
+                        } else {
+                            "Couldn't read shared file: $reason"
+                        }
+                        mainHandler.post {
+                            Toast.makeText(
+                                this@VoxLoopForegroundService,
+                                toastMsg,
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
+                    return@launch
+                }
+
+                val uploaded = apiClient.uploadAttachment(
+                    serverUrl = serverUrl,
+                    token = token,
+                    fileBytes = payload.bytes,
+                    filename = payload.filename,
+                    mime = payload.mime,
+                )
+                if (recordingSessionToken.get() != sessionToken) {
+                    return@launch
+                }
+                synchronized(pendingRecordingAttachmentLock) {
+                    if (!pendingRecordingAttachmentIds.contains(uploaded.id)) {
+                        pendingRecordingAttachmentIds.add(uploaded.id)
+                    }
+                }
+                VoxLoopStateBus.emitSharedAttachmentPreview(uploaded.rawJson)
+                mainHandler.post {
+                    floatingBubble?.setScreenshotAttached(attached = true, triggerConfirmHaptic = true)
+                }
+            } catch (err: Exception) {
+                if (recordingSessionToken.get() == sessionToken) {
+                    val reason = ImageAttachmentEncoder.shortErrorReason(err)
+                    Log.w(TAG, "Shared file upload failed: $reason", err)
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            "Failed to upload shared file: $reason",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }
+        activeAttachmentUploadJob = job
+    }
+
+    private fun startRecordingWithSharedText(textPrefix: String) {
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) {
+            mainHandler.post {
+                Toast.makeText(this, "Configure VoxLoop Server URL before sharing.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val recordingStarted = if (manualRecordingRequested.get()) {
+            true
+        } else {
+            startManualRecording()
+        }
+        if (!recordingStarted) {
+            return
+        }
+
+        synchronized(pendingRecordingAttachmentLock) {
+            pendingSharedTextPrefix = textPrefix
+        }
+        mainHandler.post {
+            floatingBubble?.performRecordingStartHaptic()
+            Toast.makeText(
+                this,
+                "Listening with shared link/text — speak now, tap to send!",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun onCameraCaptureRequested() {
+        if (!RecentScreenshotFinder.hasScreenshotFolderPermission(this, prefs)) {
+            mainHandler.post {
+                Toast.makeText(
+                    this,
+                    "Pick your Screenshots folder in VoxLoop Settings → Server & Devices.",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            return
+        }
+
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) {
+            mainHandler.post {
+                Toast.makeText(this, "Configure VoxLoop Server URL in Settings.", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        if (!screenshotCaptureInFlight.compareAndSet(false, true)) {
+            return
+        }
+
+        val sessionToken = recordingSessionToken.get()
+        val token = prefs.token
+        val job = scope.launch {
+            try {
+                val screenshotUri = RecentScreenshotFinder.findLatestScreenshotUri(
+                    context = this@VoxLoopForegroundService,
+                    prefs = prefs,
+                    maxAgeMs = RecentScreenshotFinder.DEFAULT_MAX_AGE_MS,
+                )
+                if (screenshotUri == null) {
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            "No recent screenshot in your linked folder — take a screenshot first, then tap 📷.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    return@launch
+                }
+                val encodedResult = ImageAttachmentEncoder.encodeImageUri(
+                    context = this@VoxLoopForegroundService,
+                    uri = screenshotUri,
+                    filenameHint = "screenshot.jpg",
+                    maxDimPx = ImageAttachmentEncoder.DEFAULT_MAX_DIM_PX,
+                    jpegQuality = ImageAttachmentEncoder.DEFAULT_JPEG_QUALITY,
+                )
+                val encoded = encodedResult.getOrElse { err ->
+                    val reason = ImageAttachmentEncoder.shortErrorReason(err)
+                    Log.w(TAG, "Couldn't read latest screenshot: $reason", err)
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            "Couldn't read screenshot: $reason",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    return@launch
+                }
+                val uploaded = apiClient.uploadAttachment(
+                    serverUrl = serverUrl,
+                    token = token,
+                    fileBytes = encoded.bytes,
+                    filename = encoded.filename,
+                    mime = encoded.mime,
+                )
+                if (recordingSessionToken.get() != sessionToken) {
+                    return@launch
+                }
+                synchronized(pendingRecordingAttachmentLock) {
+                    if (!pendingRecordingAttachmentIds.contains(uploaded.id)) {
+                        pendingRecordingAttachmentIds.add(uploaded.id)
+                    }
+                }
+                mainHandler.post {
+                    floatingBubble?.setScreenshotAttached(attached = true, triggerConfirmHaptic = true)
+                    Toast.makeText(
+                        this@VoxLoopForegroundService,
+                        "Latest screenshot attached!",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } catch (err: Exception) {
+                val reason = ImageAttachmentEncoder.shortErrorReason(err)
+                Log.w(TAG, "Recent screenshot pickup/upload failed: $reason", err)
+                mainHandler.post {
+                    Toast.makeText(
+                        this@VoxLoopForegroundService,
+                        "Screenshot upload failed: $reason",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } finally {
+                screenshotCaptureInFlight.set(false)
+            }
+        }
+        activeAttachmentUploadJob = job
+    }
+
+    private fun hasAnyPendingScreenshotAttachment(): Boolean {
+        val hasLocal = synchronized(pendingRecordingAttachmentLock) {
+            pendingRecordingAttachmentIds.isNotEmpty()
+        }
+        return hasLocal || VoxLoopStateBus.hasSharedAttachments()
+    }
+
+    private fun drainPendingRecordingAttachments(): List<String> {
+        return synchronized(pendingRecordingAttachmentLock) {
+            if (pendingRecordingAttachmentIds.isEmpty()) {
+                emptyList()
+            } else {
+                val copy = pendingRecordingAttachmentIds.toList()
+                pendingRecordingAttachmentIds.clear()
+                copy
+            }
+        }
+    }
+
+    private fun drainPendingSharedTextPrefix(): String? {
+        return synchronized(pendingRecordingAttachmentLock) {
+            val prefix = pendingSharedTextPrefix
+            pendingSharedTextPrefix = null
+            prefix
+        }
+    }
+
+    private fun clearPendingRecordingAttachments(clearShared: Boolean = false) {
+        activeAttachmentUploadJob?.cancel()
+        activeAttachmentUploadJob = null
+        synchronized(pendingRecordingAttachmentLock) {
+            pendingRecordingAttachmentIds.clear()
+            pendingSharedTextPrefix = null
+        }
+        if (clearShared) {
+            VoxLoopStateBus.clearSharedAttachments()
+        }
+        mainHandler.post {
+            floatingBubble?.setScreenshotAttached(attached = VoxLoopStateBus.hasSharedAttachments())
+        }
+    }
+
+    private fun runOnPttExecutor(task: () -> Unit) {
+        if (pttControlExecutor.isShutdown) return
+        runCatching { pttControlExecutor.execute(task) }
+    }
+
+    private fun syncExternalMediaGate() {
+        if (!::ttsPlayer.isInitialized || !::externalMediaDetector.isInitialized) return
+        if (!prefs.pauseDuringMediaPlayback) {
+            ttsPlayer.setExternalMediaPlaying(false, immediate = true)
+            mainHandler.post { floatingBubble?.setMediaPausedIndicator(false) }
+        } else {
+            externalMediaDetector.refresh(forceNotify = true)
+        }
+    }
+
+    private fun syncFloatingBubble() {
+        mainHandler.post {
+            val shouldShow = prefs.isConfigured() &&
+                prefs.floatingBubbleEnabled &&
+                Settings.canDrawOverlays(this)
+            if (shouldShow) {
+                val bubble = floatingBubble ?: FloatingPttBubble(
+                    context = this,
+                    prefs = prefs,
+                    isManualRecordingActive = { manualRecordingRequested.get() },
+                    onStartManualRecording = { startManualRecording() },
+                    onStopManualRecordingAndSend = { stopManualRecordingAndSend() },
+                    onCancelManualRecording = { cancelManualRecording() },
+                    onCameraCaptureRequested = { onCameraCaptureRequested() },
+                    hasPendingScreenshotAttachment = { hasAnyPendingScreenshotAttachment() },
+                    onOpenPopoverUrl = { label, url -> openPopoverLinkOnMainThread(label, url) },
+                ).also { floatingBubble = it }
+
+                val attached = bubble.show()
+                bubble.onPopoverPreferenceChanged(prefs.bubbleReplyPopoverEnabled)
+                bubble.refreshAppearance()
+                VoxLoopStateBus.update { it.copy(floatingBubbleVisible = attached) }
+            } else {
+                hideFloatingBubbleImmediate()
+            }
+            maybeUpdateNotification(force = true)
+        }
+    }
+
+    private fun openPopoverLinkOnMainThread(label: String, url: String) {
+        if (!UrlValidator.isSafeHttpUrl(url)) return
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (VoxLoopStateBus.isAppInForeground) {
+            runCatching { startActivity(browserIntent) }
+            return
+        }
+        launchOpenUrlTrampoline(
+            url = url,
+            label = label,
+            onFailure = {
+                runCatching { startActivity(browserIntent) }
+            },
+        )
+    }
+
+    private fun hideFloatingBubbleImmediate() {
+        floatingBubble?.hide()
+        floatingBubble = null
+        VoxLoopStateBus.update { it.copy(floatingBubbleVisible = false) }
+    }
+
+    private fun promoteToForeground(includeMicrophone: Boolean) {
+        val notification = buildLiveNotification(VoxLoopStateBus.state.value)
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (includeMicrophone && hasMicPermission()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+        } else {
+            0
+        }
+
+        try {
+            ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, notification, fgType)
+        } catch (err: SecurityException) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                (fgType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+            ) {
+                Log.w(TAG, "Falling back to MEDIA_PLAYBACK foreground type", err)
+                ServiceCompat.startForeground(
+                    this,
+                    LIVE_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                throw err
+            }
+        }
+    }
+
+    private fun syncVadRecorder(wantMic: Boolean, fromRecovery: Boolean = false) {
+        if (wantMic) {
+            if (manualRecordingRequested.get()) {
+                // VAD will resume automatically as soon as manual PTT capture finishes.
+                return
+            }
+            if (!fromRecovery) {
+                cancelVadRecovery(resetBackoff = true)
+            }
+            vadRecorder.configure(prefs.silenceTimeoutMs, prefs.vadSensitivity)
+            if (!vadRecorder.isRunning()) {
+                val started = vadRecorder.start(prefs.silenceTimeoutMs, prefs.vadSensitivity)
+                if (!started) {
+                    if (fromRecovery) {
+                        scheduleVadRecovery("Microphone interrupted; reconnecting…")
+                    } else {
+                        prefs.alwaysListening = false
+                        VoxLoopStateBus.update { it.copy(alwaysListening = false) }
+                    }
+                } else if (fromRecovery) {
+                    VoxLoopStateBus.update { st ->
+                        if (st.error?.startsWith("Microphone interrupted") == true) {
+                            st.copy(error = null)
+                        } else {
+                            st
+                        }
+                    }
+                    maybeUpdateNotification(force = true)
+                }
+            }
+        } else {
+            stopListeningInternal()
+        }
+    }
+
+    private fun stopListeningInternal() {
+        cancelVadRecovery(resetBackoff = true)
+        vadRecorder.stop()
+        if (!manualRecordingRequested.get()) {
+            VoxLoopStateBus.update { it.copy(vadPhase = VadPhase.IDLE, micLevel = 0f) }
+        }
+        updateVadSpeaking(false)
+    }
+
+    private fun cancelVadRecovery(resetBackoff: Boolean) {
+        synchronized(vadRecoveryLock) {
+            vadRecoveryJob?.cancel()
+            vadRecoveryJob = null
+            if (resetBackoff) {
+                vadRecoveryAttempt = 0
+            }
+        }
+    }
+
+    private fun scheduleVadRecovery(reason: String) {
+        activeRecordingStartedWallMs = 0L
+        updateVadSpeaking(false)
+        if (!prefs.alwaysListening || !hasMicPermission() || manualRecordingRequested.get()) {
+            cancelVadRecovery(resetBackoff = true)
+            maybeUpdateNotification(force = true)
+            return
+        }
+        VoxLoopStateBus.update { it.copy(error = reason, vadPhase = VadPhase.IDLE, micLevel = 0f) }
+        maybeUpdateNotification(force = true)
+
+        synchronized(vadRecoveryLock) {
+            val attempt = vadRecoveryAttempt
+            val delayMs = VAD_RECOVERY_BACKOFF_MS[attempt.coerceAtMost(VAD_RECOVERY_BACKOFF_MS.lastIndex)]
+            vadRecoveryAttempt = (attempt + 1).coerceAtMost(VAD_RECOVERY_BACKOFF_MS.lastIndex)
+            vadRecoveryJob?.cancel()
+            vadRecoveryJob = scope.launch {
+                delay(delayMs)
+                if (!isActive ||
+                    !prefs.alwaysListening ||
+                    !hasMicPermission() ||
+                    manualRecordingRequested.get() ||
+                    vadRecorder.isRunning()
+                ) {
+                    return@launch
+                }
+                Log.i(TAG, "Self-healing VAD restart (attempt=${attempt + 1}, delayMs=$delayMs)")
+                runCatching { promoteToForeground(includeMicrophone = true) }
+                syncVadRecorder(wantMic = true, fromRecovery = true)
+            }
+        }
+    }
+
+    private fun updateVadSpeaking(speaking: Boolean) {
+        synchronized(userSpeakingLock) {
+            vadSpeaking = speaking
+            syncUserSpeakingGateLocked()
+        }
+    }
+
+    private fun updateManualRecording(recording: Boolean) {
+        synchronized(userSpeakingLock) {
+            manualRecording = recording
+            syncUserSpeakingGateLocked()
+        }
+    }
+
+    private fun beginTranscription() {
+        synchronized(userSpeakingLock) {
+            activeTranscriptions += 1
+            syncUserSpeakingGateLocked()
+        }
+    }
+
+    private fun endTranscription() {
+        synchronized(userSpeakingLock) {
+            activeTranscriptions = (activeTranscriptions - 1).coerceAtLeast(0)
+            syncUserSpeakingGateLocked()
+        }
+    }
+
+    private fun syncUserSpeakingGateLocked() {
+        if (::ttsPlayer.isInitialized) {
+            ttsPlayer.setUserSpeaking(vadSpeaking || manualRecording || activeTranscriptions > 0)
+        }
+    }
+
+    private fun connectEventStream() {
+        closeEventStream()
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+
+        val token = prefs.token
+        val deviceId = prefs.deviceId
+        lastStreamActivityAt.set(SystemClock.elapsedRealtime())
+
+        val es = apiClient.openEventStream(
+            serverUrl = serverUrl,
+            token = token,
+            deviceId = deviceId,
+            listener = object : EventSourceListener() {
+                override fun onOpen(eventSource: EventSource, response: Response) {
+                    if (activeEventSource !== eventSource) return
+                    lastStreamActivityAt.set(SystemClock.elapsedRealtime())
+                    reconnectAttempt = 0
+                    VoxLoopStateBus.update { it.copy(connected = true, error = null) }
+                    maybeUpdateNotification(force = true)
+
+                    scope.launch {
+                        runCatching {
+                            apiClient.registerDevice(serverUrl, token, deviceId, prefs.deviceLabel)
+                        }
+                        if (ActiveSpeakerPolicy.shouldAutoClaimOnConnect(
+                                autoPlayAudio = prefs.autoPlayAudio,
+                                isAppInForeground = VoxLoopStateBus.isAppInForeground,
+                            )
+                        ) {
+                            runCatching {
+                                apiClient.claimActiveSpeaker(
+                                    serverUrl,
+                                    token,
+                                    deviceId,
+                                    prefs.deviceLabel,
+                                )
+                            }.onFailure { err ->
+                                Log.w(TAG, "Failed to claim active speaker on SSE open", err)
+                            }
+                        }
+                    }
+                    startWatchdog(eventSource)
+                }
+
+                override fun onEvent(
+                    eventSource: EventSource,
+                    id: String?,
+                    type: String?,
+                    data: String,
+                ) {
+                    if (activeEventSource !== eventSource) return
+                    lastStreamActivityAt.set(SystemClock.elapsedRealtime())
+                    if (type == "ping" || data.isBlank() || data == "{}") return
+                    handleStreamEventJson(data)
+                }
+
+                override fun onClosed(eventSource: EventSource) {
+                    if (activeEventSource !== eventSource) return
+                    scheduleReconnect("Stream closed")
+                }
+
+                override fun onFailure(
+                    eventSource: EventSource,
+                    t: Throwable?,
+                    response: Response?,
+                ) {
+                    if (activeEventSource !== eventSource) return
+                    val msg = when {
+                        response != null -> "SSE HTTP ${response.code}"
+                        t != null -> t.message ?: "Connection lost"
+                        else -> "Connection lost"
+                    }
+                    Log.w(TAG, "SSE failure: $msg")
+                    scheduleReconnect(msg)
+                }
+            },
+        )
+        activeEventSource = es
+    }
+
+    private fun startWatchdog(expectedSource: EventSource) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            while (isActive && activeEventSource === expectedSource) {
+                delay(15_000L)
+                val idleMs = SystemClock.elapsedRealtime() - lastStreamActivityAt.get()
+                if (idleMs > STREAM_WATCHDOG_TIMEOUT_MS && activeEventSource === expectedSource) {
+                    Log.w(TAG, "SSE watchdog timeout after ${idleMs}ms; reconnecting")
+                    scheduleReconnect("Connection timed out")
+                    break
+                }
+            }
+        }
+    }
+
+    private fun scheduleReconnect(reason: String) {
+        closeEventStream()
+        VoxLoopStateBus.update { it.copy(connected = false, error = reason) }
+        maybeUpdateNotification(force = true)
+
+        val attempt = reconnectAttempt.coerceAtMost(4)
+        reconnectAttempt += 1
+        val delayMs = min(15_000L, 1_000L shl attempt)
+
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (isActive && prefs.isConfigured()) {
+                connectEventStream()
+            }
+        }
+    }
+
+    private fun closeEventStream() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        val prev = activeEventSource
+        activeEventSource = null
+        runCatching { prev?.cancel() }
+    }
+
+    private fun handleStreamEventJson(rawJson: String) {
+        val json = try {
+            JSONObject(rawJson)
+        } catch (_: Exception) {
+            return
+        }
+
+        when (optNonNullString(json, "type")) {
+            "queue_snapshot" -> handleQueueSnapshot(json)
+            "message_created" -> handleMessageCreated(json)
+            "message_audio_ready" -> handleMessageAudioReady(json)
+            "message_replied" -> {
+                val msgObj = json.optJSONObject("message")
+                val msgId = if (msgObj != null) optNonNullString(msgObj, "id") else ""
+                if (msgId.isNotEmpty()) {
+                    waitingMessages.remove(msgId)
+                    ttsPlayer.cancelMessage(msgId)
+                    mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
+                }
+                val unread = json.optInt("unread_count", waitingMessages.size)
+                VoxLoopStateBus.update { it.copy(unreadCount = unread) }
+            }
+            "message_dismissed" -> {
+                val msgId = optNonNullString(json, "id")
+                if (msgId.isNotEmpty()) {
+                    waitingMessages.remove(msgId)
+                    ttsPlayer.cancelMessage(msgId)
+                    mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
+                }
+                val unread = json.optInt("unread_count", waitingMessages.size)
+                VoxLoopStateBus.update { it.copy(unreadCount = unread) }
+            }
+            "speaker_changed" -> {
+                val activeId = optNonNullString(json, "active_speaker_device_id")
+                lastKnownActiveSpeakerId = activeId
+                val isActive = activeId == prefs.deviceId
+                VoxLoopStateBus.update {
+                    it.copy(isActiveSpeaker = isActive)
+                }
+                if (!isActive) {
+                    ttsPlayer.clearAll()
+                    mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
+                }
+            }
+            "dnd_changed" -> {
+                if (optNonNullString(json, "device_id") == prefs.deviceId) {
+                    val enabled = json.optBoolean("enabled", false)
+                    VoxLoopStateBus.update { it.copy(dndEnabled = enabled) }
+                }
+            }
+            "open_url" -> handleOpenUrlEvent(json)
+        }
+    }
+
+    private fun handleQueueSnapshot(json: JSONObject) {
+        waitingMessages.clear()
+        val messages = json.optJSONArray("messages") ?: JSONArray()
+        for (i in 0 until messages.length()) {
+            val msg = messages.optJSONObject(i) ?: continue
+            if (optNonNullString(msg, "status") == "waiting") {
+                trackWaitingMessage(msg)
+            }
+        }
+        val activeSpeakerId = optNonNullString(json, "active_speaker_device_id")
+        lastKnownActiveSpeakerId = activeSpeakerId
+        val isActive = activeSpeakerId == prefs.deviceId
+        var dnd = false
+        val devices = json.optJSONArray("devices")
+        if (devices != null) {
+            for (i in 0 until devices.length()) {
+                val d = devices.optJSONObject(i) ?: continue
+                if (optNonNullString(d, "device_id") == prefs.deviceId) {
+                    dnd = d.optBoolean("dnd_enabled", false)
+                    break
+                }
+            }
+        }
+        val unread = json.optInt("unread_count", waitingMessages.size)
+        VoxLoopStateBus.update {
+            it.copy(
+                isActiveSpeaker = isActive,
+                dndEnabled = dnd,
+                unreadCount = unread,
+            )
+        }
+        if (!isActive) {
+            ttsPlayer.clearAll()
+            mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
+            if (ActiveSpeakerPolicy.shouldAutoClaimOnEmptySnapshot(prefs.autoPlayAudio, activeSpeakerId)) {
+                claimActiveSpeakerAsync("empty queue snapshot")
+            }
+        }
+    }
+
+    private fun claimActiveSpeakerAsync(reason: String) {
+        val serverUrl = prefs.serverUrl
+        val token = prefs.token
+        val deviceId = prefs.deviceId
+        val label = prefs.deviceLabel
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        scope.launch {
+            runCatching {
+                apiClient.claimActiveSpeaker(serverUrl, token, deviceId, label)
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to claim active speaker ($reason)", err)
+            }
+        }
+    }
+
+    private fun handleMessageCreated(json: JSONObject) {
+        val msg = json.optJSONObject("message") ?: return
+        val id = optNonNullString(msg, "id")
+        if (id.isEmpty()) return
+
+        val status = optNonNullString(msg, "status")
+        if (status == "waiting") {
+            trackWaitingMessage(msg)
+        }
+        val unread = json.optInt("unread_count", waitingMessages.size)
+        VoxLoopStateBus.update { it.copy(unreadCount = unread) }
+
+        val state = VoxLoopStateBus.state.value
+        val shouldPlay = ActiveSpeakerPolicy.shouldPlayIncomingAudio(
+            autoPlayAudio = prefs.autoPlayAudio,
+            dndEnabled = state.dndEnabled,
+            isActiveSpeaker = state.isActiveSpeaker,
+        )
+        val shouldShowPopover = ActiveSpeakerPolicy.shouldShowReplyPopover(
+            dndEnabled = state.dndEnabled,
+            isActiveSpeaker = state.isActiveSpeaker,
+        )
+        if (status == "waiting") {
+            val spokenText = optNonNullString(msg, "spoken_text")
+            if (shouldShowPopover &&
+                spokenText.isNotEmpty() &&
+                prefs.floatingBubbleEnabled &&
+                prefs.bubbleReplyPopoverEnabled &&
+                state.floatingBubbleVisible
+            ) {
+                val senderLabel = optNonNullString(msg, "sender_nickname")
+                    .ifEmpty { optNonNullString(msg, "session_title") }
+                    .ifEmpty { optNonNullString(msg, "agent_peer") }
+                    .ifEmpty { "Agent" }
+                val links = parseMessageLinks(msg.optJSONArray("links"))
+                val pausedForMedia = shouldPlay &&
+                    prefs.pauseDuringMediaPlayback &&
+                    ::externalMediaDetector.isInitialized &&
+                    externalMediaDetector.isExternalMediaPlaying
+                val popoverMsg = BubblePopoverMessage(
+                    messageId = id,
+                    senderLabel = senderLabel,
+                    spokenText = spokenText,
+                    links = links,
+                    pausedForMedia = pausedForMedia,
+                )
+                mainHandler.post {
+                    floatingBubble?.showReplyPopover(popoverMsg, expectAudio = shouldPlay)
+                }
+            }
+        }
+
+        if (shouldPlay && status == "waiting") {
+            val introUrl = optNonNullString(msg, "intro_audio_url").ifEmpty { null }
+            val bodyUrl = optNonNullString(msg, "audio_url").ifEmpty { null }
+            Log.d(
+                TAG,
+                "message_created id=$id status=$status intro=${introUrl != null} body=${bodyUrl != null}",
+            )
+            ttsPlayer.enqueueMessage(id, introUrl, bodyUrl)
+        } else {
+            Log.d(
+                TAG,
+                "message_created skipped TTS id=$id status=$status autoPlay=${prefs.autoPlayAudio} dnd=${state.dndEnabled} activeSpeaker=${state.isActiveSpeaker}",
+            )
+        }
+    }
+
+    private fun parseMessageLinks(array: JSONArray?): List<BubblePopoverLink> {
+        if (array == null || array.length() == 0) return emptyList()
+        val result = ArrayList<BubblePopoverLink>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val url = optNonNullString(item, "url")
+            if (!UrlValidator.isSafeHttpUrl(url)) continue
+            val label = optNonNullString(item, "label").ifEmpty { url }
+            result.add(BubblePopoverLink(label = label, url = url))
+        }
+        return result
+    }
+
+    private fun handleMessageAudioReady(json: JSONObject) {
+        val id = optNonNullString(json, "id")
+        if (id.isEmpty()) return
+        val audioUrl = optNonNullString(json, "audio_url").ifEmpty { null }
+        val error = optNonNullString(json, "error").ifEmpty { null }
+        val state = VoxLoopStateBus.state.value
+        if (ActiveSpeakerPolicy.shouldPlayIncomingAudio(
+                autoPlayAudio = prefs.autoPlayAudio,
+                dndEnabled = state.dndEnabled,
+                isActiveSpeaker = state.isActiveSpeaker,
+            )
+        ) {
+            Log.d(
+                TAG,
+                "message_audio_ready id=$id hasUrl=${audioUrl != null} hasError=${error != null}",
+            )
+            ttsPlayer.onMessageAudioReady(id, audioUrl, error)
+        } else {
+            Log.d(
+                TAG,
+                "message_audio_ready skipped TTS id=$id autoPlay=${prefs.autoPlayAudio} dnd=${state.dndEnabled} activeSpeaker=${state.isActiveSpeaker}",
+            )
+        }
+    }
+
+    private fun trackWaitingMessage(msg: JSONObject) {
+        val id = optNonNullString(msg, "id")
+        if (id.isEmpty()) return
+        val mode = optNonNullString(msg, "mode").ifEmpty { "notify" }
+        val peer = optNonNullString(msg, "agent_peer")
+        val displayLabel = optNonNullString(msg, "sender_nickname")
+            .ifEmpty { optNonNullString(msg, "session_title") }
+            .ifEmpty { peer }
+        val createdAtMs = parseIsoMillis(optNonNullString(msg, "created_at"))
+        waitingMessages[id] = TrackedWaitingMessage(
+            id = id,
+            mode = mode,
+            agentPeer = peer,
+            displayLabel = displayLabel,
+            createdAtMs = createdAtMs,
+        )
+    }
+
+    private fun optNonNullString(obj: JSONObject, key: String): String {
+        return if (obj.isNull(key)) "" else obj.optString(key, "").trim()
+    }
+
+    private fun handleOpenUrlEvent(json: JSONObject) {
+        val targetDevice = optNonNullString(json, "target_device")
+        if (targetDevice != prefs.deviceId) return
+
+        val url = optNonNullString(json, "url")
+        if (!UrlValidator.isSafeHttpUrl(url)) return
+
+        val dedupeKey = optNonNullString(json, "id").ifEmpty { url }
+        if (!openUrlDeduper.shouldAccept(dedupeKey, SystemClock.elapsedRealtime())) return
+
+        val label = optNonNullString(json, "label").ifEmpty { "Open link from VoxLoop" }
+
+        mainHandler.post {
+            dispatchOpenUrlOnMainThread(label, url)
+        }
+    }
+
+    private fun dispatchOpenUrlOnMainThread(label: String, url: String) {
+        val decision = OpenUrlLaunchPolicy.decide(
+            url = url,
+            allowRemoteOpen = prefs.allowRemoteOpen,
+            isAppInForeground = VoxLoopStateBus.isAppInForeground,
+            canDrawOverlays = Settings.canDrawOverlays(this),
+        ) ?: return
+
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        when (decision.mode) {
+            OpenUrlLaunchMode.DIRECT_FOREGROUND -> {
+                try {
+                    Log.d(TAG, "Opening URL directly in foreground: $url")
+                    startActivity(browserIntent)
+                    return
+                } catch (err: Exception) {
+                    Log.w(TAG, "Direct foreground open_url launch failed, falling back to notification", err)
+                }
+            }
+            OpenUrlLaunchMode.TRAMPOLINE_BACKGROUND -> {
+                Log.d(TAG, "Opening URL via trampoline from background: $url")
+                launchOpenUrlTrampoline(
+                    url = url,
+                    label = label,
+                    onFailure = {
+                        postOpenUrlNotification(
+                            label = label,
+                            url = url,
+                            viewIntent = browserIntent,
+                            missingOverlayHint = decision.missingOverlayHint,
+                        )
+                    },
+                )
+                return
+            }
+            OpenUrlLaunchMode.NOTIFICATION_ONLY -> Unit
+        }
+
+        postOpenUrlNotification(
+            label = label,
+            url = url,
+            viewIntent = browserIntent,
+            missingOverlayHint = decision.missingOverlayHint,
+        )
+    }
+
+    private fun launchOpenUrlTrampoline(
+        url: String,
+        label: String,
+        onFailure: () -> Unit,
+    ) {
+        val trampolineIntent = OpenUrlTrampolineActivity.createIntent(this, url, label)
+        val canDrawOverlays = Settings.canDrawOverlays(this)
+        val hasVisibleOverlay = VoxLoopStateBus.state.value.floatingBubbleVisible
+
+        if (canDrawOverlays && !hasVisibleOverlay) {
+            val tempOverlay = attachTempBalOverlay()
+            if (tempOverlay != null) {
+                mainHandler.postDelayed(
+                    { removeTempBalOverlay(tempOverlay) },
+                    BAL_OVERLAY_CLEANUP_DELAY_MS,
+                )
+                mainHandler.postDelayed(
+                    {
+                        if (!serviceDestroyed) {
+                            startTrampolineWithFallback(trampolineIntent, onFailure)
+                        }
+                    },
+                    BAL_OVERLAY_LAUNCH_DELAY_MS,
+                )
+                return
+            }
+        }
+
+        startTrampolineWithFallback(trampolineIntent, onFailure)
+    }
+
+    private fun attachTempBalOverlay(): View? {
+        val wm = getSystemService(WindowManager::class.java) ?: return null
+        val view = View(this)
+        val params = WindowManager.LayoutParams(
+            1,
+            1,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+        }
+        return runCatching {
+            wm.addView(view, params)
+            tempBalOverlayViews.add(view)
+            view
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to attach temporary BAL overlay window", err)
+        }.getOrNull()
+    }
+
+    private fun removeTempBalOverlay(view: View) {
+        if (!tempBalOverlayViews.remove(view)) return
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        runCatching { wm.removeViewImmediate(view) }
+            .onFailure {
+                runCatching { wm.removeView(view) }
+            }
+    }
+
+    private fun removeAllTempBalOverlays() {
+        val wm = getSystemService(WindowManager::class.java)
+        val snapshot = tempBalOverlayViews.toList()
+        tempBalOverlayViews.clear()
+        if (wm == null) return
+        for (view in snapshot) {
+            runCatching { wm.removeViewImmediate(view) }
+                .onFailure {
+                    runCatching { wm.removeView(view) }
+                }
+        }
+    }
+
+    private fun startTrampolineWithFallback(
+        trampolineIntent: Intent,
+        onFailure: () -> Unit,
+    ) {
+        try {
+            startActivity(trampolineIntent)
+            return
+        } catch (err: Exception) {
+            Log.w(TAG, "Direct trampoline startActivity failed, trying PendingIntent fallback", err)
+        }
+
+        try {
+            val requestCode = alertNotificationId.incrementAndGet()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val creatorBundle = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    ActivityOptions.makeBasic()
+                        .setPendingIntentCreatorBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                        )
+                        .toBundle()
+                } else {
+                    null
+                }
+                val senderBundle = ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                    )
+                    .toBundle()
+                val pendingIntent = PendingIntent.getActivity(
+                    this,
+                    requestCode,
+                    trampolineIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    creatorBundle,
+                )
+                pendingIntent.send(this, 0, null, null, null, null, senderBundle)
+            } else {
+                val pendingIntent = PendingIntent.getActivity(
+                    this,
+                    requestCode,
+                    trampolineIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                pendingIntent.send()
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "PendingIntent trampoline fallback failed, falling back to notification", err)
+            onFailure()
+        }
+    }
+
+    private fun postOpenUrlNotification(
+        label: String,
+        url: String,
+        viewIntent: Intent,
+        missingOverlayHint: Boolean = false,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val notifId = alertNotificationId.incrementAndGet()
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            notifId,
+            viewIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val bigText = OpenUrlLaunchPolicy.buildNotificationBigText(url, missingOverlayHint)
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(ContextCompat.getColor(this, R.color.vi_signal))
+            .setContentTitle(label)
+            .setContentText(url)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .build()
+
+        notificationManager.notify(notifId, notification)
+    }
+
+    private suspend fun handleCapturedUtterance(
+        wavBytes: ByteArray,
+        isPtt: Boolean,
+        recordingStartedAtMs: Long,
+        pendingAttachmentUploadJob: Job? = null,
+    ) {
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        val token = prefs.token
+        val deviceId = prefs.deviceId
+
+        VoxLoopStateBus.update { it.copy(transcribing = true, error = null) }
+        maybeUpdateNotification(force = true)
+
+        try {
+            val result = apiClient.transcribeWav(serverUrl, token, wavBytes, isPtt = isPtt)
+            if (result.speakerRejected) {
+                if (isPtt) {
+                    clearPendingRecordingAttachments()
+                }
+                val scoreStr = result.speakerScore?.let { String.format(Locale.US, " (%.2f)", it) } ?: ""
+                VoxLoopStateBus.update {
+                    it.copy(
+                        transcribing = false,
+                        lastRouteLabel = "Ignored · other voice$scoreStr",
+                    )
+                }
+                maybeUpdateNotification(force = true)
+                return
+            }
+            val transcript = result.text
+            if (transcript.isBlank()) {
+                if (isPtt) {
+                    clearPendingRecordingAttachments()
+                }
+                VoxLoopStateBus.update { it.copy(transcribing = false) }
+                maybeUpdateNotification(force = true)
+                return
+            }
+
+            if (pendingAttachmentUploadJob != null && pendingAttachmentUploadJob.isActive) {
+                withTimeoutOrNull(ATTACHMENT_UPLOAD_WAIT_MS) {
+                    pendingAttachmentUploadJob.join()
+                }
+            }
+
+            val attachmentIds = LinkedHashSet<String>()
+            attachmentIds.addAll(drainPendingRecordingAttachments())
+            attachmentIds.addAll(VoxLoopStateBus.drainSharedAttachments())
+            val sharedTextPrefix = drainPendingSharedTextPrefix()
+
+            if (attachmentIds.isEmpty() && ScreenshotTriggerDetector.shouldAutoAttachScreenshot(transcript)) {
+                if (RecentScreenshotFinder.hasScreenshotFolderPermission(this, prefs)) {
+                    val screenshotUri = RecentScreenshotFinder.findLatestScreenshotUri(
+                        context = this,
+                        prefs = prefs,
+                        maxAgeMs = RecentScreenshotFinder.DEFAULT_MAX_AGE_MS,
+                    )
+                    if (screenshotUri == null) {
+                        mainHandler.post {
+                            Toast.makeText(
+                                this@VoxLoopForegroundService,
+                                "No recent screenshot in your linked folder — take a screenshot first, then ask again.",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    } else {
+                        val encodedResult = ImageAttachmentEncoder.encodeImageUri(
+                            context = this@VoxLoopForegroundService,
+                            uri = screenshotUri,
+                            filenameHint = "screenshot.jpg",
+                            maxDimPx = ImageAttachmentEncoder.DEFAULT_MAX_DIM_PX,
+                            jpegQuality = ImageAttachmentEncoder.DEFAULT_JPEG_QUALITY,
+                        )
+                        val encoded = encodedResult.getOrNull()
+                        if (encoded == null) {
+                            val err = encodedResult.exceptionOrNull()
+                            val reason = ImageAttachmentEncoder.shortErrorReason(err)
+                            Log.w(TAG, "Voice-triggered screenshot read failed: $reason", err)
+                            mainHandler.post {
+                                Toast.makeText(
+                                    this@VoxLoopForegroundService,
+                                    "Couldn't read screenshot: $reason",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            }
+                        } else {
+                            val autoId = runCatching {
+                                apiClient.uploadAttachment(
+                                    serverUrl = serverUrl,
+                                    token = token,
+                                    fileBytes = encoded.bytes,
+                                    filename = encoded.filename,
+                                    mime = encoded.mime,
+                                ).id
+                            }.onFailure { err ->
+                                Log.w(TAG, "Voice-triggered screenshot upload failed", err)
+                            }.getOrNull()
+                            if (!autoId.isNullOrEmpty()) {
+                                attachmentIds.add(autoId)
+                            }
+                        }
+                    }
+                } else {
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            "Pick your Screenshots folder in VoxLoop Settings → Server & Devices.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+
+            mainHandler.post {
+                floatingBubble?.setScreenshotAttached(attached = false)
+            }
+
+            val routeLabel = routeTranscript(
+                serverUrl = serverUrl,
+                token = token,
+                deviceId = deviceId,
+                transcript = transcript,
+                recordingStartedAtMs = recordingStartedAtMs,
+                attachmentIds = attachmentIds.toList(),
+                sharedTextPrefix = sharedTextPrefix,
+            )
+            VoxLoopStateBus.update {
+                it.copy(
+                    transcribing = false,
+                    lastTranscript = transcript,
+                    lastRouteLabel = routeLabel,
+                    error = null,
+                )
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "Utterance pipeline failed", err)
+            VoxLoopStateBus.update {
+                it.copy(
+                    transcribing = false,
+                    error = err.message ?: "Voice send failed",
+                )
+            }
+        } finally {
+            maybeUpdateNotification(force = true)
+        }
+    }
+
+    private fun routeTranscript(
+        serverUrl: String,
+        token: String,
+        deviceId: String,
+        transcript: String,
+        recordingStartedAtMs: Long,
+        attachmentIds: List<String> = emptyList(),
+        sharedTextPrefix: String? = null,
+    ): String {
+        val nowMs = SystemClock.elapsedRealtime()
+        val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
+            waitingMessages = waitingMessages.values,
+            recordingStartedAtMs = recordingStartedAtMs,
+        )
+        val activeSticky = stickyRouter.activeTarget(nowMs)
+
+        val notifyForMatcher = if (
+            latestAsk == null &&
+            latestNotify != null &&
+            (activeSticky == null || latestNotify.agentPeer == activeSticky.peer)
+        ) {
+            latestNotify
+        } else {
+            null
+        }
+        val notifyAgeSecs = notifyForMatcher?.let {
+            ((System.currentTimeMillis() - it.createdAtMs) / 1000L).coerceAtLeast(0L)
+        }
+
+        val hasLocalFallback = latestAsk != null || latestNotify != null || activeSticky != null
+        val match = if (hasLocalFallback) {
+            runCatching {
+                apiClient.matchDispatch(
+                    serverUrl = serverUrl,
+                    token = token,
+                    transcript = transcript,
+                    activeNotifyPeer = notifyForMatcher?.agentPeer,
+                    activeNotifyAgeSecs = notifyAgeSecs,
+                )
+            }.getOrNull()
+        } else {
+            apiClient.matchDispatch(
+                serverUrl = serverUrl,
+                token = token,
+                transcript = transcript,
+            )
+        }
+
+        val attachmentSuffix = when {
+            attachmentIds.isNotEmpty() && !sharedTextPrefix.isNullOrBlank() -> " (+attachment & shared)"
+            attachmentIds.isNotEmpty() -> " (+attachment)"
+            !sharedTextPrefix.isNullOrBlank() -> " (+shared)"
+            else -> ""
+        }
+
+        return when (val decision = stickyRouter.resolve(transcript, match, latestAsk, latestNotify, nowMs)) {
+            is TranscriptRouteDecision.ReplyMessage -> {
+                val outgoingText = SharedContentResolver.prependSharedTextPrefix(sharedTextPrefix, decision.text)
+                apiClient.replyToMessage(
+                    serverUrl = serverUrl,
+                    token = token,
+                    messageId = decision.message.id,
+                    text = outgoingText,
+                    deviceId = deviceId,
+                    attachmentIds = attachmentIds,
+                )
+                waitingMessages.remove(decision.message.id)
+                ttsPlayer.cancelMessage(decision.message.id)
+                mainHandler.post { floatingBubble?.dismissReplyPopover(decision.message.id) }
+                updateStickyTarget(
+                    peer = decision.message.agentPeer,
+                    source = decision.source,
+                    label = decision.label,
+                    nowMs = nowMs,
+                )
+                "Replied to ${decision.label}$attachmentSuffix"
+            }
+            is TranscriptRouteDecision.SendDispatch -> {
+                val outgoingText = SharedContentResolver.prependSharedTextPrefix(sharedTextPrefix, decision.text)
+                val resolvedSource = decision.source
+                    ?: runCatching {
+                        apiClient.findSessionSource(serverUrl, token, decision.peer)
+                    }.getOrNull()
+                    ?: DEFAULT_DISPATCH_SOURCE
+                apiClient.sendDispatch(
+                    serverUrl = serverUrl,
+                    token = token,
+                    peer = decision.peer,
+                    source = resolvedSource,
+                    text = outgoingText,
+                    deviceId = deviceId,
+                    attachmentIds = attachmentIds,
+                )
+                updateStickyTarget(
+                    peer = decision.peer,
+                    source = resolvedSource,
+                    label = decision.label,
+                    nowMs = nowMs,
+                )
+                "Sent to ${decision.label}$attachmentSuffix"
+            }
+            TranscriptRouteDecision.Unmatched -> {
+                throw IllegalStateException("No active agent matched: \"$transcript\"")
+            }
+        }
+    }
+
+    private fun updateStickyTarget(
+        peer: String,
+        source: String?,
+        label: String,
+        nowMs: Long,
+    ) {
+        val target = stickyRouter.recordRoutedTarget(peer, source, label, nowMs)
+        VoxLoopStateBus.update { it.copy(stickyTargetLabel = target.label) }
+        stickyExpiryJob?.cancel()
+        stickyExpiryJob = scope.launch {
+            while (isActive) {
+                val active = stickyRouter.activeTarget(SystemClock.elapsedRealtime()) ?: break
+                val remainingMs = (STICKY_TARGET_TTL_MS - (SystemClock.elapsedRealtime() - active.addressedAtMs))
+                    .coerceAtLeast(10L)
+                delay(remainingMs)
+            }
+            if (stickyRouter.clearIfExpired(SystemClock.elapsedRealtime())) {
+                VoxLoopStateBus.update { it.copy(stickyTargetLabel = null) }
+                maybeUpdateNotification()
+            }
+        }
+    }
+
+    private fun clearStickyTarget() {
+        stickyExpiryJob?.cancel()
+        stickyExpiryJob = null
+        stickyRouter.clear()
+        VoxLoopStateBus.update { it.copy(stickyTargetLabel = null) }
+    }
+
+    private fun createNotificationChannels() {
+        val liveChannel = NotificationChannel(
+            CHANNEL_LIVE,
+            getString(R.string.channel_live_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.channel_live_desc)
+            setShowBadge(false)
+        }
+
+        val alertsChannel = NotificationChannel(
+            CHANNEL_ALERTS,
+            getString(R.string.channel_alerts_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = getString(R.string.channel_alerts_desc)
+        }
+
+        notificationManager.createNotificationChannel(liveChannel)
+        notificationManager.createNotificationChannel(alertsChannel)
+    }
+
+    private fun maybeUpdateNotification(force: Boolean = false) {
+        val state = VoxLoopStateBus.state.value
+        val summary = state.statusSummary()
+        if (!force && summary == lastNotificationSummary) return
+        lastNotificationSummary = summary
+        notificationManager.notify(LIVE_NOTIFICATION_ID, buildLiveNotification(state))
+    }
+
+    private fun buildLiveNotification(state: VoxLoopServiceState): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            100,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val toggleIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
+            action = ACTION_TOGGLE_LISTEN
+        }
+        val togglePending = PendingIntent.getService(
+            this,
+            101,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val toggleLabel = if (state.alwaysListening) {
+            getString(R.string.action_mute)
+        } else {
+            getString(R.string.action_listen)
+        }
+
+        val toggleBubbleIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
+            action = ACTION_TOGGLE_FLOATING_BUBBLE
+        }
+        val toggleBubblePending = PendingIntent.getService(
+            this,
+            103,
+            toggleBubbleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val toggleBubbleLabel = if (state.floatingBubbleVisible) {
+            getString(R.string.action_hide_bubble)
+        } else {
+            getString(R.string.action_show_bubble)
+        }
+
+        val stopIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            102,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_LIVE)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(ContextCompat.getColor(this, R.color.vi_signal))
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(state.statusSummary())
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(openPending)
+            .addAction(0, toggleLabel, togglePending)
+            .addAction(0, toggleBubbleLabel, toggleBubblePending)
+            .addAction(0, getString(R.string.action_stop_service), stopPending)
+            .build()
+    }
+
+    private fun hasMicPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock
+        wakeLock = null
+        if (lock != null && lock.isHeld) {
+            runCatching { lock.release() }
+        }
+    }
+
+    private fun parseIsoMillis(iso: String): Long {
+        if (iso.isBlank()) return System.currentTimeMillis()
+        return try {
+            Instant.parse(iso).toEpochMilli()
+        } catch (_: Exception) {
+            System.currentTimeMillis()
+        }
+    }
+
+    companion object {
+        private const val TAG = "VoxLoopService"
+        const val CHANNEL_LIVE = "voxloop_live"
+        const val CHANNEL_ALERTS = "voxloop_alerts"
+        private const val LIVE_NOTIFICATION_ID = 1001
+        private const val WAKE_LOCK_TAG = "voxloop:live_service"
+        private const val STREAM_WATCHDOG_TIMEOUT_MS = 45_000L
+        private const val BAL_OVERLAY_LAUNCH_DELAY_MS = 40L
+        private const val BAL_OVERLAY_CLEANUP_DELAY_MS = 500L
+        private const val ATTACHMENT_UPLOAD_WAIT_MS = 45_000L
+        private val VAD_RECOVERY_BACKOFF_MS = longArrayOf(1_500L, 3_000L, 5_000L, 10_000L)
+        private const val DEFAULT_DISPATCH_SOURCE = "voxloop"
+        const val STICKY_TARGET_TTL_MS = StickyConversationRouter.STICKY_TARGET_TTL_MS
+
+        const val ACTION_START = "dev.voxloop.android.action.START"
+        const val ACTION_STOP = "dev.voxloop.android.action.STOP"
+        const val ACTION_TOGGLE_LISTEN = "dev.voxloop.android.action.TOGGLE_LISTEN"
+        const val ACTION_SET_LISTENING = "dev.voxloop.android.action.SET_LISTENING"
+        const val ACTION_SET_FLOATING_BUBBLE = "dev.voxloop.android.action.SET_FLOATING_BUBBLE"
+        const val ACTION_TOGGLE_FLOATING_BUBBLE = "dev.voxloop.android.action.TOGGLE_FLOATING_BUBBLE"
+        const val ACTION_RECONFIGURE = "dev.voxloop.android.action.RECONFIGURE"
+        const val ACTION_START_SHARED_RECORDING = "dev.voxloop.android.action.START_SHARED_RECORDING"
+        const val ACTION_STOP_MANUAL_RECORDING_AND_SEND = "dev.voxloop.android.action.STOP_MANUAL_RECORDING_AND_SEND"
+        const val EXTRA_ENABLED = "extra_enabled"
+        const val EXTRA_CLAIM_ACTIVE_SPEAKER = "extra_claim_active_speaker"
+        const val EXTRA_SHARED_MIME = "extra_shared_mime"
+        const val EXTRA_SHARED_TEXT_PREFIX = "extra_shared_text_prefix"
+
+        fun startOrUpdate(
+            context: Context,
+            action: String = ACTION_START,
+            claimActiveSpeaker: Boolean = false,
+        ) {
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                this.action = action
+                if (claimActiveSpeaker) {
+                    putExtra(EXTRA_CLAIM_ACTIVE_SPEAKER, true)
+                }
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun setListening(context: Context, enabled: Boolean) {
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_SET_LISTENING
+                putExtra(EXTRA_ENABLED, enabled)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun setFloatingBubble(context: Context, enabled: Boolean) {
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_SET_FLOATING_BUBBLE
+                putExtra(EXTRA_ENABLED, enabled)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startSharedFileRecording(
+            context: Context,
+            fileUri: Uri,
+            intentMime: String? = null,
+            sharedText: String? = null,
+            sharedSubject: String? = null,
+        ) {
+            val formattedPrefix = SharedContentResolver.formatSharedTextPrefix(sharedText, sharedSubject)
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_START_SHARED_RECORDING
+                data = fileUri
+                clipData = ClipData.newRawUri("shared_file", fileUri)
+                if (!intentMime.isNullOrBlank()) {
+                    putExtra(EXTRA_SHARED_MIME, intentMime)
+                }
+                if (!formattedPrefix.isNullOrBlank()) {
+                    putExtra(EXTRA_SHARED_TEXT_PREFIX, formattedPrefix)
+                }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun startSharedTextRecording(
+            context: Context,
+            sharedText: String?,
+            sharedSubject: String? = null,
+        ) {
+            val formattedPrefix = SharedContentResolver.formatSharedTextPrefix(sharedText, sharedSubject)
+                ?: return
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_START_SHARED_RECORDING
+                putExtra(EXTRA_SHARED_TEXT_PREFIX, formattedPrefix)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stopManualRecordingAndSend(context: Context) {
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_STOP_MANUAL_RECORDING_AND_SEND
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, VoxLoopForegroundService::class.java))
+        }
+    }
+}

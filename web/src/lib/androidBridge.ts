@@ -1,0 +1,163 @@
+export type AndroidPermissionKind =
+  | 'mic'
+  | 'notifications'
+  | 'battery'
+  | 'overlay'
+  | 'screenCapture';
+
+export interface AndroidPermissionsState {
+  mic: boolean;
+  notifications: boolean;
+  battery: boolean;
+  overlay: boolean;
+  screenCapture?: boolean;
+}
+
+export interface AndroidNativeSettings {
+  autoPlayAudio: boolean;
+  pauseDuringMediaPlayback: boolean;
+  floatingBubbleEnabled: boolean;
+  floatingBubbleOpacity: number;
+  bubbleReplyPopoverEnabled: boolean;
+  allowRemoteOpen: boolean;
+  backgroundServiceEnabled: boolean;
+  silenceTimeoutMs: number;
+  vadSensitivity: string;
+  permissions: AndroidPermissionsState;
+}
+
+export type AndroidNativeSettingKey =
+  | 'autoPlayAudio'
+  | 'pauseDuringMediaPlayback'
+  | 'floatingBubbleEnabled'
+  | 'floatingBubbleOpacity'
+  | 'bubbleReplyPopoverEnabled'
+  | 'allowRemoteOpen'
+  | 'backgroundServiceEnabled'
+  | 'silenceTimeoutMs'
+  | 'vadSensitivity';
+
+export interface VoxLoopAndroidBridgeApi {
+  getDeviceId?: () => string;
+  getToken?: () => string;
+  isAlwaysListening?: () => boolean;
+  openExternalUrl?: (url: string) => void;
+  getNativeSettings?: () => string;
+  updateNativeSetting?: (key: string, value: string) => boolean;
+  requestNativePermission?: (kind: AndroidPermissionKind) => void;
+  openNativeSettings?: () => void;
+}
+
+declare global {
+  interface Window {
+    VoxLoopAndroid?: VoxLoopAndroidBridgeApi;
+  }
+}
+
+export function getAndroidBridge(): VoxLoopAndroidBridgeApi | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = window.VoxLoopAndroid;
+  if (!bridge || typeof bridge !== 'object') return null;
+  return bridge;
+}
+
+export function hasFullAndroidSettingsBridge(): boolean {
+  const bridge = getAndroidBridge();
+  return Boolean(
+    bridge &&
+      typeof bridge.getNativeSettings === 'function' &&
+      typeof bridge.updateNativeSetting === 'function',
+  );
+}
+
+export function canOpenNativeAndroidSettings(): boolean {
+  const bridge = getAndroidBridge();
+  return Boolean(bridge && typeof bridge.openNativeSettings === 'function');
+}
+
+function asBool(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (norm === 'true' || norm === '1') return true;
+    if (norm === 'false' || norm === '0') return false;
+  }
+  return fallback;
+}
+
+function asNumber(value: unknown, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+export function readAndroidNativeSettings(): AndroidNativeSettings | null {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.getNativeSettings !== 'function') return null;
+
+  try {
+    const raw = bridge.getNativeSettings();
+    if (!raw || typeof raw !== 'string') return null;
+    const parsed = JSON.parse(raw) as Partial<Omit<AndroidNativeSettings, 'permissions'>> & {
+      permissions?: Partial<AndroidPermissionsState>;
+    };
+    const perms: Partial<AndroidPermissionsState> = parsed.permissions ?? {};
+    return {
+      autoPlayAudio: asBool(parsed.autoPlayAudio, true),
+      pauseDuringMediaPlayback: asBool(parsed.pauseDuringMediaPlayback, true),
+      floatingBubbleEnabled: asBool(parsed.floatingBubbleEnabled, false),
+      floatingBubbleOpacity: Math.min(100, Math.max(20, Math.round(asNumber(parsed.floatingBubbleOpacity, 85)))),
+      bubbleReplyPopoverEnabled: asBool(parsed.bubbleReplyPopoverEnabled, true),
+      allowRemoteOpen: asBool(parsed.allowRemoteOpen, true),
+      backgroundServiceEnabled: asBool(parsed.backgroundServiceEnabled, true),
+      silenceTimeoutMs: asNumber(parsed.silenceTimeoutMs, 3000),
+      vadSensitivity:
+        typeof parsed.vadSensitivity === 'string' && parsed.vadSensitivity.trim()
+          ? parsed.vadSensitivity.trim().toLowerCase()
+          : 'medium',
+      permissions: {
+        mic: asBool(perms.mic, false),
+        notifications: asBool(perms.notifications, false),
+        battery: asBool(perms.battery, false),
+        overlay: asBool(perms.overlay, false),
+        screenCapture: asBool(perms.screenCapture, false),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writeAndroidNativeSetting(
+  key: AndroidNativeSettingKey,
+  value: boolean | number | string,
+): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.updateNativeSetting !== 'function') return false;
+  try {
+    return Boolean(bridge.updateNativeSetting(key, String(value)));
+  } catch {
+    return false;
+  }
+}
+
+export function requestAndroidPermission(kind: AndroidPermissionKind): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.requestNativePermission !== 'function') return false;
+  try {
+    bridge.requestNativePermission(kind);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function openAndroidNativeSettings(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.openNativeSettings !== 'function') return false;
+  try {
+    bridge.openNativeSettings();
+    return true;
+  } catch {
+    return false;
+  }
+}

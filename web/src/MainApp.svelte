@@ -1,0 +1,1118 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import Header from './components/Header.svelte';
+  import MessageDeck from './components/MessageDeck.svelte';
+  import QueueList from './components/QueueList.svelte';
+  import ReplyConsole from './components/ReplyConsole.svelte';
+  import SessionsPanel from './components/SessionsPanel.svelte';
+  import SettingsPanel from './components/SettingsPanel.svelte';
+  import { resolveAttachmentUrl } from './lib/api';
+  import { AudioQueue } from './lib/audio.svelte';
+  import { PttController } from './lib/ptt.svelte';
+  import { VoxLoopStore } from './lib/store.svelte';
+  import { ContinuousVadEngine } from './lib/vad.svelte';
+  import {
+    clampUiZoom,
+    detectPlatform,
+    expandRecordingOverlayToMain,
+    fetchTauriUiZoom,
+    openExternalUrl,
+    setTauriUiZoom,
+    setTauriWindowSize,
+    startTauriWindowResize,
+    subscribeRecordingHudAction,
+    subscribeTauriPtt,
+    subscribeTauriWindowMode,
+    syncRecordingHudState,
+    syncTauriDnd,
+    type WindowResizeDir,
+  } from './lib/tauri';
+  import {
+    DEFAULT_UI_ZOOM,
+    UI_ZOOM_STEP,
+    formatAttachmentBytes,
+    type RecordingHudAction,
+    type RecordingHudPhase,
+    type RecordingHudState,
+    type RoutableSession,
+  } from './lib/types';
+
+  const HUD_MIC_THROTTLE_MS = 40;
+  const HUD_SENT_HIDE_MS = 900;
+  const HUD_ERROR_HIDE_MS = 2400;
+
+  const store = new VoxLoopStore();
+
+  const audio: AudioQueue = new AudioQueue({
+    getBaseUrl: () => store.baseUrl,
+    getMessage: (id) => store.getMessageById(id),
+    getSelectedMessage: () => store.activeMessage,
+    getPlaybackRate: () => store.settings.playbackRate,
+    getVolume: () => store.settings.volume,
+    getBluetoothWakeMs: () => store.settings.bluetoothWakeMs,
+    isUserSpeaking: (): boolean =>
+      vad.phase === 'speaking' ||
+      store.handsFreePhase === 'transcribing' ||
+      store.handsFreePhase === 'sending' ||
+      ptt.isRecording,
+    onAutoFocusMessage: (id) => {
+      if (!store.settingsOpen) {
+        store.selectedDispatchId = null;
+        store.selectedMessageId = id;
+      }
+    },
+  });
+
+  $effect(() => {
+    audio.setPlaybackRate(store.settings.playbackRate);
+  });
+
+  $effect(() => {
+    audio.setVolume(store.settings.volume);
+  });
+
+  $effect(() => {
+    if (store.desktopRuntime) {
+      void syncTauriDnd(store.isDnd);
+    }
+  });
+
+  let hudSessionActive = $state(false);
+  let hudSource = $state<'ptt' | 'hands-free'>('ptt');
+  let hudExpandedForSession = $state(false);
+  let hudSending = $state(false);
+  let hudSentFlash = $state(false);
+  let hudErrorFlash = $state<string | null>(null);
+  let hudStatusLabelFlash = $state<string | null>(null);
+  let lastHudTranscript = $state('');
+  let lastHudTargetLabel = $state<string | null>(null);
+  let lastHandledHfSentSeq = 0;
+  let lastHandledHfNotice: { text: string; tone: string } | null = null;
+  let uiZoom = $state<number>(DEFAULT_UI_ZOOM);
+  let uiZoomRequestId = 0;
+
+  async function applyUiZoom(targetZoom: number, showFeedback = true): Promise<void> {
+    if (!store.desktopRuntime) return;
+    const clamped = clampUiZoom(targetZoom);
+    const prev = uiZoom;
+    uiZoom = clamped;
+    if (showFeedback) {
+      store.showToast(`Zoom ${Math.round(clamped * 100)}%`, 'info');
+    }
+    const reqId = ++uiZoomRequestId;
+    const res = await setTauriUiZoom(clamped);
+    if (reqId !== uiZoomRequestId) return;
+    if (res.error) {
+      uiZoom = prev;
+      store.showToast(res.error, 'error');
+      return;
+    }
+    uiZoom = res.zoom;
+  }
+
+  function adjustUiZoom(delta: number): void {
+    void applyUiZoom(uiZoom + delta, true);
+  }
+
+  let hudHideTimer: number | null = null;
+  let hudThrottleTimer: number | null = null;
+  let pendingHudPayload: RecordingHudState | null = null;
+  let lastHudPushAt = 0;
+  let lastStructuralKey = '';
+
+  function clearHudHideTimer(): void {
+    if (hudHideTimer !== null) {
+      window.clearTimeout(hudHideTimer);
+      hudHideTimer = null;
+    }
+  }
+
+  function clearHudThrottleTimer(): void {
+    if (hudThrottleTimer !== null) {
+      window.clearTimeout(hudThrottleTimer);
+      hudThrottleTimer = null;
+    }
+    pendingHudPayload = null;
+  }
+
+  function hideHudNow(): void {
+    clearHudHideTimer();
+    clearHudThrottleTimer();
+    lastStructuralKey = '';
+    hudSessionActive = false;
+    hudSending = false;
+    hudSentFlash = false;
+    hudErrorFlash = null;
+    hudStatusLabelFlash = null;
+    if (store.desktopRuntime) {
+      void syncRecordingHudState({
+        mode: store.settings.recordingIndicator === 'compact' ? 'compact' : 'pill',
+        theme: store.settings.theme,
+        phase: 'idle',
+        micLevel: 0,
+        elapsedMs: 0,
+        transcript: '',
+        targetLabel: null,
+        countdownSec: null,
+        countdownTotalSec: 0,
+        errorText: null,
+        statusLabel: null,
+      });
+    }
+  }
+
+  function formatSessionShortLabel(session: RoutableSession): string {
+    const nick = session.nickname?.trim() || store.sessionNicknames[session.peer]?.trim();
+    if (nick) return nick;
+    const title = session.title?.trim();
+    if (title) return title;
+    const project = session.project?.trim();
+    if (project && project !== session.peer) return project;
+    return session.peer;
+  }
+
+  function resolveHudTargetLabel(): string | null {
+    if (ptt.phase === 'preview') {
+      if (ptt.previewMode === 'dispatch') {
+        if (ptt.selectedTarget) {
+          return formatSessionShortLabel(ptt.selectedTarget);
+        }
+        return 'Auto-route';
+      }
+      const msg = store.activeMessage;
+      if (msg) {
+        return (
+          msg.sender_nickname?.trim() ||
+          store.getSessionNickname(msg.agent_peer) ||
+          msg.session_title?.trim() ||
+          msg.agent_peer
+        );
+      }
+      return null;
+    }
+
+    const activeSticky = store.getActiveStickyTarget();
+
+    if (store.composerMode === 'reply' && store.canReplyToActive && store.activeMessage) {
+      const msg = store.activeMessage;
+      if (msg.mode === 'notify' && activeSticky) {
+        return activeSticky.label;
+      }
+      return (
+        msg.sender_nickname?.trim() ||
+        store.getSessionNickname(msg.agent_peer) ||
+        msg.session_title?.trim() ||
+        msg.agent_peer
+      );
+    }
+
+    if (store.pinnedDispatchTarget) {
+      return formatSessionShortLabel(store.pinnedDispatchTarget);
+    }
+    if (activeSticky) {
+      return activeSticky.label;
+    }
+    return 'Auto-route';
+  }
+
+  function computeMicLevel(bars: number[], isRecording: boolean): number {
+    if (!isRecording || bars.length === 0) return 0;
+    let sum = 0;
+    let peak = 0;
+    for (const bar of bars) {
+      const norm = Math.max(0, Math.min(1, (bar - 0.16) / 0.84));
+      sum += norm;
+      if (norm > peak) peak = norm;
+    }
+    const avg = sum / bars.length;
+    return Math.max(0, Math.min(1, Number((avg * 0.55 + peak * 0.45).toFixed(3))));
+  }
+
+  function scheduleHudHideAfter(delayMs: number): void {
+    clearHudHideTimer();
+    hudHideTimer = window.setTimeout(() => {
+      hudHideTimer = null;
+      hideHudNow();
+    }, delayMs);
+  }
+
+  function triggerHudSent(transcript: string, targetLabel: string | null): void {
+    if (
+      !store.desktopRuntime ||
+      store.settings.recordingIndicator === 'full' ||
+      !hudSessionActive ||
+      hudExpandedForSession
+    ) {
+      return;
+    }
+    lastHudTranscript = transcript;
+    lastHudTargetLabel = targetLabel;
+    hudErrorFlash = null;
+    hudStatusLabelFlash = null;
+    hudSource = 'ptt';
+    hudSentFlash = true;
+    scheduleHudHideAfter(HUD_SENT_HIDE_MS);
+  }
+
+  const vad: ContinuousVadEngine = new ContinuousVadEngine({
+    getSilenceMs: () => store.settings.handsFreeSilenceMs,
+    getSensitivity: () => store.settings.handsFreeSensitivity,
+    isAgentSpeaking: (): boolean => audio.isOutputActive,
+    onUtterance: (wavBlob) => {
+      if (store.nativeAndroidRuntime) return;
+      store.enqueueHandsFreeUtterance(wavBlob);
+    },
+  });
+
+  const ptt = new PttController({
+    getBaseUrl: () => store.baseUrl,
+    getPreviewSecs: () => store.settings.previewSecs,
+    getStripFillers: () => store.settings.stripFillers,
+    getVerifySpeaker: () =>
+      Boolean(store.speakerStatus?.enabled && store.speakerStatus?.apply_to_ptt),
+    getComposerMode: () => store.composerMode,
+    getActiveReplyMessage: () => (store.canReplyToActive ? store.activeMessage : undefined),
+    getPinnedDispatchTarget: () => store.pinnedDispatchTarget,
+    getActiveStickyTarget: () => store.getActiveStickySession(),
+    getSessions: () => store.sessions,
+    refreshSessions: () => store.refreshSessions(),
+    canRecord: () => store.canCompose,
+    onBeforeRecord: () => {
+      vad.setExternalPause(true);
+      audio.setRecordingHold(true);
+    },
+    onCommitReply: async (text, via) => {
+      const targetLabel = resolveHudTargetLabel();
+      lastHudTranscript = text;
+      lastHudTargetLabel = targetLabel;
+      hudSending = true;
+      try {
+        const ok = await store.replyToActive(text, via);
+        if (ok) {
+          triggerHudSent(text, targetLabel);
+        }
+        return ok;
+      } finally {
+        hudSending = false;
+      }
+    },
+    onCommitDispatch: async (target, text, opts) => {
+      const targetLabel = formatSessionShortLabel(target);
+      lastHudTranscript = text;
+      lastHudTargetLabel = targetLabel;
+      hudSending = true;
+      try {
+        const ok = await store.dispatchToSession(target, text, opts);
+        if (ok) {
+          triggerHudSent(text, targetLabel);
+        }
+        return ok;
+      } finally {
+        hudSending = false;
+      }
+    },
+  });
+
+  $effect(() => {
+    audio.setRecordingHold(ptt.isRecording);
+  });
+
+  $effect(() => {
+    audio.setUserSpeaking(
+      vad.phase === 'speaking' ||
+        store.handsFreePhase === 'transcribing' ||
+        store.handsFreePhase === 'sending' ||
+        ptt.isRecording,
+    );
+  });
+
+  $effect(() => {
+    const pttBusy = ptt.isStartingRecording || ptt.phase !== 'idle';
+    vad.setExternalPause(pttBusy || store.speakerRecordingActive);
+  });
+
+  $effect(() => {
+    if ((!store.canCompose || store.nativeAndroidRuntime) && vad.active) {
+      vad.stop();
+    }
+  });
+
+  // Trigger brief "Sent ✓" HUD flash when a Hands-Free utterance finishes sending
+  $effect(() => {
+    const sent = store.lastHandsFreeSent;
+    if (!sent || sent.seq === lastHandledHfSentSeq) return;
+    lastHandledHfSentSeq = sent.seq;
+    if (!store.desktopRuntime || hudExpandedForSession) return;
+    if (ptt.isStartingRecording || ptt.phase !== 'idle') return;
+    lastHudTranscript = sent.text;
+    lastHudTargetLabel = sent.targetLabel;
+    hudErrorFlash = null;
+    hudStatusLabelFlash = null;
+    hudSentFlash = true;
+    hudSource = 'hands-free';
+    hudSessionActive = true;
+    scheduleHudHideAfter(HUD_SENT_HIDE_MS);
+  });
+
+  // Trigger brief HUD notice flash when Hands-Free ignores another voice or hits an error
+  $effect(() => {
+    const notice = store.handsFreeNotice;
+    if (!notice) {
+      lastHandledHfNotice = null;
+      return;
+    }
+    if (notice === lastHandledHfNotice) return;
+    lastHandledHfNotice = notice;
+    if (!store.desktopRuntime || hudExpandedForSession) return;
+    if (ptt.isStartingRecording || ptt.phase !== 'idle') return;
+    if (notice.tone !== 'warn' && notice.tone !== 'error') return;
+    hudSentFlash = false;
+    hudErrorFlash = notice.text;
+    hudStatusLabelFlash = notice.text.startsWith('Ignored')
+      ? 'Ignored'
+      : notice.tone === 'warn'
+        ? 'No match'
+        : null;
+    hudSource = 'hands-free';
+    hudSessionActive = true;
+    scheduleHudHideAfter(HUD_ERROR_HIDE_MS);
+  });
+
+  // Track recording session lifecycle for the floating HUD overlay & tray recording ring
+  $effect(() => {
+    if (!store.desktopRuntime) {
+      if (hudSessionActive) {
+        hideHudNow();
+      }
+      hudExpandedForSession = false;
+      return;
+    }
+
+    const isActivePtt = ptt.isStartingRecording || ptt.phase !== 'idle';
+    const isActiveHandsFree =
+      !isActivePtt &&
+      (vad.phase === 'speaking' ||
+        store.handsFreePhase === 'transcribing' ||
+        store.handsFreePhase === 'sending');
+    const pttOverlayEnabled = store.settings.recordingIndicator !== 'full';
+    const pttError = ptt.error;
+
+    if (isActivePtt) {
+      if (!pttOverlayEnabled) {
+        if (hudSessionActive) {
+          hideHudNow();
+        }
+        hudExpandedForSession = false;
+        return;
+      }
+      if (ptt.isRecording) {
+        hudExpandedForSession = false;
+      }
+      if (!hudExpandedForSession) {
+        clearHudHideTimer();
+        hudSentFlash = false;
+        hudErrorFlash = null;
+        hudStatusLabelFlash = null;
+        hudSource = 'ptt';
+        hudSessionActive = true;
+      }
+      return;
+    }
+
+    if (isActiveHandsFree) {
+      if (vad.phase === 'speaking') {
+        hudExpandedForSession = false;
+      }
+      if (!hudExpandedForSession) {
+        clearHudHideTimer();
+        hudSentFlash = false;
+        hudErrorFlash = null;
+        hudStatusLabelFlash = null;
+        hudSource = 'hands-free';
+        hudSessionActive = true;
+      }
+      return;
+    }
+
+    // Both PTT and Hands-Free are idle
+    if (hudExpandedForSession) {
+      hudExpandedForSession = false;
+      hudSessionActive = false;
+      return;
+    }
+
+    if (hudSentFlash) {
+      return;
+    }
+
+    if (hudSource === 'hands-free' && hudErrorFlash) {
+      return;
+    }
+
+    if (hudSessionActive && hudSource === 'ptt' && pttOverlayEnabled && pttError) {
+      if (hudErrorFlash !== pttError) {
+        hudErrorFlash = pttError;
+        hudStatusLabelFlash = null;
+        scheduleHudHideAfter(HUD_ERROR_HIDE_MS);
+      }
+      return;
+    }
+
+    if (hudSessionActive) {
+      hideHudNow();
+    }
+  });
+
+  // Push live RecordingHudState snapshots to the secondary "recording-hud" window
+  $effect(() => {
+    if (!store.desktopRuntime) return;
+    if (!hudSessionActive || hudExpandedForSession) return;
+    const indicator = store.settings.recordingIndicator;
+    if (hudSource === 'ptt' && indicator === 'full') return;
+
+    const mode: 'compact' | 'pill' = indicator === 'compact' ? 'compact' : 'pill';
+    const resolvedTarget = resolveHudTargetLabel();
+
+    let hudPhase: RecordingHudPhase = 'idle';
+    let statusLabel: string | null = null;
+
+    if (hudSentFlash) {
+      hudPhase = 'sent';
+    } else if (hudErrorFlash) {
+      hudPhase = 'error';
+      statusLabel = hudStatusLabelFlash;
+    } else if (hudSource === 'hands-free') {
+      if (vad.phase === 'speaking') {
+        hudPhase = 'recording';
+        statusLabel =
+          mode === 'pill' && resolvedTarget && resolvedTarget !== 'Auto-route'
+            ? `→ ${resolvedTarget}`
+            : 'Hearing you…';
+      } else if (store.handsFreePhase === 'transcribing') {
+        hudPhase = 'transcribing';
+      } else if (store.handsFreePhase === 'sending') {
+        hudPhase = 'sending';
+      }
+    } else if (hudSending || ptt.submitting) {
+      hudPhase = 'sending';
+    } else if (ptt.isRecording) {
+      hudPhase = 'recording';
+    } else if (ptt.phase === 'transcribing' || ptt.phase === 'matching') {
+      hudPhase = 'transcribing';
+    } else if (ptt.phase === 'preview') {
+      hudPhase = 'preview';
+    }
+
+    if (hudPhase === 'idle') return;
+
+    const micLevel =
+      hudPhase === 'recording'
+        ? hudSource === 'hands-free'
+          ? Math.max(0, Math.min(1, Number(vad.micLevel.toFixed(3))))
+          : computeMicLevel(ptt.vuBars, true)
+        : 0;
+
+    const elapsedMs =
+      hudPhase === 'recording'
+        ? Math.round(hudSource === 'hands-free' ? vad.speakingMs : ptt.recordingMs)
+        : 0;
+
+    const countdownTotalSec =
+      hudSource === 'ptt' && ptt.previewTotalMs > 0
+        ? Math.round(ptt.previewTotalMs / 1000)
+        : 0;
+    const countdownSec =
+      hudSource === 'ptt' &&
+      hudPhase === 'preview' &&
+      ptt.previewTotalMs > 0 &&
+      !ptt.previewPaused
+        ? Math.max(0, Math.round(ptt.previewRemainingMs / 100) / 10)
+        : null;
+
+    const transcript =
+      hudSource === 'hands-free'
+        ? hudPhase === 'sent'
+          ? lastHudTranscript
+          : hudPhase === 'sending'
+            ? store.handsFreePendingTranscript || lastHudTranscript
+            : ''
+        : hudPhase === 'preview'
+          ? ptt.previewText
+          : hudPhase === 'sending' || hudPhase === 'sent'
+            ? lastHudTranscript || ptt.previewText
+            : '';
+
+    const targetLabel =
+      hudPhase === 'sending' || hudPhase === 'sent'
+        ? lastHudTargetLabel ?? resolvedTarget
+        : resolvedTarget;
+
+    const errorText = hudPhase === 'error' ? hudErrorFlash : ptt.error;
+
+    const payload: RecordingHudState = {
+      mode,
+      theme: store.settings.theme,
+      phase: hudPhase,
+      micLevel,
+      elapsedMs,
+      transcript,
+      targetLabel,
+      countdownSec,
+      countdownTotalSec,
+      errorText,
+      statusLabel,
+    };
+
+    const structuralKey = JSON.stringify([
+      payload.mode,
+      payload.theme,
+      payload.phase,
+      payload.transcript,
+      payload.targetLabel,
+      payload.countdownSec,
+      payload.countdownTotalSec,
+      payload.errorText,
+      payload.statusLabel,
+    ]);
+
+    const now = performance.now();
+    if (structuralKey !== lastStructuralKey) {
+      clearHudThrottleTimer();
+      lastStructuralKey = structuralKey;
+      lastHudPushAt = now;
+      void syncRecordingHudState(payload);
+      return;
+    }
+
+    const elapsed = now - lastHudPushAt;
+    if (elapsed >= HUD_MIC_THROTTLE_MS) {
+      clearHudThrottleTimer();
+      lastHudPushAt = now;
+      void syncRecordingHudState(payload);
+    } else {
+      pendingHudPayload = payload;
+      if (hudThrottleTimer === null) {
+        hudThrottleTimer = window.setTimeout(() => {
+          hudThrottleTimer = null;
+          if (!pendingHudPayload) return;
+          const next = pendingHudPayload;
+          pendingHudPayload = null;
+          lastHudPushAt = performance.now();
+          void syncRecordingHudState(next);
+        }, HUD_MIC_THROTTLE_MS - elapsed);
+      }
+    }
+  });
+
+  function handleRecordingHudAction(action: RecordingHudAction): void {
+    switch (action.type) {
+      case 'stop':
+        if (ptt.isRecording) {
+          ptt.stopExternal();
+        } else if (vad.phase === 'speaking') {
+          vad.flushCurrentUtterance();
+        }
+        break;
+      case 'cancel':
+        if (ptt.isRecording) {
+          ptt.cancelRecording();
+        } else if (ptt.phase === 'preview') {
+          ptt.cancelPreview();
+        } else if (vad.phase === 'speaking') {
+          vad.cancelCurrentUtterance();
+        } else {
+          ptt.error = null;
+          store.clearHandsFreeNotice();
+        }
+        hideHudNow();
+        break;
+      case 'send':
+        if (ptt.phase === 'preview') {
+          void ptt.commitPreview();
+        }
+        break;
+      case 'edit':
+        if (ptt.phase === 'preview') {
+          ptt.updatePreviewText(action.text);
+        }
+        break;
+      case 'expand':
+        if (ptt.phase === 'preview') {
+          ptt.pausePreview();
+        }
+        clearHudHideTimer();
+        clearHudThrottleTimer();
+        lastStructuralKey = '';
+        hudExpandedForSession = true;
+        hudSessionActive = false;
+        hudSentFlash = false;
+        hudErrorFlash = null;
+        hudStatusLabelFlash = null;
+        void expandRecordingOverlayToMain();
+        break;
+    }
+  }
+
+  store.setLifecycleListeners({
+    onMessageCreated: (msg) => {
+      if (store.isActiveSpeaker && !store.isDnd && !store.nativeAndroidRuntime) {
+        audio.enqueueIncoming(msg);
+      } else if (msg.intro_audio_url || msg.audio_url) {
+        // Preload audio quietly so manual playback starts instantaneously
+        void audio.preloadMessage(msg);
+      }
+    },
+    onMessageAudioReady: (id, audioUrl, durationMs, error) => {
+      if (!store.nativeAndroidRuntime) {
+        audio.handleMessageAudioReady(id, audioUrl, durationMs, error);
+      }
+      if (audioUrl && (!store.isActiveSpeaker || store.isDnd || store.nativeAndroidRuntime)) {
+        void audio.preloadUrl(audioUrl);
+      }
+    },
+    onMessageResolved: (id) => {
+      audio.removeFromQueue(id);
+      audio.cancelIfCurrent(id);
+    },
+  });
+
+  onMount(() => {
+    store.start();
+
+    let unmounted = false;
+    let unlistenTauri: (() => void) | null = null;
+    void subscribeTauriPtt({
+      onStart: () => void ptt.startExternal(),
+      onStop: () => ptt.stopExternal(),
+    }).then((fn) => {
+      if (unmounted) {
+        fn();
+      } else {
+        unlistenTauri = fn;
+      }
+    });
+
+    let unlistenWindowMode: (() => void) | null = null;
+    void subscribeTauriWindowMode((mode) => {
+      store.applyExternalWindowMode(mode);
+    }).then((fn) => {
+      if (unmounted) {
+        fn();
+      } else {
+        unlistenWindowMode = fn;
+      }
+    });
+
+    let unlistenHudAction: (() => void) | null = null;
+    if (store.desktopRuntime) {
+      void fetchTauriUiZoom().then((saved) => {
+        if (!unmounted && saved !== null && uiZoomRequestId === 0) {
+          uiZoom = saved;
+        }
+      });
+      void subscribeRecordingHudAction((action) => {
+        handleRecordingHudAction(action);
+      }).then((fn) => {
+        if (unmounted) {
+          fn();
+        } else {
+          unlistenHudAction = fn;
+        }
+      });
+    }
+
+    const onSwMessage = (ev: MessageEvent) => {
+      const data = ev.data as { type?: string; messageId?: string } | null;
+      if (data?.type === 'OPEN_MESSAGE' && data.messageId) {
+        store.focusDeepLink(data.messageId);
+      }
+    };
+
+    if (!store.desktopRuntime && 'serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+      void navigator.serviceWorker.register('./sw.js').catch(() => {
+        // Non-HTTPS dev origins may disallow SW registration
+      });
+    }
+
+    const onKeydown = (ev: KeyboardEvent) => {
+      if (store.desktopRuntime && (ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+        if (ev.key === '+' || ev.key === '=' || ev.code === 'NumpadAdd') {
+          ev.preventDefault();
+          adjustUiZoom(UI_ZOOM_STEP);
+          return;
+        }
+        if (ev.key === '-' || ev.key === '_' || ev.code === 'NumpadSubtract') {
+          ev.preventDefault();
+          adjustUiZoom(-UI_ZOOM_STEP);
+          return;
+        }
+        if (ev.key === '0' || ev.code === 'Numpad0') {
+          ev.preventDefault();
+          void applyUiZoom(DEFAULT_UI_ZOOM);
+          return;
+        }
+      }
+
+      const tag = (ev.target as HTMLElement | null)?.tagName;
+      const isEditable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean((ev.target as HTMLElement | null)?.isContentEditable);
+
+      if (ev.key === 'Escape') {
+        if (store.lightboxAttachment) {
+          store.closeLightbox();
+        } else if (ptt.isStartingRecording || ptt.phase === 'recording') {
+          ptt.cancelRecording();
+        } else if (ptt.phase === 'preview') {
+          ptt.cancelPreview();
+        } else if (store.settingsOpen) {
+          store.settingsOpen = false;
+        }
+        return;
+      }
+
+      if (
+        !isEditable &&
+        !store.settingsOpen &&
+        store.activeTab === 'queue' &&
+        !store.activeDispatch &&
+        ev.key.toLowerCase() === 'r'
+      ) {
+        audio.replay(store.activeMessage);
+      }
+    };
+
+    window.addEventListener('keydown', onKeydown);
+
+    return () => {
+      unmounted = true;
+      clearHudHideTimer();
+      clearHudThrottleTimer();
+      window.removeEventListener('keydown', onKeydown);
+      if (!store.desktopRuntime && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+      unlistenTauri?.();
+      unlistenWindowMode?.();
+      unlistenHudAction?.();
+      vad.destroy();
+      ptt.destroy();
+      audio.destroy();
+      store.destroy();
+    };
+  });
+
+  function beginFloatingResize(ev: PointerEvent, dir: WindowResizeDir) {
+    if (ev.button !== 0 || !store.desktopRuntime || store.settings.windowMode !== 'floating') {
+      return;
+    }
+    ev.preventDefault();
+    const platform = detectPlatform();
+    if (platform === 'windows' || platform === 'macos') {
+      void startTauriWindowResize(dir);
+      return;
+    }
+    const target = ev.currentTarget as HTMLElement | null;
+    try {
+      target?.setPointerCapture(ev.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported
+    }
+
+    const zoomScale = uiZoom > 0 ? uiZoom : 1;
+    const startWidth = Math.round(window.innerWidth * zoomScale);
+    const startHeight = Math.round(window.innerHeight * zoomScale);
+    const offsetX = startWidth - ev.clientX * zoomScale;
+    const offsetY = startHeight - ev.clientY * zoomScale;
+    let rafId: number | null = null;
+    let pendingW = startWidth;
+    let pendingH = startHeight;
+    let lastSentW = startWidth;
+    let lastSentH = startHeight;
+    let inFlight = false;
+    let dirty = false;
+    let ended = false;
+
+    const pump = () => {
+      rafId = null;
+      if (inFlight || !dirty) {
+        return;
+      }
+      const w = pendingW;
+      const h = pendingH;
+      dirty = false;
+      if (w === lastSentW && h === lastSentH) {
+        return;
+      }
+      inFlight = true;
+      lastSentW = w;
+      lastSentH = h;
+      void setTauriWindowSize(w, h).finally(() => {
+        inFlight = false;
+        if (ended) {
+          if (pendingW !== lastSentW || pendingH !== lastSentH) {
+            const finalW = pendingW;
+            const finalH = pendingH;
+            lastSentW = finalW;
+            lastSentH = finalH;
+            void setTauriWindowSize(finalW, finalH);
+          }
+          return;
+        }
+        if (dirty && rafId === null) {
+          rafId = window.requestAnimationFrame(pump);
+        }
+      });
+    };
+
+    const schedulePump = () => {
+      if (!inFlight && rafId === null) {
+        rafId = window.requestAnimationFrame(pump);
+      }
+    };
+
+    const onMove = (moveEv: PointerEvent) => {
+      const nextW =
+        dir === 'East' || dir === 'SouthEast'
+          ? Math.max(340, Math.min(2560, Math.round(moveEv.clientX * zoomScale + offsetX)))
+          : pendingW;
+      const nextH =
+        dir === 'South' || dir === 'SouthEast'
+          ? Math.max(460, Math.min(1800, Math.round(moveEv.clientY * zoomScale + offsetY)))
+          : pendingH;
+      pendingW = nextW;
+      pendingH = nextH;
+      if (Math.abs(nextW - lastSentW) >= 3 || Math.abs(nextH - lastSentH) >= 3) {
+        dirty = true;
+        schedulePump();
+      }
+    };
+
+    const onUp = () => {
+      ended = true;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (!inFlight && (pendingW !== lastSentW || pendingH !== lastSentH)) {
+        lastSentW = pendingW;
+        lastSentH = pendingH;
+        void setTauriWindowSize(pendingW, pendingH);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+</script>
+
+<div
+  class="vi-viewport"
+  data-desktop-popover={store.desktopRuntime}
+  data-native-android={store.nativeAndroidRuntime}
+  data-window-mode={store.desktopRuntime ? store.settings.windowMode : 'web'}
+>
+  <main class="vi-shell" aria-label="VoxLoop dispatch console">
+    <Header {store} />
+
+    {#if !store.settingsOpen}
+      <nav class="vi-tabs" aria-label="Primary sections">
+        <div class="vi-tab-seg" role="tablist" aria-label="Views">
+          <button
+            type="button"
+            role="tab"
+            class="vi-tab-btn"
+            aria-selected={store.activeTab === 'queue'}
+            onclick={() => store.setActiveTab('queue')}
+          >
+            <span>Queue</span>
+            {#if store.waitingMessages.length > 0}
+              <span class="vi-tab-badge waiting">{store.waitingMessages.length}</span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="vi-tab-btn"
+            aria-selected={store.activeTab === 'sessions'}
+            onclick={() => store.setActiveTab('sessions')}
+          >
+            <span>Sessions</span>
+            {#if store.listeningSessionsCount > 0}
+              <span class="vi-tab-badge live">{store.listeningSessionsCount}</span>
+            {/if}
+          </button>
+        </div>
+      </nav>
+    {/if}
+
+    {#if store.pendingOpenUrl}
+      {@const openReq = store.pendingOpenUrl}
+      {@const openHost = (() => {
+        try {
+          return new URL(openReq.url).hostname;
+        } catch {
+          return openReq.url;
+        }
+      })()}
+      <div class="vi-open-url-banner" role="region" aria-label="Open link prompt">
+        <div class="vi-open-url-info">
+          <div class="vi-open-url-title">
+            {openReq.label?.trim() || `Open ${openHost}`}
+          </div>
+          <div class="vi-open-url-host" title={openReq.url}>{openHost}</div>
+        </div>
+        <div class="vi-open-url-actions">
+          <button
+            type="button"
+            class="vi-mini-btn send"
+            onclick={() => store.openPendingUrl()}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            class="vi-mini-btn"
+            onclick={() => store.dismissPendingUrl()}
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    {#if store.settingsOpen}
+      <div class="vi-settings-viewport">
+        <SettingsPanel {store} {uiZoom} onSetUiZoom={(z) => void applyUiZoom(z, true)} />
+      </div>
+    {:else}
+      <div class="vi-main-workspace" data-tab={store.activeTab}>
+        {#if store.activeTab === 'sessions'}
+          <div class="vi-scroll-body vi-sessions-scroll">
+            <SessionsPanel {store} />
+          </div>
+        {:else}
+          <div class="vi-inbox-scroll">
+            <div class="vi-inbox-deck">
+              <MessageDeck {store} {audio} />
+            </div>
+            <div class="vi-inbox-queue">
+              <QueueList {store} />
+            </div>
+          </div>
+        {/if}
+        <div class="vi-workspace-composer">
+          <ReplyConsole {store} {ptt} {vad} {audio} />
+        </div>
+      </div>
+    {/if}
+
+    {#if store.lightboxAttachment}
+      {@const att = store.lightboxAttachment}
+      {@const attUrl = resolveAttachmentUrl(store.baseUrl, att.url)}
+      <div
+        class="vi-lightbox-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Image attachment preview"
+        tabindex="-1"
+        onclick={(ev) => {
+          if (ev.target === ev.currentTarget) {
+            store.closeLightbox();
+          }
+        }}
+        onkeydown={(ev) => {
+          if (ev.key === 'Escape') {
+            store.closeLightbox();
+          }
+        }}
+      >
+        <div class="vi-lightbox">
+          <div class="vi-lightbox-bar">
+            <span class="vi-lightbox-meta">
+              {#if att.filename}
+                {att.filename} ·
+              {/if}
+              {#if att.width && att.height}
+                {att.width}×{att.height}
+              {:else}
+                Image
+              {/if}
+              {#if att.bytes > 0}
+                · {formatAttachmentBytes(att.bytes)}
+              {/if}
+            </span>
+            <div class="vi-lightbox-actions">
+              {#if attUrl}
+                <a
+                  href={attUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="vi-mini-btn"
+                  onclick={(ev) => {
+                    if (store.desktopRuntime) {
+                      ev.preventDefault();
+                      void openExternalUrl(attUrl);
+                    }
+                  }}
+                >
+                  Open full size
+                </a>
+              {/if}
+              <button
+                type="button"
+                class="vi-mini-btn"
+                aria-label="Close image preview"
+                onclick={() => store.closeLightbox()}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+          {#if attUrl}
+            <div class="vi-lightbox-stage">
+              <img src={attUrl} alt="Full-size attachment preview" />
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/if}
+
+    {#if store.toast}
+      <div class="vi-toast" data-tone={store.toast.tone} role="status" aria-live="polite">
+        <span>{store.toast.text}</span>
+      </div>
+    {/if}
+
+    {#if store.desktopRuntime && store.settings.windowMode === 'floating'}
+      <div
+        class="vi-resize-edge-e"
+        aria-hidden="true"
+        onpointerdown={(ev) => beginFloatingResize(ev, 'East')}
+      ></div>
+      <div
+        class="vi-resize-edge-s"
+        aria-hidden="true"
+        onpointerdown={(ev) => beginFloatingResize(ev, 'South')}
+      ></div>
+      <div
+        class="vi-resize-grip"
+        title="Drag to resize window"
+        aria-hidden="true"
+        onpointerdown={(ev) => beginFloatingResize(ev, 'SouthEast')}
+      >
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+          <line x1="4" y1="11" x2="11" y2="4" />
+          <line x1="8" y1="11" x2="11" y2="8" />
+        </svg>
+      </div>
+    {/if}
+  </main>
+</div>

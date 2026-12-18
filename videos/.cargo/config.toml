@@ -1,0 +1,6 @@
+[env]
+# Ubuntu 26.04 ships libx264.so.165, whereas the prebuilt Linux archive in
+# ffmpeg-sys-fframes 9.0.0 links against Ubuntu 22.04's libx264.so.163.
+# Force a one-time source build against host libx264-dev so subsequent builds
+# reuse the cached static FFmpeg libraries cleanly.
+FFMPEG_FORCE_BUILD = "1"

@@ -1,0 +1,1409 @@
+use crate::client::VoiceClient;
+use crate::config::{
+    default_attachments_dir, default_config_path, load_file_config, mask_token,
+    normalize_server_url, resolve_config, save_file_config,
+};
+use crate::detect::{ContextOverrides, detect_context};
+use crate::lint::check_spoken_text;
+use clap::{Args, Parser, Subcommand};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use voxloop_core::{
+    AttachmentRef, CreateMessageRequest, MAX_MESSAGE_LINKS, MessageLink, MessageMode,
+    MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
+    attachment_ext_for_mime, attachment_local_ext, clamp_link_label, derive_link_label,
+    is_http_scheme, is_valid_attachment_ext, is_valid_attachment_id, parse_duration,
+    sanitized_extension_from_filename, validate_http_url,
+};
+
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_ERROR: i32 = 1;
+pub const EXIT_TIMEOUT: i32 = 4;
+
+pub const LISTEN_STARTUP_WORKFLOW_HINT: &str = "voxloop hint: workflow — speak first with `voxloop notify \"...\"` (or `voxloop ask`) before long work or chat text, and re-arm `voxloop listen --timeout 12h --json` immediately.";
+pub const LISTEN_STARTUP_SPEECH_HINT: &str = "voxloop hint: speech — write conversationally with contractions and \"...\" for natural pauses, keep it to 1-2 short sentences, and use `--link \"Label=URL\"` for links.";
+pub const ASK_REPLY_HINT: &str = "voxloop hint: speak first before long chat text — run `voxloop notify \"<short reply>\"` (or `voxloop ask`) first so TTS starts immediately; use contractions & \"...\" for natural pauses and `--link \"Label=URL\"` for links.";
+pub const LISTEN_DISPATCH_HINT: &str = "voxloop hint: speak first & re-arm immediately — run `voxloop notify \"<short reply>\"` and re-arm `voxloop listen --timeout 12h --json` BEFORE chat text or long work; use contractions & \"...\" for natural pauses and `--link \"Label=URL\"` for links.";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "voxloop",
+    version,
+    about = "VoxLoop CLI for coding agents"
+)]
+pub struct Cli {
+    /// Override the VoxLoop server URL (or set VOXLOOP_SERVER)
+    #[arg(long, global = true)]
+    pub server: Option<String>,
+
+    /// Override the bearer token (or set VOXLOOP_TOKEN)
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Ask a short spoken question and optionally wait for the reply
+    Ask(AskArgs),
+    /// Send a fire-and-forget spoken notification
+    Notify(NotifyArgs),
+    /// Reply to a waiting message via text
+    Reply(ReplyArgs),
+    /// Dismiss an open prompt (e.g. if already answered in chat)
+    Done(DoneArgs),
+    /// List waiting (or all) voice messages
+    List(ListArgs),
+    /// Register this session and wait for human-initiated voice dispatches
+    Listen(ListenArgs),
+    /// List live routable sessions across VoxLoop and optional local agent-bus
+    Sessions(SessionsArgs),
+    /// List available voice presets from the server (for use with --voice)
+    Voices(VoicesArgs),
+    /// Print detected agent peer, harness, host, project, session title, and voice
+    Whoami(WhoamiArgs),
+    /// Read or update local voxloop configuration (~/.config/voxloop/config.json)
+    Config(ConfigArgs),
+    /// Open an http(s) URL in the browser on an active or targeted VoxLoop device
+    Open(OpenArgs),
+    /// Download an attachment by ID and print its absolute local file path
+    Attachment(AttachmentArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AskArgs {
+    /// Spoken message text (or '-' to read from stdin)
+    pub message: Vec<String>,
+
+    /// Read spoken message from stdin
+    #[arg(long)]
+    pub stdin: bool,
+
+    /// Wait for the user's reply before exiting
+    #[arg(long)]
+    pub wait: bool,
+
+    /// Total wait timeout when --wait is set (e.g. 30s, 5m, 12h)
+    #[arg(long, default_value = "12h")]
+    pub timeout: String,
+
+    /// Comma-separated quick-tap choices (e.g. "Deploy,Wait,Cancel")
+    #[arg(long)]
+    pub choices: Option<String>,
+
+    /// Attach a clickable link button (repeatable: "Label=https://..." or "https://...")
+    #[arg(long = "link", value_name = "LABEL=URL|URL")]
+    pub links: Vec<String>,
+
+    /// Spoken language code
+    #[arg(long, default_value = "en")]
+    pub lang: String,
+
+    /// Override Kokoro / TTS voice ID
+    #[arg(long)]
+    pub voice: Option<String>,
+
+    /// Override speech speed for this message (0.75 to 1.50, e.g. 1.15)
+    #[arg(long, value_name = "MULT")]
+    pub speed: Option<f32>,
+
+    /// Override detected agent peer name
+    #[arg(long)]
+    pub peer: Option<String>,
+
+    /// Override detected project name
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Set or update this session's friendly callsign name (e.g. "Maya", "Scotty")
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct NotifyArgs {
+    /// Spoken notification text (or '-' to read from stdin)
+    pub message: Vec<String>,
+
+    /// Read notification text from stdin
+    #[arg(long)]
+    pub stdin: bool,
+
+    /// Attach a clickable link button (repeatable: "Label=https://..." or "https://...")
+    #[arg(long = "link", value_name = "LABEL=URL|URL")]
+    pub links: Vec<String>,
+
+    /// Spoken language code
+    #[arg(long, default_value = "en")]
+    pub lang: String,
+
+    /// Override Kokoro / TTS voice ID
+    #[arg(long)]
+    pub voice: Option<String>,
+
+    /// Override speech speed for this message (0.75 to 1.50, e.g. 1.15)
+    #[arg(long, value_name = "MULT")]
+    pub speed: Option<f32>,
+
+    /// Override detected agent peer name
+    #[arg(long)]
+    pub peer: Option<String>,
+
+    /// Override detected project name
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Set or update this session's friendly callsign name (e.g. "Maya", "Scotty")
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplyArgs {
+    /// Message ID to reply to
+    pub id: String,
+
+    /// Reply text (or '-' to read from stdin)
+    pub message: Vec<String>,
+
+    /// Read reply text from stdin
+    #[arg(long)]
+    pub stdin: bool,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DoneArgs {
+    /// Message ID to dismiss
+    pub id: String,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Include replied, dismissed, and expired messages
+    #[arg(long)]
+    pub all: bool,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ListenArgs {
+    /// Override detected agent peer name
+    #[arg(long)]
+    pub peer: Option<String>,
+
+    /// Override detected project name
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Set or update this session's friendly callsign name (e.g. "Maya", "Scotty")
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Total listen timeout (e.g. 30s, 5m, 12h)
+    #[arg(long, default_value = "12h")]
+    pub timeout: String,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsArgs {
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct VoicesArgs {
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WhoamiArgs {
+    /// Override detected agent peer name
+    #[arg(long)]
+    pub peer: Option<String>,
+
+    /// Override detected project name
+    #[arg(long)]
+    pub project: Option<String>,
+
+    /// Override Kokoro / TTS voice ID
+    #[arg(long)]
+    pub voice: Option<String>,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub action: ConfigAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Save server URL and/or bearer token to ~/.config/voxloop/config.json (0600)
+    Set(ConfigSetArgs),
+    /// Display resolved server URL, token status, and config path
+    Show(ConfigShowArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigSetArgs {
+    /// Clear any stored bearer token
+    #[arg(long)]
+    pub clear_token: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigShowArgs {
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct OpenArgs {
+    /// URL to open (strictly http:// or https://)
+    pub url: String,
+
+    /// Target device: active (default), windows, linux, macos, android, or exact device_id
+    #[arg(long, value_name = "DEVICE")]
+    pub device: Option<String>,
+
+    /// Optional short label shown in prompts or notifications
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+
+    /// Override detected agent peer name
+    #[arg(long)]
+    pub peer: Option<String>,
+
+    /// Output JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachmentArgs {
+    /// Attachment ID (e.g. att-01...)
+    pub id: String,
+
+    /// Optional destination file path (defaults to local attachments cache)
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+}
+
+pub async fn run(cli: Cli) -> i32 {
+    match run_inner(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            EXIT_ERROR
+        }
+    }
+}
+
+async fn run_inner(cli: Cli) -> Result<i32, String> {
+    let flag_server = cli.server.as_deref();
+    let flag_token = cli.token.as_deref();
+
+    match cli.command {
+        Command::Ask(args) => handle_ask(args, flag_server, flag_token).await,
+        Command::Notify(args) => handle_notify(args, flag_server, flag_token).await,
+        Command::Reply(args) => handle_reply(args, flag_server, flag_token).await,
+        Command::Done(args) => handle_done(args, flag_server, flag_token).await,
+        Command::List(args) => handle_list(args, flag_server, flag_token).await,
+        Command::Listen(args) => handle_listen(args, flag_server, flag_token).await,
+        Command::Sessions(args) => handle_sessions(args, flag_server, flag_token).await,
+        Command::Voices(args) => handle_voices(args, flag_server, flag_token).await,
+        Command::Whoami(args) => handle_whoami(args),
+        Command::Config(args) => handle_config(args, flag_server, flag_token),
+        Command::Open(args) => handle_open(args, flag_server, flag_token).await,
+        Command::Attachment(args) => handle_attachment(args, flag_server, flag_token).await,
+    }
+}
+
+async fn handle_ask(
+    args: AskArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let spoken_text = read_message_text(&args.message, args.stdin)?;
+    let links = parse_links(&args.links)?;
+    let speed = validate_speed(args.speed)?;
+    let wait_timeout = if args.wait {
+        Some(parse_duration(&args.timeout).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    for warning in check_spoken_text(&spoken_text) {
+        eprintln!("{warning}");
+    }
+
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: args.project.as_deref(),
+        voice: args.voice.as_deref(),
+    });
+
+    let choices = parse_choices(args.choices.as_deref());
+    let req = CreateMessageRequest {
+        mode: MessageMode::Ask,
+        agent_peer: ctx.agent_peer,
+        harness: ctx.harness,
+        host: ctx.host,
+        project: ctx.project,
+        session_title: ctx.session_title,
+        nickname: normalize_name_flag(args.name),
+        spoken_text,
+        lang: args.lang,
+        voice_id: args.voice,
+        speed,
+        choices,
+        links,
+    };
+
+    let created = client
+        .create_message(&req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(warning) = &created.tts_warning {
+        eprintln!("warning: {warning}");
+    }
+
+    let Some(timeout) = wait_timeout else {
+        if args.json {
+            print_json(&created)?;
+        } else {
+            println!("{}", created.message.id);
+        }
+        return Ok(EXIT_OK);
+    };
+
+    let msg_id = created.message.id;
+    eprintln!("voxloop: waiting for reply to {msg_id}");
+
+    let mut waited = client
+        .wait_for_reply(&msg_id, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if waited.timed_out {
+        if args.json {
+            print_json(&waited)?;
+        } else {
+            eprintln!("Timed out waiting for reply to {msg_id}");
+        }
+        return Ok(EXIT_TIMEOUT);
+    }
+
+    match waited.status {
+        MessageStatus::Replied => {
+            if !waited.reply_attachments.is_empty() {
+                materialize_attachments(&client, &mut waited.reply_attachments).await;
+            }
+            if args.json {
+                print_json(&waited)?;
+            } else {
+                let text = waited.reply.unwrap_or_default();
+                if !text.is_empty() || waited.reply_attachments.is_empty() {
+                    println!("{text}");
+                }
+                for att in &waited.reply_attachments {
+                    if let Some(ref path) = att.local_path {
+                        println!("[Attachment: {path}]");
+                    } else {
+                        println!("[Attachment: {} ({})]", att.id, att.url);
+                    }
+                }
+            }
+            eprintln!("{ASK_REPLY_HINT}");
+            Ok(EXIT_OK)
+        }
+        MessageStatus::Dismissed => {
+            if args.json {
+                print_json(&waited)?;
+            }
+            Err(format!("message {msg_id} was dismissed"))
+        }
+        MessageStatus::Expired => {
+            if args.json {
+                print_json(&waited)?;
+            }
+            Err(format!("message {msg_id} expired"))
+        }
+        MessageStatus::Waiting => {
+            if args.json {
+                print_json(&waited)?;
+            } else {
+                eprintln!("Timed out waiting for reply to {msg_id}");
+            }
+            Ok(EXIT_TIMEOUT)
+        }
+    }
+}
+
+async fn handle_notify(
+    args: NotifyArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let spoken_text = read_message_text(&args.message, args.stdin)?;
+    let links = parse_links(&args.links)?;
+    let speed = validate_speed(args.speed)?;
+    for warning in check_spoken_text(&spoken_text) {
+        eprintln!("{warning}");
+    }
+
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: args.project.as_deref(),
+        voice: args.voice.as_deref(),
+    });
+
+    let req = CreateMessageRequest {
+        mode: MessageMode::Notify,
+        agent_peer: ctx.agent_peer,
+        harness: ctx.harness,
+        host: ctx.host,
+        project: ctx.project,
+        session_title: ctx.session_title,
+        nickname: normalize_name_flag(args.name),
+        spoken_text,
+        lang: args.lang,
+        voice_id: args.voice,
+        speed,
+        choices: Vec::new(),
+        links,
+    };
+
+    let created = client
+        .create_message(&req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if let Some(warning) = &created.tts_warning {
+        eprintln!("warning: {warning}");
+    }
+
+    if args.json {
+        print_json(&created)?;
+    } else {
+        println!("{}", created.message.id);
+    }
+
+    Ok(EXIT_OK)
+}
+
+async fn handle_reply(
+    args: ReplyArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let text = read_message_text(&args.message, args.stdin)?;
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let req = ReplyRequest {
+        text,
+        via: ReplyVia::Text,
+        device_id: None,
+        attachment_ids: Vec::new(),
+    };
+
+    let resp = client
+        .reply_message(&args.id, &req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        print_json(&resp)?;
+    } else {
+        println!("Replied to {}", resp.message.id);
+    }
+    Ok(EXIT_OK)
+}
+
+async fn handle_done(
+    args: DoneArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let payload = client
+        .dismiss_message(&args.id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        let value = payload.unwrap_or_else(|| {
+            serde_json::json!({
+                "id": args.id,
+                "status": "dismissed"
+            })
+        });
+        print_json(&value)?;
+    } else {
+        println!("Dismissed {}", args.id);
+    }
+    Ok(EXIT_OK)
+}
+
+async fn handle_list(
+    args: ListArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let messages = client
+        .list_messages(args.all)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        print_json(&messages)?;
+        return Ok(EXIT_OK);
+    }
+
+    if messages.is_empty() {
+        if args.all {
+            println!("No messages.");
+        } else {
+            println!("No waiting messages.");
+        }
+        return Ok(EXIT_OK);
+    }
+
+    for msg in messages {
+        let preview = single_line_preview(&msg.spoken_text, 72);
+        println!(
+            "{}  {:<9}  {:<6}  {:<24}  {:<16}  {}",
+            msg.id,
+            msg.status.as_str(),
+            msg.mode.as_str(),
+            msg.agent_peer,
+            msg.project,
+            preview
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+async fn handle_listen(
+    args: ListenArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let total_timeout = parse_duration(&args.timeout).map_err(|e| e.to_string())?;
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: args.project.as_deref(),
+        voice: None,
+    });
+
+    let register_req = RegisterSessionRequest {
+        peer: ctx.agent_peer.clone(),
+        harness: ctx.harness,
+        host: ctx.host.clone(),
+        project: ctx.project.clone(),
+        title: ctx.session_title.clone(),
+        nickname: normalize_name_flag(args.name),
+        listening: true,
+    };
+
+    let registered = client
+        .register_session(&register_req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    eprintln!(
+        "voxloop: listening as {} (project: {})",
+        registered.peer, registered.project
+    );
+    eprintln!("{LISTEN_STARTUP_WORKFLOW_HINT}");
+    eprintln!("{LISTEN_STARTUP_SPEECH_HINT}");
+
+    let mut waited = client
+        .wait_for_dispatch(&registered.peer, total_timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if waited.timed_out || waited.dispatches.is_empty() {
+        if args.json {
+            print_json(&waited)?;
+        } else {
+            eprintln!("Timed out waiting for voice dispatch on {}", registered.peer);
+        }
+        return Ok(EXIT_TIMEOUT);
+    }
+
+    for item in &mut waited.dispatches {
+        if !item.attachments.is_empty() {
+            materialize_attachments(&client, &mut item.attachments).await;
+        }
+    }
+
+    if args.json {
+        print_json(&waited)?;
+    } else {
+        for item in &waited.dispatches {
+            if !item.text.is_empty() || item.attachments.is_empty() {
+                println!("{}", item.text);
+            }
+            for att in &item.attachments {
+                if let Some(ref path) = att.local_path {
+                    println!("[Attachment: {path}]");
+                } else {
+                    println!("[Attachment: {} ({})]", att.id, att.url);
+                }
+            }
+        }
+    }
+    eprintln!("{LISTEN_DISPATCH_HINT}");
+    Ok(EXIT_OK)
+}
+
+async fn handle_sessions(
+    args: SessionsArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let sessions = client.list_sessions().await.map_err(|e| e.to_string())?;
+
+    if args.json {
+        print_json(&sessions)?;
+        return Ok(EXIT_OK);
+    }
+
+    if sessions.is_empty() {
+        println!("No active sessions.");
+        return Ok(EXIT_OK);
+    }
+
+    for session in sessions {
+        let status = if session.listening {
+            "listening"
+        } else {
+            "idle"
+        };
+        let title = session
+            .title
+            .as_deref()
+            .map(|t| single_line_preview(t, 48))
+            .unwrap_or_default();
+        println!(
+            "{:<28}  {:<11}  {:<9}  {:<8}  {:<18}  {}",
+            session.peer,
+            session.source.as_str(),
+            status,
+            session.harness.as_str(),
+            session.project,
+            title
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+async fn handle_voices(
+    args: VoicesArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let catalog = client.list_voices().await.map_err(|e| e.to_string())?;
+
+    if args.json {
+        print_json(&catalog)?;
+        return Ok(EXIT_OK);
+    }
+
+    let pref = catalog.preferred_voice_provider.trim();
+    if !pref.is_empty() {
+        println!("Preferred provider: {pref}");
+    }
+
+    if catalog.voices.is_empty() {
+        println!("No voice presets available.");
+        return Ok(EXIT_OK);
+    }
+
+    for v in &catalog.voices {
+        let mut tags = Vec::new();
+        if catalog.default_voice.as_deref() == Some(v.id.as_str()) {
+            tags.push("main");
+        }
+        if catalog.intro_voice.as_deref() == Some(v.id.as_str()) {
+            tags.push("intro");
+        }
+        let marker = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(","))
+        };
+        println!(
+            "{:<20}  {:<24}  {:<5}  {:<6}  {}{}",
+            v.id, v.label, v.accent, v.gender, v.description, marker
+        );
+    }
+    Ok(EXIT_OK)
+}
+
+fn handle_whoami(args: WhoamiArgs) -> Result<i32, String> {
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: args.project.as_deref(),
+        voice: args.voice.as_deref(),
+    });
+
+    if args.json {
+        print_json(&ctx)?;
+        return Ok(EXIT_OK);
+    }
+
+    println!("peer:          {}", ctx.agent_peer);
+    println!("harness:       {}", ctx.harness.as_str());
+    println!("host:          {}", ctx.host);
+    println!("project:       {}", ctx.project);
+    if let Some(sid) = &ctx.session_id {
+        println!("session_id:    {sid}");
+    }
+    if let Some(title) = &ctx.session_title {
+        println!("session_title: {title}");
+    }
+    println!("voice:         {}", ctx.voice_id);
+    Ok(EXIT_OK)
+}
+
+fn handle_config(
+    args: ConfigArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    match args.action {
+        ConfigAction::Set(set_args) => {
+            if flag_server.is_none() && flag_token.is_none() && !set_args.clear_token {
+                return Err(
+                    "pass --server <url>, --token <token>, or --clear-token".to_string()
+                );
+            }
+
+            let path = default_config_path().map_err(|e| e.to_string())?;
+            let mut file_cfg = load_file_config(&path).map_err(|e| e.to_string())?;
+
+            if let Some(server) = flag_server {
+                file_cfg.server_url =
+                    Some(normalize_server_url(server).map_err(|e| e.to_string())?);
+            }
+            if set_args.clear_token {
+                file_cfg.token = None;
+            } else if let Some(token) = flag_token {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    return Err("token must not be empty (use --clear-token to remove)".to_string());
+                }
+                file_cfg.token = Some(trimmed.to_string());
+            }
+
+            save_file_config(&path, &file_cfg).map_err(|e| e.to_string())?;
+            println!("Saved config to {}", path.display());
+            Ok(EXIT_OK)
+        }
+        ConfigAction::Show(show_args) => {
+            let resolved = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+            if show_args.json {
+                let view = serde_json::json!({
+                    "server_url": resolved.server_url,
+                    "server_url_source": resolved.server_url_source.as_str(),
+                    "token_set": resolved.token.is_some(),
+                    "token_source": resolved.token_source.as_str(),
+                    "config_path": resolved.config_path.map(|p| p.display().to_string()),
+                });
+                print_json(&view)?;
+            } else {
+                println!(
+                    "server_url:  {} ({})",
+                    resolved.server_url,
+                    resolved.server_url_source.as_str()
+                );
+                match &resolved.token {
+                    Some(tok) => println!(
+                        "token:       {} ({})",
+                        mask_token(tok),
+                        resolved.token_source.as_str()
+                    ),
+                    None => println!("token:       (not set)"),
+                }
+                if let Some(path) = &resolved.config_path {
+                    println!("config_path: {}", path.display());
+                }
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+async fn handle_open(
+    args: OpenArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let url = validate_http_url(&args.url).map_err(|e| e.to_string())?;
+    let device = args
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let label = args
+        .label
+        .as_deref()
+        .map(clamp_link_label)
+        .filter(|s| !s.is_empty());
+
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: None,
+        voice: None,
+    });
+
+    let req = OpenUrlRequest {
+        url,
+        device,
+        label,
+        from_peer: Some(ctx.agent_peer),
+    };
+
+    let resp = client.open_url(&req).await.map_err(|e| e.to_string())?;
+
+    if args.json {
+        print_json(&resp)?;
+    } else {
+        let delivery = if resp.delivered_sse && resp.push_sent > 0 {
+            format!("sse + {} push", resp.push_sent)
+        } else if resp.delivered_sse {
+            "sse".to_string()
+        } else if resp.push_sent > 0 {
+            format!("{} push", resp.push_sent)
+        } else {
+            "queued".to_string()
+        };
+        println!(
+            "Opened {} on {} ({})",
+            resp.url, resp.target_device, delivery
+        );
+    }
+
+    Ok(EXIT_OK)
+}
+
+async fn handle_attachment(
+    args: AttachmentArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let id = args.id.trim();
+    if !is_valid_attachment_id(id) {
+        return Err(format!("invalid attachment id '{id}'"));
+    }
+
+    if args.out.is_none() {
+        let cache_dir = default_attachments_dir().map_err(|e| e.to_string())?;
+        if let Some(cached) = find_cached_attachment(&cache_dir, id) {
+            let abs = to_absolute_path(&cached);
+            println!("{}", abs.display());
+            return Ok(EXIT_OK);
+        }
+    }
+
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let downloaded = client
+        .download_attachment(id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let target = match args.out {
+        Some(path) => path,
+        None => {
+            let cache_dir = default_attachments_dir().map_err(|e| e.to_string())?;
+            let ext = resolve_downloaded_ext(
+                downloaded.filename.as_deref(),
+                downloaded.content_type.as_deref(),
+                &downloaded.bytes,
+            );
+            cache_dir.join(format!("{id}.{ext}"))
+        }
+    };
+
+    write_file_atomic(&target, &downloaded.bytes)
+        .map_err(|e| format!("failed writing attachment to {}: {e}", target.display()))?;
+
+    let abs = to_absolute_path(&target);
+    println!("{}", abs.display());
+    Ok(EXIT_OK)
+}
+
+fn find_cached_attachment(cache_dir: &Path, id: &str) -> Option<PathBuf> {
+    let prefix = format!("{id}.");
+    let entries = fs::read_dir(cache_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(ext) = name.strip_prefix(&prefix)
+            && is_valid_attachment_ext(ext)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+async fn materialize_attachments(client: &VoiceClient, attachments: &mut [AttachmentRef]) {
+    let cache_dir = match default_attachments_dir() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("warning: cannot resolve local attachment cache directory: {err}");
+            return;
+        }
+    };
+
+    for att in attachments.iter_mut() {
+        if !is_valid_attachment_id(&att.id) {
+            continue;
+        }
+        let ext = attachment_local_ext(att.filename.as_deref(), &att.mime);
+        let target = cache_dir.join(format!("{}.{ext}", att.id));
+        if !target.is_file() {
+            match client.download_attachment(&att.id).await {
+                Ok(downloaded) => {
+                    if let Err(err) = write_file_atomic(&target, &downloaded.bytes) {
+                        eprintln!(
+                            "warning: failed saving attachment {} to {}: {err}",
+                            att.id,
+                            target.display()
+                        );
+                        continue;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("warning: failed to download attachment {}: {err}", att.id);
+                    continue;
+                }
+            }
+        }
+        att.local_path = Some(to_absolute_path(&target).to_string_lossy().to_string());
+    }
+}
+
+fn resolve_downloaded_ext(
+    filename: Option<&str>,
+    content_type: Option<&str>,
+    bytes: &[u8],
+) -> String {
+    if let Some(ct) = content_type {
+        let ext = attachment_local_ext(filename, ct);
+        if ext != "bin" {
+            return ext;
+        }
+    }
+    if let Some(ext) = filename.and_then(sanitized_extension_from_filename) {
+        return ext;
+    }
+    if let Some(ct) = content_type {
+        let ext = attachment_ext_for_mime(ct);
+        if ext != "bin" {
+            return ext.to_string();
+        }
+    }
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        "png".to_string()
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        "jpg".to_string()
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp".to_string()
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        "gif".to_string()
+    } else if bytes.starts_with(b"%PDF-") {
+        "pdf".to_string()
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        "mp4".to_string()
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"\x1A\x45\xDF\xA3" {
+        "webm".to_string()
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"PK\x03\x04" {
+        "zip".to_string()
+    } else if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+        "gz".to_string()
+    } else if bytes.starts_with(b"OggS") {
+        "ogg".to_string()
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "wav".to_string()
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && matches!(bytes[1], 0xFB | 0xF3 | 0xF2))
+    {
+        "mp3".to_string()
+    } else if !bytes.is_empty() && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        "txt".to_string()
+    } else {
+        "bin".to_string()
+    }
+}
+
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.part.{}",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment"),
+        std::process::id()
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes)?;
+    fs::rename(&tmp_path, target)?;
+    Ok(())
+}
+
+fn to_absolute_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn read_message_text(positional: &[String], force_stdin: bool) -> Result<String, String> {
+    let use_stdin = force_stdin || (positional.len() == 1 && positional[0] == "-");
+    let raw = if use_stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read message from stdin: {e}"))?;
+        buf
+    } else {
+        positional.join(" ")
+    };
+
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("message text is empty (pass text as an argument or via --stdin)".to_string());
+    }
+    Ok(trimmed)
+}
+
+pub fn parse_choices(raw: Option<&str>) -> Vec<String> {
+    raw.map(|s| {
+        s.split(',')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+pub fn parse_link_spec(raw: &str) -> Result<MessageLink, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "invalid --link value: expected --link \"Label=https://...\" or --link \"https://...\""
+                .to_string(),
+        );
+    }
+
+    let before_scheme = trimmed
+        .find("://")
+        .map(|idx| &trimmed[..idx])
+        .unwrap_or(trimmed);
+
+    if let Some(eq_idx) = before_scheme.rfind('=') {
+        let lhs = trimmed[..eq_idx].trim();
+        let rhs = trimmed[eq_idx + 1..].trim();
+        if is_http_scheme(rhs) {
+            let url = validate_http_url(rhs).map_err(|e| {
+                format!(
+                    "invalid --link '{raw}': {e} (use --link \"Label=https://...\" or --link \"https://...\")"
+                )
+            })?;
+            let label = if lhs.is_empty() {
+                derive_link_label(&url)
+            } else {
+                clamp_link_label(lhs)
+            };
+            return Ok(MessageLink { label, url });
+        }
+    }
+
+    if is_http_scheme(trimmed) {
+        let url = validate_http_url(trimmed).map_err(|e| {
+            format!(
+                "invalid --link '{raw}': {e} (use --link \"Label=https://...\" or --link \"https://...\")"
+            )
+        })?;
+        let label = derive_link_label(&url);
+        return Ok(MessageLink { label, url });
+    }
+
+    Err(format!(
+        "invalid --link '{raw}': expected an http:// or https:// URL as --link \"Label=https://...\" or --link \"https://...\""
+    ))
+}
+
+pub fn parse_links(specs: &[String]) -> Result<Vec<MessageLink>, String> {
+    if specs.len() > MAX_MESSAGE_LINKS {
+        return Err(format!(
+            "too many --link flags ({}); at most {MAX_MESSAGE_LINKS} links are allowed per message",
+            specs.len()
+        ));
+    }
+    specs.iter().map(|s| parse_link_spec(s)).collect()
+}
+
+pub fn validate_speed(speed: Option<f32>) -> Result<Option<f32>, String> {
+    match speed {
+        Some(s) if !s.is_finite() || !(0.75..=1.50).contains(&s) => Err(format!(
+            "invalid --speed '{s}': expected a multiplier between 0.75 and 1.50 (e.g. 1.15)"
+        )),
+        other => Ok(other),
+    }
+}
+
+fn normalize_name_flag(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn single_line_preview(s: &str, max_chars: usize) -> String {
+    let compact: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        return compact;
+    }
+    let prefix: String = compact.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn print_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("failed to serialize output JSON: {e}"))?;
+    println!("{json}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_comma_separated_choices() {
+        assert_eq!(
+            parse_choices(Some(" Deploy , Wait, ,Cancel ")),
+            vec!["Deploy", "Wait", "Cancel"]
+        );
+        assert!(parse_choices(None).is_empty());
+        assert!(parse_choices(Some(" , ")).is_empty());
+    }
+
+    #[test]
+    fn parses_link_specs_and_rejects_invalid_schemes() {
+        // Explicit Label=URL
+        let labeled = parse_link_spec("Review plan=https://artifacts.example.com/plan?id=42")
+            .expect("labeled link");
+        assert_eq!(labeled.label, "Review plan");
+        assert_eq!(labeled.url, "https://artifacts.example.com/plan?id=42");
+
+        // Bare URL with query parameters preserves query intact and derives host label
+        let bare = parse_link_spec("https://example.com/docs/run?foo=bar&baz=1")
+            .expect("bare link with query params");
+        assert_eq!(bare.label, "Open example.com");
+        assert_eq!(bare.url, "https://example.com/docs/run?foo=bar&baz=1");
+
+        // Reject unsafe or non-HTTP schemes
+        assert!(parse_link_spec("javascript:alert(1)").is_err());
+        assert!(parse_link_spec("Click me=javascript:alert(1)").is_err());
+        assert!(parse_link_spec("file:///etc/passwd").is_err());
+        assert!(parse_link_spec("data:text/html,<h1>hi</h1>").is_err());
+        assert!(parse_link_spec("https://example.com/has space").is_err());
+    }
+
+    #[test]
+    fn clap_parses_ask_and_config_set_flags() {
+        let cli = Cli::try_parse_from([
+            "voxloop",
+            "ask",
+            "Deploy to prod?",
+            "--wait",
+            "--timeout",
+            "30m",
+            "--choices",
+            "Deploy,Hold",
+            "--lang",
+            "en",
+            "--voice",
+            "af_heart",
+            "--peer",
+            "agy-app-1234",
+            "--project",
+            "app",
+            "--json",
+            "--server",
+            "https://voice.example.ts.net",
+            "--token",
+            "tok-123",
+        ])
+        .expect("parsed ask");
+
+        assert_eq!(cli.server.as_deref(), Some("https://voice.example.ts.net"));
+        assert_eq!(cli.token.as_deref(), Some("tok-123"));
+        match cli.command {
+            Command::Ask(a) => {
+                assert_eq!(a.message, vec!["Deploy to prod?"]);
+                assert!(a.wait);
+                assert_eq!(a.timeout, "30m");
+                assert_eq!(a.choices.as_deref(), Some("Deploy,Hold"));
+                assert!(a.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cfg_cli = Cli::try_parse_from([
+            "voxloop",
+            "config",
+            "set",
+            "--server",
+            "https://voice.example.ts.net",
+            "--token",
+            "tok-abc",
+        ])
+        .expect("parsed config set");
+        assert_eq!(
+            cfg_cli.server.as_deref(),
+            Some("https://voice.example.ts.net")
+        );
+        assert_eq!(cfg_cli.token.as_deref(), Some("tok-abc"));
+
+        let listen_cli = Cli::try_parse_from([
+            "voxloop",
+            "listen",
+            "--peer",
+            "agy-app-1234",
+            "--timeout",
+            "12h",
+            "--json",
+        ])
+        .expect("parsed listen");
+        match listen_cli.command {
+            Command::Listen(l) => {
+                assert_eq!(l.peer.as_deref(), Some("agy-app-1234"));
+                assert_eq!(l.timeout, "12h");
+                assert!(l.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sessions_cli =
+            Cli::try_parse_from(["voxloop", "sessions", "--json"]).expect("parsed sessions");
+        match sessions_cli.command {
+            Command::Sessions(s) => assert!(s.json),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let att_cli = Cli::try_parse_from([
+            "voxloop",
+            "attachment",
+            "att-01TEST123",
+            "--out",
+            "/tmp/shot.png",
+        ])
+        .expect("parsed attachment");
+        match att_cli.command {
+            Command::Attachment(a) => {
+                assert_eq!(a.id, "att-01TEST123");
+                assert_eq!(a.out.as_deref(), Some(Path::new("/tmp/shot.png")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}

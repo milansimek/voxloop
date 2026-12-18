@@ -1,0 +1,317 @@
+package dev.voxloop.android
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
+import java.net.URI
+import java.security.SecureRandom
+import java.util.Locale
+
+enum class VadSensitivity(
+    val key: String,
+    val label: String,
+    val minRms: Float,
+    val noiseMultiplier: Float,
+) {
+    LOW("low", "Low", 0.036f, 4.2f),
+    MEDIUM("medium", "Medium", 0.020f, 3.0f),
+    HIGH("high", "High", 0.012f, 2.2f);
+
+    companion object {
+        fun parseOrNull(raw: String?): VadSensitivity? {
+            val normalized = raw?.trim().orEmpty()
+            if (normalized.isEmpty()) return null
+            return entries.firstOrNull { it.key.equals(normalized, ignoreCase = true) }
+        }
+
+        fun fromKey(raw: String?): VadSensitivity {
+            return parseOrNull(raw) ?: MEDIUM
+        }
+    }
+}
+
+object UrlValidator {
+    const val MAX_URL_LENGTH = 4096
+
+    /**
+     * Strict allowlist validator for remote URLs and configured server endpoints.
+     * Accepts ONLY http:// and https:// with a non-empty host and no whitespace/control chars.
+     */
+    fun isSafeHttpUrl(url: String?): Boolean {
+        if (url.isNullOrEmpty() || url.length > MAX_URL_LENGTH) return false
+
+        for (ch in url) {
+            if (ch.code <= 0x20 || ch.code == 0x7F) return false
+        }
+
+        val lower = url.lowercase(Locale.ROOT)
+        val afterScheme = when {
+            lower.startsWith("https://") -> url.substring(8)
+            lower.startsWith("http://") -> url.substring(7)
+            else -> return false
+        }
+
+        if (afterScheme.isEmpty()) return false
+
+        val authorityEnd = afterScheme.indexOfAny(charArrayOf('/', '?', '#'))
+        val authority = if (authorityEnd >= 0) afterScheme.substring(0, authorityEnd) else afterScheme
+        if (authority.isEmpty()) return false
+
+        val hostPort = authority.substringAfterLast('@', authority)
+        if (hostPort.isEmpty()) return false
+
+        val host = if (hostPort.startsWith("[")) {
+            val closeBracket = hostPort.indexOf(']')
+            if (closeBracket <= 1) return false
+            hostPort.substring(1, closeBracket)
+        } else {
+            hostPort.substringBefore(':')
+        }
+
+        if (host.isBlank() || host.startsWith(".") || host.endsWith(".")) return false
+
+        return try {
+            val parsed = URI(url)
+            val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+            (scheme == "http" || scheme == "https") && !parsed.rawAuthority.isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Normalizes a user-entered server URL by trimming whitespace, prepending https:// if no
+     * scheme is present (while rejecting non-http schemes like javascript: or data:),
+     * and stripping trailing slashes. Returns empty string if invalid.
+     */
+    fun normalizeServerUrl(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty().trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val withScheme = when {
+            lower.startsWith("http://") || lower.startsWith("https://") -> trimmed
+            trimmed.contains("://") -> return ""
+            else -> {
+                val authority = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+                if (authority.contains(':') && !authority.startsWith("[")) {
+                    val afterColon = authority.substringAfter(':')
+                    if (afterColon.isEmpty() || !afterColon.all { it.isDigit() }) {
+                        return ""
+                    }
+                }
+                "https://$trimmed"
+            }
+        }
+        return if (isSafeHttpUrl(withScheme)) withScheme else ""
+    }
+}
+
+class VoxLoopPrefs internal constructor(
+    private val prefs: SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
+
+    var serverUrl: String
+        get() = prefs.getString(KEY_SERVER_URL, "")?.trim()?.trimEnd('/').orEmpty()
+        set(value) {
+            val normalized = UrlValidator.normalizeServerUrl(value)
+            prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
+        }
+
+    var token: String
+        get() = prefs.getString(KEY_TOKEN, "")?.trim().orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_TOKEN, value.trim()).apply()
+        }
+
+    val deviceId: String
+        get() {
+            val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
+            if (!existing.isNullOrEmpty()) return existing
+            val generated = generateDeviceId()
+            prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+            return generated
+        }
+
+    val deviceLabel: String
+        get() {
+            val manufacturer = Build.MANUFACTURER?.trim().orEmpty()
+            val model = Build.MODEL?.trim().orEmpty()
+            val combined = when {
+                model.isEmpty() -> "Android"
+                manufacturer.isEmpty() || model.startsWith(manufacturer, ignoreCase = true) -> model
+                else -> "${manufacturer.replaceFirstChar { it.uppercase(Locale.ROOT) }} $model"
+            }
+            return combined.take(48)
+        }
+
+    var alwaysListening: Boolean
+        get() = prefs.getBoolean(KEY_ALWAYS_LISTENING, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ALWAYS_LISTENING, value).apply()
+        }
+
+    var silenceTimeoutMs: Long
+        get() {
+            val stored = prefs.getLong(KEY_SILENCE_TIMEOUT_MS, DEFAULT_SILENCE_TIMEOUT_MS)
+            return normalizeSilenceTimeoutMs(stored)
+        }
+        set(value) {
+            val clamped = normalizeSilenceTimeoutMs(value)
+            prefs.edit().putLong(KEY_SILENCE_TIMEOUT_MS, clamped).apply()
+        }
+
+    var vadSensitivity: VadSensitivity
+        get() = VadSensitivity.fromKey(prefs.getString(KEY_VAD_SENSITIVITY, VadSensitivity.MEDIUM.key))
+        set(value) {
+            prefs.edit().putString(KEY_VAD_SENSITIVITY, value.key).apply()
+        }
+
+    var autoPlayAudio: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PLAY_AUDIO, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_PLAY_AUDIO, value).apply()
+        }
+
+    var allowRemoteOpen: Boolean
+        get() = prefs.getBoolean(KEY_ALLOW_REMOTE_OPEN, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ALLOW_REMOTE_OPEN, value).apply()
+        }
+
+    var backgroundServiceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BACKGROUND_SERVICE_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BACKGROUND_SERVICE_ENABLED, value).apply()
+        }
+
+    var floatingBubbleEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FLOATING_BUBBLE_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_FLOATING_BUBBLE_ENABLED, value).apply()
+        }
+
+    var floatingBubbleOpacity: Int
+        get() = normalizeFloatingBubbleOpacity(
+            prefs.getInt(KEY_FLOATING_BUBBLE_OPACITY, DEFAULT_FLOATING_BUBBLE_OPACITY),
+        )
+        set(value) {
+            prefs.edit()
+                .putInt(KEY_FLOATING_BUBBLE_OPACITY, normalizeFloatingBubbleOpacity(value))
+                .apply()
+        }
+
+    var bubbleReplyPopoverEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BUBBLE_REPLY_POPOVER_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BUBBLE_REPLY_POPOVER_ENABLED, value).apply()
+        }
+
+    var pauseDuringMediaPlayback: Boolean
+        get() = prefs.getBoolean(KEY_PAUSE_DURING_MEDIA_PLAYBACK, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_PAUSE_DURING_MEDIA_PLAYBACK, value).apply()
+        }
+
+    var screenshotFolderUri: String
+        get() = prefs.getString(KEY_SCREENSHOT_FOLDER_URI, "")?.trim().orEmpty()
+        set(value) {
+            prefs.edit().putString(KEY_SCREENSHOT_FOLDER_URI, value.trim()).apply()
+        }
+
+    var bubbleX: Int
+        get() = prefs.getInt(KEY_BUBBLE_X, BUBBLE_POS_UNSET)
+        set(value) {
+            prefs.edit().putInt(KEY_BUBBLE_X, value).apply()
+        }
+
+    var bubbleY: Int
+        get() = prefs.getInt(KEY_BUBBLE_Y, BUBBLE_POS_UNSET)
+        set(value) {
+            prefs.edit().putInt(KEY_BUBBLE_Y, value).apply()
+        }
+
+    var bubbleSnapRight: Boolean
+        get() = prefs.getBoolean(KEY_BUBBLE_SNAP_RIGHT, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_BUBBLE_SNAP_RIGHT, value).apply()
+        }
+
+    fun hasSavedBubblePosition(): Boolean =
+        bubbleX != BUBBLE_POS_UNSET && bubbleY != BUBBLE_POS_UNSET
+
+    fun saveBubblePosition(x: Int, y: Int, snapRight: Boolean) {
+        prefs.edit()
+            .putInt(KEY_BUBBLE_X, x)
+            .putInt(KEY_BUBBLE_Y, y)
+            .putBoolean(KEY_BUBBLE_SNAP_RIGHT, snapRight)
+            .apply()
+    }
+
+    fun isConfigured(): Boolean = UrlValidator.isSafeHttpUrl(serverUrl)
+
+    companion object {
+        private const val PREFS_NAME = "voxloop_android_prefs"
+        private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_TOKEN = "token"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_ALWAYS_LISTENING = "always_listening"
+        private const val KEY_SILENCE_TIMEOUT_MS = "silence_timeout_ms"
+        private const val KEY_VAD_SENSITIVITY = "vad_sensitivity"
+        private const val KEY_AUTO_PLAY_AUDIO = "auto_play_audio"
+        private const val KEY_ALLOW_REMOTE_OPEN = "allow_remote_open"
+        private const val KEY_BACKGROUND_SERVICE_ENABLED = "background_service_enabled"
+        private const val KEY_FLOATING_BUBBLE_ENABLED = "floating_bubble_enabled"
+        private const val KEY_FLOATING_BUBBLE_OPACITY = "floating_bubble_opacity"
+        private const val KEY_BUBBLE_REPLY_POPOVER_ENABLED = "bubble_reply_popover_enabled"
+        private const val KEY_PAUSE_DURING_MEDIA_PLAYBACK = "pause_during_media_playback"
+        private const val KEY_SCREENSHOT_FOLDER_URI = "screenshot_folder_uri"
+        private const val KEY_BUBBLE_X = "bubble_x"
+        private const val KEY_BUBBLE_Y = "bubble_y"
+        private const val KEY_BUBBLE_SNAP_RIGHT = "bubble_snap_right"
+
+        const val BUBBLE_POS_UNSET = Int.MIN_VALUE
+        const val MIN_FLOATING_BUBBLE_OPACITY = 20
+        const val MAX_FLOATING_BUBBLE_OPACITY = 100
+        const val DEFAULT_FLOATING_BUBBLE_OPACITY = 85
+
+        fun normalizeFloatingBubbleOpacity(raw: Int): Int =
+            raw.coerceIn(MIN_FLOATING_BUBBLE_OPACITY, MAX_FLOATING_BUBBLE_OPACITY)
+
+        const val DEFAULT_SILENCE_TIMEOUT_MS = 3000L
+        val SILENCE_TIMEOUT_OPTIONS_MS = longArrayOf(1500L, 2000L, 2500L, 3000L, 4000L, 5000L)
+
+        /**
+         * Normalizes any stored or requested silence timeout into one of [SILENCE_TIMEOUT_OPTIONS_MS].
+         * Maps intermediate values (e.g. 2750 -> 3000) to the nearest valid option, rounding upward
+         * on ties so mid-sentence pauses are not cut short.
+         */
+        fun normalizeSilenceTimeoutMs(rawMs: Long): Long {
+            if (rawMs <= 0L) return DEFAULT_SILENCE_TIMEOUT_MS
+            if (rawMs in SILENCE_TIMEOUT_OPTIONS_MS) return rawMs
+            val minOpt = SILENCE_TIMEOUT_OPTIONS_MS.first()
+            val maxOpt = SILENCE_TIMEOUT_OPTIONS_MS.last()
+            if (rawMs <= minOpt) return minOpt
+            if (rawMs >= maxOpt) return maxOpt
+            var best = DEFAULT_SILENCE_TIMEOUT_MS
+            var bestDist = Long.MAX_VALUE
+            for (opt in SILENCE_TIMEOUT_OPTIONS_MS) {
+                val dist = kotlin.math.abs(opt - rawMs)
+                if (dist < bestDist || (dist == bestDist && opt > best)) {
+                    best = opt
+                    bestDist = dist
+                }
+            }
+            return best
+        }
+
+        fun generateDeviceId(random: SecureRandom = SecureRandom()): String {
+            val bytes = ByteArray(4)
+            random.nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            return "android-$hex"
+        }
+    }
+}

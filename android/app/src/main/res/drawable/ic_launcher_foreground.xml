@@ -1,0 +1,259 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Interlocking Orange V-Pulse Loop (+-38deg around bottom V-pivot, inside 66dp safe circle) -->
+
+    <!-- Left capsule loop (Warm Amber -> Signal Coral-Orange -> Deep Ember) -->
+    <group
+        android:pivotX="54.00"
+        android:pivotY="69.12"
+        android:rotation="-38">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+            android:strokeLineCap="round"
+            android:strokeWidth="6.38">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="61.73"
+                    android:endY="77.86"
+                    android:startX="46.27"
+                    android:startY="31.82"
+                    android:type="linear">
+                    <item android:color="#FFFCD34D" android:offset="0.0" />
+                    <item android:color="#FFFBBF24" android:offset="0.24" />
+                    <item android:color="#FFF59E0B" android:offset="0.54" />
+                    <item android:color="#FFFF6B35" android:offset="0.82" />
+                    <item android:color="#FFEA580C" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+            android:strokeAlpha="0.46"
+            android:strokeWidth="0.59">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="61.73"
+                    android:endY="76.85"
+                    android:startX="46.27"
+                    android:startY="32.16"
+                    android:type="linear">
+                    <item android:color="#8CFFFBEB" android:offset="0.0" />
+                    <item android:color="#2EFEF3C7" android:offset="0.48" />
+                    <item android:color="#00FF6B35" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- Bottom-apex weave shadow under right capsule loop -->
+    <group
+        android:pivotX="54.00"
+        android:pivotY="69.12"
+        android:rotation="38"
+        android:translateX="-0.67"
+        android:translateY="0.90">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M46.27,63.41 L46.27,69.12 A7.73,7.73 0 0,0 61.73,69.12 L61.73,63.41"
+            android:strokeColor="#4D050507"
+            android:strokeLineCap="round"
+            android:strokeWidth="8.78" />
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M46.27,63.41 L46.27,69.12 A7.73,7.73 0 0,0 61.73,69.12 L61.73,63.41"
+            android:strokeColor="#9E050507"
+            android:strokeLineCap="round"
+            android:strokeWidth="7.38" />
+    </group>
+
+    <!-- Right capsule loop passing OVER at bottom apex (Signal Coral-Orange -> Deep Ember -> Amber) -->
+    <group
+        android:pivotX="54.00"
+        android:pivotY="69.12"
+        android:rotation="38">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+            android:strokeLineCap="round"
+            android:strokeWidth="6.38">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="46.27"
+                    android:endY="77.86"
+                    android:startX="61.73"
+                    android:startY="31.82"
+                    android:type="linear">
+                    <item android:color="#FFFF7A45" android:offset="0.0" />
+                    <item android:color="#FFFF5A1F" android:offset="0.34" />
+                    <item android:color="#FFEA580C" android:offset="0.68" />
+                    <item android:color="#FFF59E0B" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+            android:strokeAlpha="0.42"
+            android:strokeWidth="0.59">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:endX="61.73"
+                    android:endY="76.85"
+                    android:startX="46.27"
+                    android:startY="32.16"
+                    android:type="linear">
+                    <item android:color="#8CFFFBEB" android:offset="0.0" />
+                    <item android:color="#2EFEF3C7" android:offset="0.48" />
+                    <item android:color="#00FF6B35" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- Crisp weave shadow cast by left loop crossing OVER right loop at upper inner intersection -->
+    <group
+        android:pivotX="54.00"
+        android:pivotY="69.12"
+        android:rotation="-38"
+        android:translateX="-0.50"
+        android:translateY="0.78">
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M61.73,56.35 L61.73,62.06"
+            android:strokeColor="#52050507"
+            android:strokeLineCap="butt"
+            android:strokeWidth="8.58" />
+        <path
+            android:fillColor="#00000000"
+            android:pathData="M61.73,56.35 L61.73,62.06"
+            android:strokeColor="#A8050507"
+            android:strokeLineCap="butt"
+            android:strokeWidth="7.28" />
+    </group>
+
+    <!-- Seamless over/under weave: bright amber left loop passes cleanly OVER right loop at upper crossing -->
+    <group>
+        <clip-path android:pathData="M54.00,49.13 A6.89,6.89 0 1,0 54.00,62.91 A6.89,6.89 0 1,0 54.00,49.13 Z" />
+        <group
+            android:pivotX="54.00"
+            android:pivotY="69.12"
+            android:rotation="-38">
+            <path
+                android:fillColor="#00000000"
+                android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+                android:strokeLineCap="round"
+                android:strokeWidth="6.38">
+                <aapt:attr name="android:strokeColor">
+                    <gradient
+                        android:endX="61.73"
+                        android:endY="77.86"
+                        android:startX="46.27"
+                        android:startY="31.82"
+                        android:type="linear">
+                        <item android:color="#FFFCD34D" android:offset="0.0" />
+                        <item android:color="#FFFBBF24" android:offset="0.24" />
+                        <item android:color="#FFF59E0B" android:offset="0.54" />
+                        <item android:color="#FFFF6B35" android:offset="0.82" />
+                        <item android:color="#FFEA580C" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+            <path
+                android:fillColor="#00000000"
+                android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+                android:strokeAlpha="0.50"
+                android:strokeWidth="0.59">
+                <aapt:attr name="android:strokeColor">
+                    <gradient
+                        android:endX="61.73"
+                        android:endY="76.85"
+                        android:startX="46.27"
+                        android:startY="32.16"
+                        android:type="linear">
+                        <item android:color="#8CFFFBEB" android:offset="0.0" />
+                        <item android:color="#2EFEF3C7" android:offset="0.48" />
+                        <item android:color="#00FF6B35" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+    </group>
+
+    <!-- Soft warm glow behind the 3-bar voice pulse in upper V-cradle -->
+    <path android:pathData="M54,21.9 A14.5,14.5 0 1,0 54,50.9 A14.5,14.5 0 1,0 54,21.9 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="36.4"
+                android:gradientRadius="14.5"
+                android:type="radial">
+                <item android:color="#5CFBBF24" android:offset="0.0" />
+                <item android:color="#24FF5A1F" android:offset="0.48" />
+                <item android:color="#00FF5A1F" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Luminous Cream-Gold -> Warm Amber -> Signal Orange 3-bar voice pulse -->
+    <!-- Left pulse bar -->
+    <path
+        android:fillAlpha="0.92"
+        android:pathData="M46.61,34.18 a1.68,1.68 0 0,1 3.36,0 v4.70 a1.68,1.68 0 0,1 -3.36,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="48.29"
+                android:endY="40.56"
+                android:startX="48.29"
+                android:startY="32.50"
+                android:type="linear">
+                <item android:color="#FFFEF3C7" android:offset="0.0" />
+                <item android:color="#FFFBBF24" android:offset="0.42" />
+                <item android:color="#FFFF5A1F" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Center tall pulse bar -->
+    <path android:pathData="M52.32,30.48 a1.68,1.68 0 0,1 3.36,0 v11.76 a1.68,1.68 0 0,1 -3.36,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54.00"
+                android:endY="43.92"
+                android:startX="54.00"
+                android:startY="28.80"
+                android:type="linear">
+                <item android:color="#FFFFFBEB" android:offset="0.0" />
+                <item android:color="#FFFEF3C7" android:offset="0.26" />
+                <item android:color="#FFFBBF24" android:offset="0.56" />
+                <item android:color="#FFFF6B35" android:offset="0.86" />
+                <item android:color="#FFFF5A1F" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right pulse bar -->
+    <path
+        android:fillAlpha="0.92"
+        android:pathData="M58.03,34.18 a1.68,1.68 0 0,1 3.36,0 v4.70 a1.68,1.68 0 0,1 -3.36,0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="59.71"
+                android:endY="40.56"
+                android:startX="59.71"
+                android:startY="32.50"
+                android:type="linear">
+                <item android:color="#FFFEF3C7" android:offset="0.0" />
+                <item android:color="#FFFBBF24" android:offset="0.42" />
+                <item android:color="#FFFF5A1F" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

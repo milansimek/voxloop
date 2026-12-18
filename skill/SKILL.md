@@ -1,0 +1,163 @@
+---
+name: voxloop
+description: Ask the user short spoken questions and send concise voice notifications via the `voxloop` CLI across Claude Code, Codex, Antigravity, OpenCode, Hermes, and other CLI coding agents. Use when you need a quick human decision, approval, or milestone heads-up while the user may be away from the keyboard or wearing earbuds.
+---
+
+# VoxLoop (`voxloop`)
+
+Use `voxloop` to reach the user by voice on their desktop tray or phone PWA and receive a fast spoken, quick-choice, or text reply.
+
+## When to Use What
+
+- **`voxloop ask --wait`**: Quick binary or multiple-choice decisions, deploy approvals, or blockers where a short spoken question unblocks your work (e.g. "Staging tests passed. Should I deploy to production now or hold?").
+- **`voxloop notify`**: Fire-and-forget milestone updates or finished long-running jobs that need no reply (e.g. "Nightly migration finished cleanly with zero errors.").
+- **`voxloop listen --timeout 12h --json`**: Stand by for **human-initiated voice instructions** spoken from the desktop tray or phone PWA (works standalone across any host reachable from the VoxLoop server, with zero local bus dependency).
+- **Chat or artifacts (not `voxloop`)**: Long reports, diffs, code snippets, multi-question reviews, or anything the user needs to read visually.
+
+## Write for the Ear (Natural Speech Formatting)
+
+Everything passed to `voxloop ask` or `voxloop notify` is synthesized aloud by TTS. Write for ears, not eyes:
+
+1. **Speak first, write chat text second (latency rule).** Whenever you reply to a voice message, ask a voice question, or report a milestone, fire `voxloop notify` or `voxloop ask` **before** composing your detailed text response in chat. That kicks off TTS synthesis immediately while you write the chat summary, cutting perceived response delay by several seconds.
+2. **Sound human, not robotic.** Write like a teammate talking over a walkie-talkie, not a ticket dump or log summary.
+3. **Use contractions.** Write `"we've"`, `"it's"`, `"don't"`, `"that's"`, `"I'm"`, `"we're"` — contractions eliminate stiff cadence on both Google Chirp 3: HD and local Qwen3-TTS.
+4. **Use ellipses (`...`) for natural beats & emphasis pauses.** Examples: `"Staging passed... ready to ship?"` or `"Quick heads-up... migrations are green, and RAM stayed low."` Ellipses produce natural breathing pauses natively on both Google Chirp 3: HD and local Qwen3-TTS without audio stitching.
+5. **Natural conversational lead-ins & rhythm.** Keep it to **1–2 short sentences (`<= 320` chars)**, lead with the impact or outcome, end with a clear choice, and use occasional warm transitions (`"Good news..."`, `"Quick check..."`, `"Well, one small catch..."`).
+6. **Plain spoken words only — never read URLs, paths, or markdown aloud.** Never put backticks, code fences, file paths, CLI flags, URLs, or stack traces in spoken text. Spell out awkward symbols or acronyms naturally (say `"the billing tests failed on checkout"` instead of `` `cargo test -p billing` failed at `src/checkout.rs:142` ``). Add `--choices` (2–4 short tap labels) for decisions, and attach clickable URLs with repeatable `--link "Label=https://..."` (or bare `--link "https://..."`, up to 8 per message).
+
+**Before (robotic) vs After (natural):**
+- **Before (robotic):** `"The staging deployment has completed and all checks have passed. Please confirm whether I should release to production now or wait. Plan: https://artifacts.example.com/artifacts/release-plan/"`
+- **After (natural):** `"Good news... staging's green and all checks passed. Ready to ship to prod, or should we hold?"` *(with `--choices "Ship now,Hold" --link "Release plan=https://artifacts.example.com/artifacts/release-plan/"`)*
+
+Good:
+```bash
+voxloop ask "Good news... staging's green and all checks passed. Ready to ship to prod, or should we hold?" \
+  --choices "Ship now,Hold" \
+  --link "Review release plan=https://artifacts.example.com/artifacts/release-plan/" \
+  --wait --timeout 12h
+```
+
+Bad:
+```bash
+# Too robotic, too long, contains markdown/code/paths — do NOT do this:
+voxloop ask "Ran `cargo test --workspace` and hit panic in `crates/api/src/routes.rs:88` ```error...```"
+```
+
+## Background Execution & Closing Open Prompts
+
+When asking a question while remaining responsive in chat:
+
+1. Launch `voxloop ask ... --wait --timeout 12h` as a **background task first** (before writing a long chat reply) so TTS synthesis starts right away (do not block or poll in a loop; wait for completion notification).
+   - `voxloop` prints `voxloop: waiting for reply to <id>` to stderr as soon as the prompt is created.
+2. Also write the same question concisely in chat (so the user can reply there if at the keyboard).
+3. **If the user answers in chat first**, stop the background wait and close the open voice card immediately so it disappears from their phone/desktop queue:
+   ```bash
+   voxloop done <id>
+   ```
+4. **If `voxloop ask --wait` returns first**:
+   - Exit `0`: stdout contains the user's reply (or JSON with `--json`). Repeat the answer briefly in chat and act on it.
+   - Exit `4`: timed out without a reply.
+   - Exit `1`: error or message was dismissed.
+
+## Receiving Human-Initiated Voice Instructions (`voxloop listen`)
+
+Any agent session on any host can receive outbound voice commands dispatched by the user (for example, the user speaks *"VoxLoop, add a retry button"* or *"Send this to the billing session: check webhook retries"*), as well as follow-up voice replies sent on any `voxloop notify` card:
+
+1. **Arm on session start (top-level interactive sessions):** Launch a standalone listener as a **background task** at the start of the session (do not poll in a loop; skip in subagents):
+   ```bash
+   voxloop listen --timeout 12h --json
+   ```
+   - `voxloop listen` registers your auto-detected identity (`peer`, `harness`, `host`, `project`, `session_title`) with the VoxLoop server and long-polls until a voice dispatch arrives or the timeout elapses.
+   - Exit `0`: stdout contains JSON `{ "peer", "dispatches": [{ "id", "peer", "text", "from_device", "created_at" }], "timed_out": false }` (or plain text lines without `--json`).
+   - Exit `4`: timed out with no dispatches — re-arm if the session is still active.
+2. **Immediately re-arm AND speak first:** Whenever a dispatch arrives:
+   - **Fire `voxloop notify` and re-arm `voxloop listen --timeout 12h --json` as your very first tool calls** — before writing any detailed chat text or starting multi-step work — so TTS synthesis begins immediately and follow-up voice messages are never missed. Keep the confirmation brief and natural (e.g., *"Got it, looking into that now."*, *"On it, updating the config."*, or *"Sounds good, starting the build."*).
+   - **Update by voice first on completion or blockers:** Fire a concise `voxloop notify` (or `voxloop ask --wait`) first, then write the detailed findings in chat.
+3. Inspect all currently routable sessions (standalone `voxloop` listeners plus any optional local `agent-bus` peers on the server host):
+   ```bash
+   voxloop sessions
+   voxloop sessions --json
+   ```
+
+### Screenshot Attachments
+
+- Dispatches and prompt replies may include screenshots in `attachments[].local_path` (downloaded automatically into the local cache by `voxloop listen`).
+- When a message arrives via `agent-bus` with a `[Screenshot attachment: ...]` line, inspect the listed local path directly if it exists on your host, or fetch it remotely with `voxloop attachment <id>` (prints the downloaded absolute file path).
+- Inspect attached images directly with your file/image reading tool before replying.
+- Keep your spoken reply concise — summarize what you see rather than reciting raw file paths.
+
+## Relaying Instructions to Other Agents
+
+If a voice instruction is meant for another agent or needs delegation to a specialist:
+
+- **Within the same harness**: Prefer your harness's native agent/subagent messaging (e.g. Antigravity or Claude Code subagents and peer messaging tools) so work stays tracked inside the active conversation hierarchy.
+- **Across different harnesses on the same host (optional)**: If `agent-bus` is installed locally, you can check live peers with `agent-bus list --json` and relay cleanly with `agent-bus send <peer> --from <your-peer> --stdin --json`. Never assume `agent-bus` is present — VoxLoop itself is fully standalone via `voxloop listen`.
+
+## Remote browser open (`voxloop open`)
+
+- **Explicit opt-in ONLY — NEVER auto-open URLs unsolicited.**
+- **Default to `--link "Label=URL"`** on `voxloop notify` / `voxloop ask` so the user clicks when ready.
+- Only run `voxloop open <url>` when the user **explicitly asks** (*"open it in my browser"*, *"pop that open on Windows"*) OR **confirms** after you ask (*"want me to open that in your browser?"*).
+- Strictly `http://` and `https://` URLs only (all other schemes are rejected at every layer).
+- Target device selection via `--device`:
+  - `active` *(default)* — most recently active device (last reply, dispatch, active speaker, or connected client)
+  - `windows` | `linux` | `macos` | `android` — most recently active/connected device on that platform
+  - `<device_id>` — exact device ID
+- Optional `--label "<short label>"` sets the prompt/notification label (e.g., for mobile push or Notify-only mode).
+
+```bash
+voxloop open "https://artifacts.example.com/artifacts/release-plan/" \
+  --device active \
+  --label "Release plan"
+```
+
+## Common Commands
+
+```bash
+# Ask and wait (prints reply to stdout on exit 0; exit 4 on timeout)
+voxloop ask "Two migration tests failed on staging. Should I roll back or inspect first?" \
+  --choices "Roll back,Inspect first" \
+  --link "Migration report=https://artifacts.example.com/artifacts/migration-report/" \
+  --wait --timeout 12h
+
+# Fire-and-forget voice notification with clickable links (repeatable --link; exits 0 immediately)
+voxloop notify "Production build finished and passed smoke checks." \
+  --link "Build log=https://example.com/builds/42" \
+  --link "https://artifacts.example.com/artifacts/release-notes/"
+
+# Close an open prompt after the user answered in chat
+voxloop done msg-01J...
+
+# Listen for human-initiated voice instructions (standalone across any host)
+voxloop listen --timeout 12h --json
+voxloop sessions
+
+# List available voice presets and override a session's voice, speed, or friendly callsign
+voxloop voices
+voxloop notify --voice us_deep_male --speed 1.15 "Switched to a faster baritone voice for this session."
+voxloop listen --name Scotty --timeout 12h --json
+voxloop notify --name Scotty "Got it, I'll go by Scotty from now on."
+
+# Inspect open prompts or current auto-detected identity & voice
+voxloop list
+voxloop whoami
+
+# Open an http(s) URL in the user's browser (ONLY when explicitly requested or confirmed)
+voxloop open "https://artifacts.example.com/artifacts/release-plan/" --device windows --label "Release plan"
+
+# Download an attached screenshot by ID and print its local path
+voxloop attachment att-01J...
+
+# Configure server URL and optional bearer token (stored with 0600 permissions)
+voxloop config set --server https://voice.example.ts.net --token <token>
+voxloop config show
+```
+
+## Notes for Multi-Agent Sessions
+
+- `voxloop` automatically detects your harness (`agy`, `claude`, `opencode`, `hermes`), git worktree project name, host, and session title, and assigns a stable voice per agent peer (or uses the server's configured main voice).
+- **Per-session custom voice:** If the user asks you to use a different voice for this session (e.g., *"use a female voice from now on"* or *"switch to Late-Night Baritone"*), run `voxloop voices` to see the live preset IDs, pick the matching preset ID, and pass `--voice <preset_id>` on all subsequent `voxloop ask` and `voxloop notify` calls in this session.
+- **Per-message speech speed:** Pass `--speed <0.75..1.50>` (e.g., `--speed 1.15`) on `voxloop ask` or `voxloop notify` to override the voice's configured speed for that message.
+- **Friendly callsign (`--name <NAME>`):** Optional on `voxloop ask`, `voxloop notify`, and `voxloop listen`. If the user asks you by voice to change your name (e.g., *"Call yourself Scotty from now on"*), pass `--name Scotty` immediately on your reply and re-armed `voxloop listen` so the Sessions tab, intro announcements, and voice routing update right away.
+- Override peer/project only when needed with `--peer <name>` or `--project <name>`.
+- For piped input, pass `-` or `--stdin` (e.g. `printf 'Ready to ship?' | voxloop ask --stdin --wait`).

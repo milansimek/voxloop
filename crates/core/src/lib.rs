@@ -1,0 +1,1759 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use thiserror::Error;
+
+/// API prefix shared by the server, CLI, desktop wrapper, and PWA frontend.
+pub const API_PREFIX: &str = "/api/v1/voice";
+
+/// Default auto-send countdown duration in seconds after speech-to-text completes.
+pub const DEFAULT_PREVIEW_SECS: u32 = 5;
+
+/// Maximum number of clickable link buttons allowed on a single voice message.
+pub const MAX_MESSAGE_LINKS: usize = 8;
+
+/// Maximum number of attachments allowed on a single dispatch or reply.
+pub const MAX_MESSAGE_ATTACHMENTS: usize = 4;
+
+/// Maximum character length of a message link button label.
+pub const MAX_MESSAGE_LINK_LABEL_CHARS: usize = 80;
+
+/// Maximum character length of a validated HTTP(S) URL.
+pub const MAX_HTTP_URL_CHARS: usize = 4096;
+
+/// Default cosine similarity threshold for speaker verification.
+pub const DEFAULT_SPEAKER_THRESHOLD: f32 = 0.52;
+
+/// Minimum allowed cosine similarity threshold for speaker verification.
+pub const MIN_SPEAKER_THRESHOLD: f32 = 0.25;
+
+/// Maximum allowed cosine similarity threshold for speaker verification.
+pub const MAX_SPEAKER_THRESHOLD: f32 = 0.85;
+
+/// Maximum number of custom STT dictionary entries allowed.
+pub const MAX_DICTIONARY_ENTRIES: usize = 200;
+
+/// Maximum character length of a custom dictionary `from` phrase.
+pub const MAX_DICTIONARY_FROM_CHARS: usize = 80;
+
+/// Maximum character length of a custom dictionary `to` replacement.
+pub const MAX_DICTIONARY_TO_CHARS: usize = 120;
+
+/// Minimum supported TTS speaking speed multiplier.
+pub const MIN_TTS_SPEED: f32 = 0.75;
+
+/// Maximum supported TTS speaking speed multiplier.
+pub const MAX_TTS_SPEED: f32 = 1.50;
+
+/// Valid sentence-pause preset values for TTS synthesis.
+pub const TTS_PAUSE_PRESETS: &[&str] = &["off", "brisk", "balanced", "studio"];
+
+/// Default sentence-pause preset when unset in server settings.
+pub const DEFAULT_TTS_PAUSE_PRESET: &str = "off";
+
+/// Default preferred voice provider policy when unset in server settings.
+pub const DEFAULT_PREFERRED_VOICE_PROVIDER: &str = "all";
+
+fn default_preferred_voice_provider() -> String {
+    DEFAULT_PREFERRED_VOICE_PROVIDER.to_string()
+}
+
+/// Validate and normalize a TTS `pause_preset` value (`"off"`, `"brisk"`, `"balanced"`, `"studio"`).
+pub fn normalize_pause_preset(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Some("off"),
+        "brisk" => Some("brisk"),
+        "balanced" => Some("balanced"),
+        "studio" => Some("studio"),
+        _ => None,
+    }
+}
+
+/// Validate and normalize a `preferred_voice_provider` policy value
+/// (`"all"`, `"google_chirp"` / `"google"`, or `"local"`).
+pub fn normalize_preferred_voice_provider(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Some("all"),
+        "google_chirp" | "google" => Some("google_chirp"),
+        "local" => Some("local"),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `voice_id` identifies a Google Cloud Chirp 3: HD voice
+/// (any voice ID containing `"-Chirp3-HD-"` case-insensitively).
+pub fn is_google_chirp_voice(voice_id: &str) -> bool {
+    voice_id
+        .trim()
+        .to_ascii_lowercase()
+        .contains("-chirp3-hd-")
+}
+
+/// Returns `true` when a TTS `provider` identifier (e.g. `"google_chirp"`,
+/// `"openai_compat"`, `"local_kokoro"`, `"local"`) matches the preferred
+/// voice provider policy (`"all"`, `"google_chirp"`, or `"local"`).
+pub fn voice_matches_provider_preference(provider: &str, pref: &str) -> bool {
+    match normalize_preferred_voice_provider(pref).unwrap_or(DEFAULT_PREFERRED_VOICE_PROVIDER) {
+        "google_chirp" => provider.trim().eq_ignore_ascii_case("google_chirp"),
+        "local" => !provider.trim().eq_ignore_ascii_case("google_chirp"),
+        _ => true,
+    }
+}
+
+/// Distinct English voices shipped in Kokoro-82M v1.0, assigned deterministically per agent peer.
+pub const KOKORO_EN_VOICES: &[&str] = &[
+    "af_heart",
+    "bm_george",
+    "am_michael",
+    "bf_emma",
+    "af_bella",
+    "am_adam",
+    "bf_isabella",
+    "bm_lewis",
+];
+
+/// Phonetically distinct English names assigned deterministically to agent sessions
+/// when friendly agent callsigns are enabled.
+pub const FRIENDLY_AGENT_NAMES: &[&str] = &[
+    "Alex", "Maya", "Liam", "Clara", "Owen", "Nora",
+    "Sam", "Elena", "Marcus", "Grace", "Callum", "Ruby",
+    "Noah", "Hannah", "Leo", "Tessa", "Isaac", "Chloe",
+    "Victor", "Sophie", "Daniel", "Alice", "Henry", "Emma",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageMode {
+    Ask,
+    Notify,
+}
+
+impl MessageMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Notify => "notify",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "ask" => Ok(Self::Ask),
+            "notify" => Ok(Self::Notify),
+            other => Err(CoreError::InvalidValue(format!("unknown mode: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStatus {
+    Waiting,
+    Replied,
+    Dismissed,
+    Expired,
+}
+
+impl MessageStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Replied => "replied",
+            Self::Dismissed => "dismissed",
+            Self::Expired => "expired",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "waiting" => Ok(Self::Waiting),
+            "replied" => Ok(Self::Replied),
+            "dismissed" => Ok(Self::Dismissed),
+            "expired" => Ok(Self::Expired),
+            other => Err(CoreError::InvalidValue(format!("unknown status: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyVia {
+    Voice,
+    Choice,
+    Text,
+}
+
+impl ReplyVia {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Voice => "voice",
+            Self::Choice => "choice",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "voice" => Ok(Self::Voice),
+            "choice" => Ok(Self::Choice),
+            "text" => Ok(Self::Text),
+            other => Err(CoreError::InvalidValue(format!("unknown reply_via: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessKind {
+    Agy,
+    Claude,
+    Opencode,
+    Hermes,
+    Other,
+}
+
+impl HarnessKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Opencode => "opencode",
+            Self::Hermes => "hermes",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agy" | "antigravity" => Self::Agy,
+            "claude" | "claude-code" => Self::Claude,
+            "opencode" => Self::Opencode,
+            "hermes" => Self::Hermes,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionSource {
+    Voxloop,
+    AgentBus,
+}
+
+impl SessionSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Voxloop => "voxloop",
+            Self::AgentBus => "agent-bus",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "agent-bus" => Self::AgentBus,
+            _ => Self::Voxloop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutableSession {
+    pub id: String,
+    pub peer: String,
+    pub harness: HarnessKind,
+    pub host: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    pub source: SessionSource,
+    pub listening: bool,
+    pub last_seen_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_voice_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterSessionRequest {
+    pub peer: String,
+    pub harness: HarnessKind,
+    pub host: String,
+    pub project: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub listening: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchCandidate {
+    pub session: RoutableSession,
+    pub score: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchMatchRequest {
+    pub transcript: String,
+    #[serde(default)]
+    pub active_notify_peer: Option<String>,
+    #[serde(default)]
+    pub active_notify_age_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchMatchResponse {
+    #[serde(default)]
+    pub matched: Option<DispatchCandidate>,
+    pub candidates: Vec<DispatchCandidate>,
+    #[serde(default)]
+    pub address_phrase: Option<String>,
+    pub cleaned_body: String,
+    #[serde(default)]
+    pub explicit_address: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub id: String,
+    pub url: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadAttachmentResponse {
+    pub id: String,
+    pub url: String,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchSendRequest {
+    pub peer: String,
+    pub source: SessionSource,
+    pub text: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchSendResponse {
+    pub id: String,
+    pub peer: String,
+    pub source: SessionSource,
+    pub recipient_listening: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundDispatch {
+    pub id: String,
+    pub peer: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchWaitResponse {
+    pub peer: String,
+    pub dispatches: Vec<InboundDispatch>,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentDispatchItem {
+    pub id: String,
+    pub peer: String,
+    pub source: SessionSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
+    pub delivered: bool,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenUrlRequest {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenUrlEvent {
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+    pub target_device: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenUrlResponse {
+    pub ok: bool,
+    pub id: String,
+    pub url: String,
+    pub target_device: String,
+    pub delivered_sse: bool,
+    pub push_sent: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceMessage {
+    pub id: String,
+    pub mode: MessageMode,
+    pub status: MessageStatus,
+    pub agent_peer: String,
+    pub harness: HarnessKind,
+    pub host: String,
+    pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_nickname: Option<String>,
+    pub spoken_text: String,
+    pub lang: String,
+    pub voice_id: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<MessageLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_audio_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_via: Option<ReplyVia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_attachments: Vec<AttachmentRef>,
+    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replied_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateMessageRequest {
+    pub mode: MessageMode,
+    pub agent_peer: String,
+    pub harness: HarnessKind,
+    pub host: String,
+    pub project: String,
+    #[serde(default)]
+    pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    pub spoken_text: String,
+    #[serde(default = "default_lang")]
+    pub lang: String,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<MessageLink>,
+}
+
+fn default_lang() -> String {
+    "en".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateMessageResponse {
+    pub message: VoiceMessage,
+    #[serde(default)]
+    pub tts_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyRequest {
+    pub text: String,
+    pub via: ReplyVia,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyResponse {
+    pub message: VoiceMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkAllReadResponse {
+    pub dismissed_count: usize,
+    pub unread_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitResponse {
+    pub id: String,
+    pub status: MessageStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<ReplyVia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_attachments: Vec<AttachmentRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replied_at: Option<DateTime<Utc>>,
+    pub timed_out: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscribeResponse {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub duration_ms: u64,
+    pub inference_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_rejected: Option<bool>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictionaryEntry {
+    pub from: String,
+    pub to: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictionaryConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub use_builtin_dev_terms: bool,
+    #[serde(default)]
+    pub entries: Vec<DictionaryEntry>,
+}
+
+impl Default for DictionaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            use_builtin_dev_terms: true,
+            entries: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictionaryResponse {
+    pub config: DictionaryConfig,
+    pub builtin_entries: Vec<DictionaryEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDictionaryRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub use_builtin_dev_terms: Option<bool>,
+    #[serde(default)]
+    pub entries: Option<Vec<DictionaryEntry>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerProfileStatus {
+    pub model_ready: bool,
+    pub enrolled: bool,
+    pub sample_count: usize,
+    pub enabled: bool,
+    pub threshold: f32,
+    pub apply_to_ptt: bool,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSpeakerSettingsRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    #[serde(default)]
+    pub apply_to_ptt: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerEnrollResponse {
+    pub status: SpeakerProfileStatus,
+    pub sample_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakerVerifyResponse {
+    pub verified: bool,
+    pub score: f32,
+    pub threshold: f32,
+    pub enrolled: bool,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub label: String,
+    pub platform: String,
+    pub is_active_speaker: bool,
+    pub dnd_enabled: bool,
+    pub last_seen_at: DateTime<Utc>,
+    #[serde(default)]
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterDeviceRequest {
+    pub device_id: String,
+    pub label: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSpeakerRequest {
+    pub device_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DndRequest {
+    pub device_id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushSubscriptionRequest {
+    pub device_id: String,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth_secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoicePreset {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub accent: String,
+    pub gender: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tempo: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsModelInfo {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionVoiceUpdate {
+    pub peer: String,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSpeedUpdate {
+    pub peer: String,
+    #[serde(default)]
+    pub speed: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoicesCatalogResponse {
+    pub voices: Vec<VoicePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_voice: Option<String>,
+    #[serde(default)]
+    pub voice_speeds: std::collections::BTreeMap<String, f32>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub session_voices: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub session_speeds: std::collections::BTreeMap<String, f32>,
+    pub tts_provider: String,
+    #[serde(default = "default_preferred_voice_provider")]
+    pub preferred_voice_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<TtsModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoicePreviewRequest {
+    pub voice_id: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub pause_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoicePreviewResponse {
+    pub voice_id: String,
+    pub audio_url: String,
+    pub duration_ms: u64,
+    pub cached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceSpeedUpdate {
+    pub voice_id: String,
+    pub speed: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateVoiceConfigRequest {
+    #[serde(default)]
+    pub default_voice: Option<String>,
+    #[serde(default)]
+    pub intro_voice: Option<String>,
+    #[serde(default)]
+    pub voice_speed: Option<VoiceSpeedUpdate>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub session_voice: Option<SessionVoiceUpdate>,
+    #[serde(default)]
+    pub session_speed: Option<SessionSpeedUpdate>,
+    #[serde(default)]
+    pub pause_preset: Option<String>,
+    #[serde(default)]
+    pub preferred_voice_provider: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionNicknameUpdate {
+    pub peer: String,
+    #[serde(default)]
+    pub nickname: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchConfigResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target: Option<String>,
+    #[serde(default)]
+    pub friendly_names_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub session_nicknames: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDispatchConfigRequest {
+    #[serde(default)]
+    pub default_target: Option<String>,
+    #[serde(default)]
+    pub friendly_names_enabled: Option<bool>,
+    #[serde(default)]
+    pub session_nickname: Option<SessionNicknameUpdate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfigInfo {
+    pub version: String,
+    pub tts_provider: String,
+    pub stt_engine: String,
+    pub default_preview_secs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vapid_public_key: Option<String>,
+    pub voices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_dispatch_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum StreamEvent {
+    QueueSnapshot {
+        messages: Vec<VoiceMessage>,
+        #[serde(default)]
+        dispatches: Vec<SentDispatchItem>,
+        devices: Vec<DeviceInfo>,
+        active_speaker_device_id: Option<String>,
+        unread_count: usize,
+    },
+    MessageCreated {
+        message: VoiceMessage,
+        unread_count: usize,
+    },
+    MessageAudioReady {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audio_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    MessageReplied {
+        message: VoiceMessage,
+        unread_count: usize,
+    },
+    MessageDismissed {
+        id: String,
+        unread_count: usize,
+    },
+    DispatchSent {
+        dispatch: SentDispatchItem,
+    },
+    DispatchDelivered {
+        ids: Vec<String>,
+        peer: String,
+    },
+    SpeakerChanged {
+        active_speaker_device_id: Option<String>,
+        devices: Vec<DeviceInfo>,
+    },
+    DndChanged {
+        device_id: String,
+        enabled: bool,
+    },
+    OpenUrl(OpenUrlEvent),
+}
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("invalid value: {0}")]
+    InvalidValue(String),
+    #[error("invalid duration '{0}': expected <number><ms|s|m|h|d>, e.g. 30s, 5m, 12h")]
+    InvalidDuration(String),
+}
+
+/// Generate a sortable, collision-free message ID prefixed with `msg-`.
+pub fn new_message_id() -> String {
+    format!("msg-{}", ulid::Ulid::new())
+}
+
+/// Generate a sortable, collision-free dispatch ID prefixed with `disp-`.
+pub fn new_dispatch_id() -> String {
+    format!("disp-{}", ulid::Ulid::new())
+}
+
+/// Generate a sortable, collision-free remote open-URL event ID prefixed with `open-`.
+pub fn new_open_url_id() -> String {
+    format!("open-{}", ulid::Ulid::new())
+}
+
+/// Generate a sortable, collision-free attachment ID prefixed with `att-`.
+pub fn new_attachment_id() -> String {
+    format!("att-{}", ulid::Ulid::new())
+}
+
+/// Validate that an attachment ID strictly matches `^att-[0-9A-Za-z]+$` (preventing path traversal).
+pub fn is_valid_attachment_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("att-") else {
+        return false;
+    };
+    !rest.is_empty() && rest.len() <= 64 && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Validate that a stored/local attachment file extension strictly matches `^[a-z0-9]{1,10}$`.
+pub fn is_valid_attachment_ext(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= 10
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Extract a strictly validated lowercase extension (`^[a-z0-9]{1,10}$`) from a filename
+/// (ignoring any directory path components). Returns `None` when absent or invalid.
+pub fn sanitized_extension_from_filename(filename: &str) -> Option<String> {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let (stem, ext) = base.rsplit_once('.')?;
+    if stem.trim().is_empty() || stem.chars().all(|c| c == '.') {
+        return None;
+    }
+    let lower = ext.trim().to_ascii_lowercase();
+    is_valid_attachment_ext(&lower).then_some(lower)
+}
+
+/// Map a supported attachment MIME type to its canonical file extension.
+pub fn attachment_ext_for_mime(mime: &str) -> &'static str {
+    let media = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match media.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/x-matroska" => "mkv",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/mpeg" => "mp3",
+        "application/pdf" => "pdf",
+        "application/vnd.android.package-archive" => "apk",
+        "application/java-archive" => "jar",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "application/x-tar" => "tar",
+        "application/vnd.debian.binary-package" => "deb",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "text/xml" | "application/xml" => "xml",
+        "text/html" => "html",
+        _ => "bin",
+    }
+}
+
+/// Derive the canonical local/stored file extension for an attachment using its optional
+/// sanitized filename and MIME type, preserving magic-byte-verified media extensions while
+/// honoring safe `[a-z0-9]{1,10}` filename extensions for code, markup, and binary packages.
+pub fn attachment_local_ext(filename: Option<&str>, mime: &str) -> String {
+    let media = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let hint_ext = filename.and_then(sanitized_extension_from_filename);
+
+    match media.as_str() {
+        "image/png" => "png".to_string(),
+        "image/jpeg" | "image/jpg" => "jpg".to_string(),
+        "image/webp" => "webp".to_string(),
+        "image/gif" => "gif".to_string(),
+        "application/pdf" => "pdf".to_string(),
+        "application/gzip" => "gz".to_string(),
+        "application/x-tar" => "tar".to_string(),
+        "application/vnd.debian.binary-package" => "deb".to_string(),
+        "application/vnd.android.package-archive" => "apk".to_string(),
+        "application/java-archive" => "jar".to_string(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
+            "docx".to_string()
+        }
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx".to_string(),
+        "application/zip" => "zip".to_string(),
+        "audio/ogg" => "ogg".to_string(),
+        "audio/wav" | "audio/x-wav" => "wav".to_string(),
+        "audio/mpeg" => "mp3".to_string(),
+        "video/mp4" => {
+            if hint_ext.as_deref() == Some("mov") {
+                "mov".to_string()
+            } else {
+                "mp4".to_string()
+            }
+        }
+        "video/webm" => {
+            if hint_ext.as_deref() == Some("mkv") {
+                "mkv".to_string()
+            } else {
+                "webm".to_string()
+            }
+        }
+        _ => hint_ext.unwrap_or_else(|| attachment_ext_for_mime(&media).to_string()),
+    }
+}
+
+/// Deterministically assign a Kokoro English voice based on the agent peer name
+/// so concurrent agents stay recognizable by voice.
+pub fn deterministic_voice_for_peer(peer: &str) -> &'static str {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in peer.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let idx = (hash as usize) % KOKORO_EN_VOICES.len();
+    KOKORO_EN_VOICES[idx]
+}
+
+/// Deterministically assign a friendly English callsign based on the agent peer name
+/// using FNV-1a hashing.
+pub fn deterministic_friendly_name_for_peer(peer: &str) -> &'static str {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in peer.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let idx = (hash as usize) % FRIENDLY_AGENT_NAMES.len();
+    FRIENDLY_AGENT_NAMES[idx]
+}
+
+/// Parse durations like `500ms`, `30s`, `5m`, `12h`, `1d`.
+pub fn parse_duration(raw: &str) -> Result<Duration, CoreError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(CoreError::InvalidDuration(raw.to_string()));
+    }
+    let (num_str, mult_ms): (&str, u64) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1_000)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400_000)
+    } else {
+        return Err(CoreError::InvalidDuration(raw.to_string()));
+    };
+
+    let n: u64 = num_str
+        .parse()
+        .map_err(|_| CoreError::InvalidDuration(raw.to_string()))?;
+    let total_ms = n
+        .checked_mul(mult_ms)
+        .ok_or_else(|| CoreError::InvalidDuration(raw.to_string()))?;
+    Ok(Duration::from_millis(total_ms))
+}
+
+/// Check whether `s` begins with `http://` or `https://` (case-insensitive, UTF-8 safe).
+pub fn is_http_scheme(s: &str) -> bool {
+    s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || s.get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+}
+
+/// Extract the host portion of an `http://` or `https://` URL, if present.
+pub fn extract_http_host(url: &str) -> Option<String> {
+    let rest = if url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        &url[8..]
+    } else if url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        &url[7..]
+    } else {
+        return None;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split_once(']')
+            .map(|(h, _)| format!("{h}]"))
+            .filter(|h| h.len() > 2)
+    } else {
+        let h = host_port.split(':').next().unwrap_or("");
+        (!h.is_empty()).then(|| h.to_string())
+    }?;
+
+    (!host.is_empty()).then_some(host)
+}
+
+/// Trim and validate that `raw` is a safe `http://` or `https://` URL with a host,
+/// length <= [`MAX_HTTP_URL_CHARS`], and no whitespace or control characters.
+pub fn validate_http_url(raw: &str) -> Result<String, CoreError> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err(CoreError::InvalidValue(
+            "link url must not be empty".to_string(),
+        ));
+    }
+    if url.chars().count() > MAX_HTTP_URL_CHARS {
+        return Err(CoreError::InvalidValue(format!(
+            "link url must not exceed {MAX_HTTP_URL_CHARS} characters"
+        )));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CoreError::InvalidValue(
+            "link url must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    if !is_http_scheme(url) {
+        return Err(CoreError::InvalidValue(
+            "link url must start with http:// or https://".to_string(),
+        ));
+    }
+    if extract_http_host(url).is_none() {
+        return Err(CoreError::InvalidValue(
+            "link url must include a valid host".to_string(),
+        ));
+    }
+    Ok(url.to_string())
+}
+
+/// Clamp a link label to [`MAX_MESSAGE_LINK_LABEL_CHARS`] characters after trimming.
+pub fn clamp_link_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= MAX_MESSAGE_LINK_LABEL_CHARS {
+        trimmed.to_string()
+    } else {
+        trimmed
+            .chars()
+            .take(MAX_MESSAGE_LINK_LABEL_CHARS)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+}
+
+/// Derive a clean fallback button label from an HTTP(S) URL (e.g. `"Open example.com"`).
+pub fn derive_link_label(url: &str) -> String {
+    let label = match extract_http_host(url) {
+        Some(host) => format!("Open {host}"),
+        None => "Open link".to_string(),
+    };
+    clamp_link_label(&label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_durations() {
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("5m").unwrap(), Duration::from_secs(300));
+        assert_eq!(parse_duration("12h").unwrap(), Duration::from_secs(43_200));
+        assert_eq!(parse_duration("2d").unwrap(), Duration::from_secs(172_800));
+        assert!(parse_duration("").is_err());
+        assert!(parse_duration("10w").is_err());
+        assert!(parse_duration("abc").is_err());
+    }
+
+    #[test]
+    fn deterministic_voice_assignment_is_stable() {
+        let v1 = deterministic_voice_for_peer("agy-project-a");
+        let v2 = deterministic_voice_for_peer("agy-project-a");
+        assert_eq!(v1, v2);
+        assert!(KOKORO_EN_VOICES.contains(&v1));
+    }
+
+    #[test]
+    fn deterministic_friendly_name_assignment_is_stable() {
+        let n1 = deterministic_friendly_name_for_peer("agy-project-a");
+        let n2 = deterministic_friendly_name_for_peer("agy-project-a");
+        assert_eq!(n1, n2);
+        assert!(FRIENDLY_AGENT_NAMES.contains(&n1));
+    }
+
+    #[test]
+    fn stream_event_round_trips_json() {
+        let evt = StreamEvent::DndChanged {
+            device_id: "desktop-linux".to_string(),
+            enabled: true,
+        };
+        let json = serde_json::to_string(&evt).unwrap();
+        assert!(json.contains("\"type\":\"dnd_changed\""));
+        let decoded: StreamEvent = serde_json::from_str(&json).unwrap();
+        match decoded {
+            StreamEvent::DndChanged { device_id, enabled } => {
+                assert_eq!(device_id, "desktop-linux");
+                assert!(enabled);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_protocol_types_serialize_kebab_case_source() {
+        let session = RoutableSession {
+            id: "voxloop:agy-demo-1234".to_string(),
+            peer: "agy-demo-1234".to_string(),
+            harness: HarnessKind::Agy,
+            host: "workstation".to_string(),
+            project: "demo".to_string(),
+            title: Some("Demo Session".to_string()),
+            nickname: Some("Maya".to_string()),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: Utc::now(),
+            last_voice_id: None,
+        };
+        let json = serde_json::to_string(&session).unwrap();
+        assert!(json.contains("\"source\":\"voxloop\""));
+        let decoded: RoutableSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, session);
+
+        let bus_send = DispatchSendRequest {
+            peer: "claude-web-abcd".to_string(),
+            source: SessionSource::AgentBus,
+            text: "Check staging logs".to_string(),
+            device_id: Some("phone-1".to_string()),
+            attachment_ids: Vec::new(),
+        };
+        let bus_json = serde_json::to_string(&bus_send).unwrap();
+        assert!(bus_json.contains("\"source\":\"agent-bus\""));
+
+        let sent_item = SentDispatchItem {
+            id: "disp-01TEST".to_string(),
+            peer: "agy-demo-1234".to_string(),
+            source: SessionSource::Voxloop,
+            project: Some("demo".to_string()),
+            title: Some("Demo Session".to_string()),
+            text: "Run tests".to_string(),
+            from_device: None,
+            delivered: false,
+            created_at: Utc::now(),
+            delivered_at: None,
+            attachments: Vec::new(),
+        };
+        let sent_evt = StreamEvent::DispatchSent {
+            dispatch: sent_item.clone(),
+        };
+        let sent_evt_json = serde_json::to_string(&sent_evt).unwrap();
+        assert!(sent_evt_json.contains("\"type\":\"dispatch_sent\""));
+        assert!(sent_evt_json.contains("\"source\":\"voxloop\""));
+        assert!(!sent_evt_json.contains("\"delivered_at\""));
+
+        let delivered_evt = StreamEvent::DispatchDelivered {
+            ids: vec!["disp-01TEST".to_string()],
+            peer: "agy-demo-1234".to_string(),
+        };
+        let delivered_evt_json = serde_json::to_string(&delivered_evt).unwrap();
+        assert!(delivered_evt_json.contains("\"type\":\"dispatch_delivered\""));
+        let decoded_delivered: StreamEvent = serde_json::from_str(&delivered_evt_json).unwrap();
+        match decoded_delivered {
+            StreamEvent::DispatchDelivered { ids, peer } => {
+                assert_eq!(ids, vec!["disp-01TEST"]);
+                assert_eq!(peer, "agy-demo-1234");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn message_audio_ready_event_round_trips_json() {
+        let ready = StreamEvent::MessageAudioReady {
+            id: "msg-01READY".to_string(),
+            audio_url: Some("/api/v1/voice/audio/abc.opus".to_string()),
+            duration_ms: Some(1400),
+            error: None,
+        };
+        let ready_json = serde_json::to_string(&ready).unwrap();
+        assert!(ready_json.contains("\"type\":\"message_audio_ready\""));
+        assert!(!ready_json.contains("\"error\""));
+        match serde_json::from_str::<StreamEvent>(&ready_json).unwrap() {
+            StreamEvent::MessageAudioReady {
+                id,
+                audio_url,
+                duration_ms,
+                error,
+            } => {
+                assert_eq!(id, "msg-01READY");
+                assert_eq!(audio_url.as_deref(), Some("/api/v1/voice/audio/abc.opus"));
+                assert_eq!(duration_ms, Some(1400));
+                assert_eq!(error, None);
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let failed = StreamEvent::MessageAudioReady {
+            id: "msg-01FAIL".to_string(),
+            audio_url: None,
+            duration_ms: None,
+            error: Some("tts unavailable".to_string()),
+        };
+        let failed_json = serde_json::to_string(&failed).unwrap();
+        assert!(failed_json.contains("\"type\":\"message_audio_ready\""));
+        assert!(!failed_json.contains("\"audio_url\""));
+        assert!(!failed_json.contains("\"duration_ms\""));
+        assert!(failed_json.contains("\"error\":\"tts unavailable\""));
+    }
+
+    #[test]
+    fn message_links_validate_derive_and_skip_when_empty() {
+        let req = CreateMessageRequest {
+            mode: MessageMode::Notify,
+            agent_peer: "agy-demo-1234".to_string(),
+            harness: HarnessKind::Agy,
+            host: "worker-1".to_string(),
+            project: "demo".to_string(),
+            session_title: None,
+            nickname: None,
+            spoken_text: "Ready.".to_string(),
+            lang: "en".to_string(),
+            voice_id: None,
+            speed: None,
+            choices: Vec::new(),
+            links: Vec::new(),
+        };
+        let empty_json = serde_json::to_string(&req).unwrap();
+        assert!(!empty_json.contains("\"links\""));
+        assert!(!empty_json.contains("\"speed\""));
+
+        let decoded: CreateMessageRequest = serde_json::from_str(&empty_json).unwrap();
+        assert!(decoded.links.is_empty());
+        assert_eq!(decoded.speed, None);
+
+        let with_speed = CreateMessageRequest {
+            speed: Some(1.25),
+            ..req
+        };
+        let speed_json = serde_json::to_string(&with_speed).unwrap();
+        assert!(speed_json.contains("\"speed\":1.25"));
+        let decoded_speed: CreateMessageRequest = serde_json::from_str(&speed_json).unwrap();
+        assert_eq!(decoded_speed.speed, Some(1.25));
+
+        assert_eq!(
+            validate_http_url("  https://example.com/a?x=1&y=2  ").unwrap(),
+            "https://example.com/a?x=1&y=2"
+        );
+        assert_eq!(
+            derive_link_label("https://artifacts.example.com/plan?x=1"),
+            "Open artifacts.example.com"
+        );
+        assert_eq!(derive_link_label("not-a-url"), "Open link");
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("https://example.com/has space").is_err());
+        assert!(validate_http_url("https://").is_err());
+    }
+
+    #[test]
+    fn pause_preset_validation_normalizes_valid_and_rejects_invalid() {
+        assert_eq!(normalize_pause_preset(DEFAULT_TTS_PAUSE_PRESET), Some("off"));
+        for preset in TTS_PAUSE_PRESETS {
+            assert_eq!(normalize_pause_preset(preset), Some(*preset));
+        }
+        assert_eq!(normalize_pause_preset("  BRISK "), Some("brisk"));
+        assert_eq!(normalize_pause_preset("Studio"), Some("studio"));
+        assert_eq!(normalize_pause_preset(""), None);
+        assert_eq!(normalize_pause_preset("   "), None);
+        assert_eq!(normalize_pause_preset("turbo"), None);
+        assert_eq!(normalize_pause_preset("auto"), None);
+    }
+
+    #[test]
+    fn session_speed_and_preview_speed_serde_round_trip() {
+        let mut catalog = VoicesCatalogResponse {
+            voices: Vec::new(),
+            default_voice: None,
+            intro_voice: None,
+            voice_speeds: std::collections::BTreeMap::new(),
+            session_voices: std::collections::BTreeMap::new(),
+            session_speeds: std::collections::BTreeMap::new(),
+            tts_provider: "openai_compat".to_string(),
+            preferred_voice_provider: DEFAULT_PREFERRED_VOICE_PROVIDER.to_string(),
+            active_model: None,
+            models: Vec::new(),
+            pause_preset: None,
+        };
+        let empty_json = serde_json::to_string(&catalog).unwrap();
+        assert!(!empty_json.contains("\"session_speeds\""));
+
+        catalog
+            .session_speeds
+            .insert("agy-demo-1234".to_string(), 1.25);
+        let filled_json = serde_json::to_string(&catalog).unwrap();
+        assert!(filled_json.contains("\"session_speeds\":{\"agy-demo-1234\":1.25}"));
+        let decoded_catalog: VoicesCatalogResponse = serde_json::from_str(&filled_json).unwrap();
+        assert_eq!(decoded_catalog, catalog);
+
+        let update = UpdateVoiceConfigRequest {
+            session_speed: Some(SessionSpeedUpdate {
+                peer: "agy-demo-1234".to_string(),
+                speed: Some(1.15),
+            }),
+            ..Default::default()
+        };
+        let update_json = serde_json::to_string(&update).unwrap();
+        let decoded_update: UpdateVoiceConfigRequest = serde_json::from_str(&update_json).unwrap();
+        assert_eq!(decoded_update, update);
+
+        let clear_update: UpdateVoiceConfigRequest =
+            serde_json::from_str(r#"{"session_speed":{"peer":"agy-demo-1234","speed":null}}"#)
+                .unwrap();
+        assert_eq!(
+            clear_update.session_speed,
+            Some(SessionSpeedUpdate {
+                peer: "agy-demo-1234".to_string(),
+                speed: None,
+            })
+        );
+
+        let preview = VoicePreviewRequest {
+            voice_id: "en-GB-Chirp3-HD-Charon".to_string(),
+            text: None,
+            model_id: None,
+            pause_preset: None,
+            speed: Some(1.3),
+        };
+        let preview_json = serde_json::to_string(&preview).unwrap();
+        assert!(preview_json.contains("\"speed\":1.3"));
+        let decoded_preview: VoicePreviewRequest = serde_json::from_str(&preview_json).unwrap();
+        assert_eq!(decoded_preview, preview);
+
+        let preview_no_speed: VoicePreviewRequest =
+            serde_json::from_str(r#"{"voice_id":"af_heart"}"#).unwrap();
+        assert_eq!(preview_no_speed.speed, None);
+    }
+
+    #[test]
+    fn validate_http_url_strictly_allows_http_and_https_only() {
+        assert_eq!(
+            validate_http_url("  https://example.com/path?a=1&b=2#sec  ").unwrap(),
+            "https://example.com/path?a=1&b=2#sec"
+        );
+        assert_eq!(
+            validate_http_url("HTTP://localhost:8080/status?ok=true").unwrap(),
+            "HTTP://localhost:8080/status?ok=true"
+        );
+        assert_eq!(
+            validate_http_url("http://[::1]:3000/test").unwrap(),
+            "http://[::1]:3000/test"
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "FILE:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "JAVASCRIPT:void(0)",
+            "ms-msdt:/id PCWDiagnostic",
+            "ms-msdt:/id",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "https://example.com/line1\nline2",
+            "https://example.com/line1\rline2",
+            "https://example.com/has space",
+            "https://example.com/has\ttab",
+            "https://example.com/\x00null",
+            "/etc/passwd",
+            "example.com/no-scheme",
+            "https://",
+            "http:///no-host",
+        ] {
+            assert!(
+                validate_http_url(rejected).is_err(),
+                "expected validate_http_url to reject {rejected:?}"
+            );
+        }
+
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_HTTP_URL_CHARS));
+        assert!(validate_http_url(&too_long).is_err());
+    }
+
+    #[test]
+    fn open_url_event_round_trips_stream_event_json() {
+        let evt = StreamEvent::OpenUrl(OpenUrlEvent {
+            id: "open-01TEST".to_string(),
+            url: "https://artifacts.example.com/artifacts/demo/".to_string(),
+            label: Some("Demo plan".to_string()),
+            from_peer: Some("agy-voxloop-1234".to_string()),
+            target_device: "windows-abc123".to_string(),
+            created_at: Utc::now(),
+        });
+        let json = serde_json::to_string(&evt).unwrap();
+        assert!(json.contains("\"type\":\"open_url\""));
+        assert!(json.contains("\"target_device\":\"windows-abc123\""));
+        let decoded: StreamEvent = serde_json::from_str(&json).unwrap();
+        match decoded {
+            StreamEvent::OpenUrl(open) => {
+                assert_eq!(open.id, "open-01TEST");
+                assert_eq!(open.url, "https://artifacts.example.com/artifacts/demo/");
+                assert_eq!(open.label.as_deref(), Some("Demo plan"));
+                assert_eq!(open.from_peer.as_deref(), Some("agy-voxloop-1234"));
+                assert_eq!(open.target_device, "windows-abc123");
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dictionary_types_deserialize_defaults() {
+        let entry: DictionaryEntry =
+            serde_json::from_str(r#"{"from":"main claw","to":"Main Claude"}"#).unwrap();
+        assert_eq!(entry.from, "main claw");
+        assert_eq!(entry.to, "Main Claude");
+        assert!(entry.enabled);
+
+        let cfg: DictionaryConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg, DictionaryConfig::default());
+        assert!(cfg.enabled);
+        assert!(cfg.use_builtin_dev_terms);
+        assert!(cfg.entries.is_empty());
+    }
+
+    #[test]
+    fn preferred_voice_provider_normalization_matching_and_serde() {
+        assert_eq!(
+            normalize_preferred_voice_provider(DEFAULT_PREFERRED_VOICE_PROVIDER),
+            Some("all")
+        );
+        assert_eq!(normalize_preferred_voice_provider("  ALL "), Some("all"));
+        assert_eq!(
+            normalize_preferred_voice_provider("google_chirp"),
+            Some("google_chirp")
+        );
+        assert_eq!(
+            normalize_preferred_voice_provider("  Google "),
+            Some("google_chirp")
+        );
+        assert_eq!(normalize_preferred_voice_provider("LOCAL"), Some("local"));
+        assert_eq!(normalize_preferred_voice_provider(""), None);
+        assert_eq!(normalize_preferred_voice_provider("elevenlabs"), None);
+
+        assert!(is_google_chirp_voice("en-GB-Chirp3-HD-Charon"));
+        assert!(is_google_chirp_voice("nl-nl-chirp3-hd-sulafat"));
+        assert!(!is_google_chirp_voice("bm_george"));
+        assert!(!is_google_chirp_voice("uk_london_male"));
+
+        assert!(voice_matches_provider_preference("google_chirp", "all"));
+        assert!(voice_matches_provider_preference("openai_compat", "all"));
+        assert!(voice_matches_provider_preference(
+            "google_chirp",
+            "google_chirp"
+        ));
+        assert!(voice_matches_provider_preference("google_chirp", "google"));
+        assert!(!voice_matches_provider_preference(
+            "openai_compat",
+            "google_chirp"
+        ));
+        assert!(!voice_matches_provider_preference(
+            "local_kokoro",
+            "google_chirp"
+        ));
+        assert!(voice_matches_provider_preference("openai_compat", "local"));
+        assert!(voice_matches_provider_preference("local_kokoro", "local"));
+        assert!(!voice_matches_provider_preference("google_chirp", "local"));
+
+        // Older JSON without preferred_voice_provider defaults to "all".
+        let legacy_catalog: VoicesCatalogResponse =
+            serde_json::from_str(r#"{"voices":[],"tts_provider":"local_kokoro"}"#).unwrap();
+        assert_eq!(legacy_catalog.preferred_voice_provider, "all");
+
+        let update: UpdateVoiceConfigRequest =
+            serde_json::from_str(r#"{"preferred_voice_provider":"google_chirp"}"#).unwrap();
+        assert_eq!(
+            update.preferred_voice_provider.as_deref(),
+            Some("google_chirp")
+        );
+    }
+
+    #[test]
+    fn attachment_types_validate_id_and_round_trip_with_backward_compat() {
+        let id = new_attachment_id();
+        assert!(id.starts_with("att-"));
+        assert!(is_valid_attachment_id(&id));
+        assert!(!is_valid_attachment_id(""));
+        assert!(!is_valid_attachment_id("att-"));
+        assert!(!is_valid_attachment_id("msg-01TEST"));
+        assert!(!is_valid_attachment_id("att-../etc/passwd"));
+        assert!(!is_valid_attachment_id("att-01.png"));
+        assert!(!is_valid_attachment_id("att-01/02"));
+
+        assert_eq!(attachment_ext_for_mime("image/png"), "png");
+        assert_eq!(attachment_ext_for_mime("image/jpeg; charset=binary"), "jpg");
+        assert_eq!(attachment_ext_for_mime("IMAGE/WEBP"), "webp");
+        assert_eq!(attachment_ext_for_mime("image/gif"), "gif");
+        assert_eq!(attachment_ext_for_mime("image/svg+xml"), "svg");
+        assert_eq!(attachment_ext_for_mime("video/mp4"), "mp4");
+        assert_eq!(attachment_ext_for_mime("video/webm"), "webm");
+        assert_eq!(attachment_ext_for_mime("audio/ogg"), "ogg");
+        assert_eq!(attachment_ext_for_mime("audio/wav"), "wav");
+        assert_eq!(attachment_ext_for_mime("audio/mpeg"), "mp3");
+        assert_eq!(attachment_ext_for_mime("application/pdf"), "pdf");
+        assert_eq!(
+            attachment_ext_for_mime("application/vnd.android.package-archive"),
+            "apk"
+        );
+        assert_eq!(attachment_ext_for_mime("application/zip"), "zip");
+        assert_eq!(attachment_ext_for_mime("application/gzip"), "gz");
+        assert_eq!(
+            attachment_ext_for_mime("application/vnd.debian.binary-package"),
+            "deb"
+        );
+        assert_eq!(attachment_ext_for_mime("text/plain; charset=utf-8"), "txt");
+        assert_eq!(attachment_ext_for_mime("text/markdown"), "md");
+        assert_eq!(attachment_ext_for_mime("text/csv"), "csv");
+        assert_eq!(attachment_ext_for_mime("application/json"), "json");
+        assert_eq!(attachment_ext_for_mime("text/xml"), "xml");
+        assert_eq!(attachment_ext_for_mime("application/xml"), "xml");
+        assert_eq!(attachment_ext_for_mime("text/html"), "html");
+        assert_eq!(attachment_ext_for_mime("application/octet-stream"), "bin");
+
+        assert!(is_valid_attachment_ext("pdf"));
+        assert!(is_valid_attachment_ext("appimage"));
+        assert!(!is_valid_attachment_ext(""));
+        assert!(!is_valid_attachment_ext("PDF"));
+        assert!(!is_valid_attachment_ext("../evil"));
+        assert!(!is_valid_attachment_ext("waytoolongext"));
+
+        assert_eq!(
+            sanitized_extension_from_filename("../../app-release.APK").as_deref(),
+            Some("apk")
+        );
+        assert_eq!(sanitized_extension_from_filename(".gitignore"), None);
+        assert_eq!(sanitized_extension_from_filename("noext"), None);
+
+        assert_eq!(
+            attachment_local_ext(Some("app-release.apk"), "application/vnd.android.package-archive"),
+            "apk"
+        );
+        assert_eq!(attachment_local_ext(Some("demo.mp4"), "video/mp4"), "mp4");
+        assert_eq!(attachment_local_ext(Some("clip.mov"), "video/mp4"), "mov");
+        assert_eq!(
+            attachment_local_ext(Some("index.html"), "text/plain; charset=utf-8"),
+            "html"
+        );
+        assert_eq!(
+            attachment_local_ext(Some("setup.exe"), "application/octet-stream"),
+            "exe"
+        );
+        assert_eq!(
+            attachment_local_ext(Some("spec.pdf"), "application/pdf"),
+            "pdf"
+        );
+        assert_eq!(
+            attachment_local_ext(Some("spoof.exe"), "image/png"),
+            "png"
+        );
+
+        let att = AttachmentRef {
+            id: id.clone(),
+            url: format!("{API_PREFIX}/attachments/{id}"),
+            mime: "image/png".to_string(),
+            width: Some(1280),
+            height: Some(720),
+            bytes: 4096,
+            filename: None,
+            local_path: None,
+        };
+        let att_json = serde_json::to_string(&att).unwrap();
+        assert!(!att_json.contains("local_path"));
+        assert!(!att_json.contains("filename"));
+        let decoded: AttachmentRef = serde_json::from_str(&att_json).unwrap();
+        assert_eq!(decoded, att);
+
+        let pdf_att = AttachmentRef {
+            id: id.clone(),
+            url: format!("{API_PREFIX}/attachments/{id}"),
+            mime: "application/pdf".to_string(),
+            width: None,
+            height: None,
+            bytes: 8192,
+            filename: Some("report.pdf".to_string()),
+            local_path: None,
+        };
+        let pdf_json = serde_json::to_string(&pdf_att).unwrap();
+        assert!(pdf_json.contains("\"filename\":\"report.pdf\""));
+        let decoded_pdf: AttachmentRef = serde_json::from_str(&pdf_json).unwrap();
+        assert_eq!(decoded_pdf, pdf_att);
+
+        // Older clients omitting attachment_ids / attachments deserialize cleanly.
+        let req: DispatchSendRequest =
+            serde_json::from_str(r#"{"peer":"agy-1","source":"voxloop","text":"hi"}"#).unwrap();
+        assert!(req.attachment_ids.is_empty());
+        assert!(!serde_json::to_string(&req).unwrap().contains("attachment_ids"));
+
+        let reply: ReplyRequest =
+            serde_json::from_str(r#"{"text":"ok","via":"text"}"#).unwrap();
+        assert!(reply.attachment_ids.is_empty());
+        assert!(!serde_json::to_string(&reply).unwrap().contains("attachment_ids"));
+
+        // DeviceInfo defaults `online` to false when omitted and round-trips when set.
+        let offline_dev: DeviceInfo = serde_json::from_str(
+            r#"{"device_id":"web-1","label":"Browser","platform":"web","is_active_speaker":false,"dnd_enabled":false,"last_seen_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(!offline_dev.online);
+        let online_dev = DeviceInfo {
+            online: true,
+            ..offline_dev
+        };
+        let encoded = serde_json::to_string(&online_dev).unwrap();
+        assert!(encoded.contains("\"online\":true"));
+        let decoded_dev: DeviceInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded_dev, online_dev);
+    }
+}

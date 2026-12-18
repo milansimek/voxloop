@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Matte Carbon anodized squircle chassis (from Hardware Synth palette) -->
+    <linearGradient id="c5-bg" x1="56" y1="20" x2="456" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#202026"/>
+      <stop offset="46%" stop-color="#141417"/>
+      <stop offset="100%" stop-color="#0B0B0E"/>
+    </linearGradient>
+
+    <!-- Warm amber-orange center bloom behind the interlocking V-ribbon -->
+    <radialGradient id="c5-ambient" cx="50%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#FF5A1F" stop-opacity="0.32"/>
+      <stop offset="52%" stop-color="#F59E0B" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FF5A1F" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Restrained top machined carbon sheen -->
+    <linearGradient id="c5-sheen" x1="256" y1="16" x2="256" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.08"/>
+      <stop offset="45%" stop-color="#F59E0B" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#141417" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Precision machined dark carbon bevel rim -->
+    <linearGradient id="c5-bezel" x1="40" y1="16" x2="472" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#52525B" stop-opacity="0.82"/>
+      <stop offset="30%" stop-color="#27272A" stop-opacity="0.58"/>
+      <stop offset="70%" stop-color="#141417" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#3F3F46" stop-opacity="0.44"/>
+    </linearGradient>
+
+    <!-- Left interlocking loop: Luminous Warm Amber -> Signal Coral-Orange -> Deep Ember -->
+    <linearGradient id="c5-loop-left" x1="210" y1="126" x2="302" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="24%" stop-color="#FBBF24"/>
+      <stop offset="54%" stop-color="#F59E0B"/>
+      <stop offset="82%" stop-color="#FF6B35"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+
+    <!-- Right interlocking loop: Vivid Signal Coral-Orange -> Deep Ember -> Luminous Orange-Amber -->
+    <linearGradient id="c5-loop-right" x1="302" y1="126" x2="210" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A45"/>
+      <stop offset="34%" stop-color="#FF5A1F"/>
+      <stop offset="68%" stop-color="#EA580C"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+
+    <!-- Warm cream-gold specular centerline highlight on ribbon -->
+    <linearGradient id="c5-highlight" x1="210" y1="128" x2="302" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBEB" stop-opacity="0.55"/>
+      <stop offset="48%" stop-color="#FEF3C7" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FF6B35" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Glowing center 3-bar voice pulse: Cream-Gold -> Warm Amber -> Signal Orange -->
+    <linearGradient id="c5-bar-mid" x1="256" y1="108" x2="256" y2="198" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="26%" stop-color="#FEF3C7"/>
+      <stop offset="56%" stop-color="#FBBF24"/>
+      <stop offset="86%" stop-color="#FF6B35"/>
+      <stop offset="100%" stop-color="#FF5A1F"/>
+    </linearGradient>
+
+    <linearGradient id="c5-bar-side" x1="256" y1="130" x2="256" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF3C7"/>
+      <stop offset="42%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#FF5A1F"/>
+    </linearGradient>
+
+    <!-- Zero-clipping full-canvas glow filter for 3-bar voice pulse -->
+    <filter id="c5-glow" filterUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <feGaussianBlur stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Zero-clipping full-canvas crisp weave shadow where front ribbon crosses over back ribbon -->
+    <filter id="c5-weave-shadow" filterUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <feDropShadow dx="-4" dy="6" stdDeviation="8" flood-color="#050507" flood-opacity="0.82"/>
+    </filter>
+
+    <clipPath id="c5-squircle-clip">
+      <rect x="16" y="16" width="480" height="480" rx="116"/>
+    </clipPath>
+
+    <!-- Circular clip tightly centered on upper inner crossing (256, 264) for seamless over/under weave -->
+    <clipPath id="c5-upper-weave">
+      <circle cx="256" cy="264" r="46"/>
+    </clipPath>
+  </defs>
+
+  <!-- Matte Carbon squircle chassis -->
+  <rect x="16" y="16" width="480" height="480" rx="116" fill="url(#c5-bg)"/>
+
+  <!-- Warm amber-orange center bloom + subtle top carbon sheen -->
+  <g clip-path="url(#c5-squircle-clip)">
+    <circle cx="256" cy="250" r="226" fill="url(#c5-ambient)"/>
+    <ellipse cx="256" cy="62" rx="224" ry="116" fill="url(#c5-sheen)"/>
+  </g>
+
+  <!-- Subtle dark carbon machined bevel rim -->
+  <rect x="18" y="18" width="476" height="476" rx="114" stroke="url(#c5-bezel)" stroke-width="4"/>
+  <rect x="21.5" y="21.5" width="469" height="469" rx="110.5" stroke="#000000" stroke-opacity="0.42" stroke-width="1.5"/>
+
+  <!-- Interlocking Voice-Loop V-Ribbon (angled +-38deg around bottom V-pivot (256, 348)) -->
+  <!-- Left capsule loop (Warm Amber -> Signal Coral-Orange) -->
+  <g transform="rotate(-38 256 348)">
+    <rect x="210" y="132" width="92" height="262" rx="46"
+          stroke="url(#c5-loop-left)" stroke-width="38" stroke-linecap="round"/>
+    <rect x="210" y="132" width="92" height="262" rx="46"
+          stroke="url(#c5-highlight)" stroke-width="3.5" opacity="0.46"/>
+  </g>
+
+  <!-- Right capsule loop passing OVER at bottom apex (Signal Coral-Orange -> Deep Ember -> Amber) -->
+  <g transform="rotate(38 256 348)" filter="url(#c5-weave-shadow)">
+    <rect x="210" y="132" width="92" height="262" rx="46"
+          stroke="url(#c5-loop-right)" stroke-width="38" stroke-linecap="round"/>
+    <rect x="210" y="132" width="92" height="262" rx="46"
+          stroke="url(#c5-highlight)" stroke-width="3.5" opacity="0.42"/>
+  </g>
+
+  <!-- Seamless over/under weave: bright amber left loop passes cleanly OVER right loop at upper inner crossing -->
+  <g clip-path="url(#c5-upper-weave)">
+    <g filter="url(#c5-weave-shadow)">
+      <g transform="rotate(-38 256 348)">
+        <rect x="210" y="132" width="92" height="262" rx="46"
+              stroke="url(#c5-loop-left)" stroke-width="38" stroke-linecap="round"/>
+        <rect x="210" y="132" width="92" height="262" rx="46"
+              stroke="url(#c5-highlight)" stroke-width="3.5" opacity="0.50"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Luminous Cream-Gold -> Signal Orange 3-bar voice pulse in upper V-cradle -->
+  <g filter="url(#c5-glow)">
+    <rect x="212" y="130" width="20" height="48" rx="10" fill="url(#c5-bar-side)" opacity="0.92"/>
+    <rect x="246" y="108" width="20" height="90" rx="10" fill="url(#c5-bar-mid)"/>
+    <rect x="280" y="130" width="20" height="48" rx="10" fill="url(#c5-bar-side)" opacity="0.92"/>
+  </g>
+</svg>

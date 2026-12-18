@@ -1,0 +1,323 @@
+<p align="center">
+  <a href="https://voxloop.sh">
+    <img src="web/public/icon.svg" width="96" height="96" alt="VoxLoop logo" />
+  </a>
+</p>
+
+<h1 align="center">VoxLoop</h1>
+
+<p align="center">
+  <strong>Talk to all your concurrent coding agents — hands-free, locally, from your desktop tray or phone earbuds.</strong>
+</p>
+
+<p align="center">
+  <a href="https://voxloop.sh"><strong>voxloop.sh</strong></a> ·
+  <a href="#quickstart-1-command-setup">Quickstart</a> ·
+  <a href="https://github.com/milansimek/voxloop/releases">Releases</a>
+</p>
+
+<p align="center">
+  <a href="https://voxloop.sh"><img src="https://img.shields.io/badge/Website-voxloop.sh-ff5a1f.svg" alt="Website: voxloop.sh" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ea580c.svg" alt="License: MIT" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-2024%20Edition-f59e0b.svg" alt="Rust 2024 Edition" /></a>
+  <a href="https://github.com/milansimek/voxloop/releases"><img src="https://img.shields.io/github/v/release/milansimek/voxloop?display_name=tag&color=141417" alt="Release" /></a>
+  <a href="https://github.com/milansimek/voxloop/actions/workflows/ci.yml"><img src="https://github.com/milansimek/voxloop/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+</p>
+
+<!-- Demo video / GIF placeholder (assets rendered from videos/) -->
+> **Promo Video & Live Demo** — *Coming soon (`videos/`): Hold-to-Talk voice dispatch, parallel agent Q&A, clickable card links, and instant voice switching across Linux, Windows 10/11, macOS, and Android earbuds.*
+
+---
+
+## Why VoxLoop?
+
+When you run three or four coding agents in parallel (Claude Code, Codex, Antigravity, OpenCode, Hermes), they constantly block on quick 5-second questions — *"Deploy to staging now or wait?"*, *"Two billing tests failed — inspect or roll back?"* — while you are in another window, grabbing coffee, or walking around with earbuds.
+
+**VoxLoop** replaces tab-juggling with a single spoken inbox:
+
+1. An agent runs `voxloop ask --wait --choices "Deploy,Wait" "Staging tests passed. Deploy now or wait?"`.
+2. Your self-hosted Rust server synthesizes speech locally and streams the card over SSE + Web Push to your **active speaker** (desktop tray, native Android companion app, or PWA).
+3. You hold one key (or tap a choice / speak into earbuds — optionally attaching screenshots, logs, or files), and the agent receives your reply and local attachment paths immediately.
+4. Or speak first at any time — *"Billing API, check webhook retries"* — and Smart Routing delivers your instruction straight to the right live session.
+
+---
+
+## Highlights
+
+- **All-Rust runtime (zero Node.js in production)** — Single `voxloop-server` binary (`axum` + SQLite WAL + SSE + pure-Rust RFC 8291/8292 Web Push), static `voxloop` CLI, and native Tauri v2 desktop companion.
+- **100% local speech (STT + TTS)** —
+  - **STT:** In-process **NVIDIA Parakeet TDT 0.6B v3 (INT8 ONNX)** via `ort` — automatic English + Dutch recognition across 25 European languages (~100–300 ms on CPU) with optional spoken filler cleanup (`um`, `uh`, `like`).
+  - **TTS:** Local **Kokoro-82M Q8** out of the box, plus pluggable adapters for **Google Cloud Text-to-Speech (`Chirp 3: HD`)**, **local Qwen3-TTS** (`0.6B` & `1.7B` live model switcher, 33 voices, instant A/B demos via `openai_compat`), any **OpenAI-compatible `/v1/audio/speech`** server, **Fish Audio**, **Deepgram Aura-2**, and **ElevenLabs**.
+- **Parallel Intro Playback** — Cached `"New message from <session>."` starts playing immediately while the message body synthesizes, paired with configurable Bluetooth wake lead-in so earbuds never clip the first syllable.
+- **Smart Routing for outbound voice commands** — Phonetic/fuzzy session matching, spoken self-correction handling (*"no wait, send that to mobile-app"*), automatic notify-card reply routing, and an optional OpenAI-compatible Stage-2 LLM router (`DISPATCH_LLM_URL` / `DISPATCH_LLM_MODEL`).
+- **Screenshots & Universal Dev File Attachments (up to 50 MiB)** —
+  - **Desktop capture:** `Active Window`, `Current Monitor`, `Region`, and `Clipboard` capture across KDE (`spectacle` with `-a`/`-m`/`-f` fallback), GNOME (`gnome-screenshot`/`gdbus`/portal), Hyprland/Sway (`grim` + `slurp`), XFCE, X11, Windows (Win32 GDI / `ms-screenclip:`), and macOS.
+  - **Voice-triggered capture:** Say *"attach screenshot"*, *"capture monitor"*, *"attach clipboard"*, or *"select region"* right inside your voice reply.
+  - **Universal dev files:** Drag-and-drop, file picker, or `Ctrl+V` clipboard paste for screenshots, photos, PDFs, logs, JSON/CSV/SQL/code files, archives, APKs, and more (up to 50 MiB, sanitized filenames, strict `Content-Security-Policy: sandbox` + `X-Content-Type-Options: nosniff` serving, and 7-day auto-prune).
+  - **Automatic CLI download:** `voxloop listen` and `voxloop ask` save reply attachments straight to local disk and return their file paths in JSON/stdout, alongside on-demand `voxloop attachment <id>`.
+- **Sessions tab, per-session voices & rich cards** — Inspect every live routable session, assign distinct voices with **User override > Agent `--voice` > Server default** precedence, and attach repeatable `--link` buttons, one-tap `--choices`, per-message `--speed` (`0.75`–`1.50`), and an editable auto-send countdown.
+- **Redesigned Settings, zoom-scaled windows & live devices** —
+  - **5-category Settings:** `General`, `Mic & Capture`, `Dictionary`, `Voices & Routing`, and `Server & Devices`, with a responsive landscape sidebar (`>= 820px`) and always-visible wrapped tabs in narrow tray popover mode.
+  - **Proportional desktop scaling & resizing:** Interface scale (`Ctrl+` / `Ctrl-`) scales both Tray Popover and Floating window dimensions proportionally, with native GTK/KWin corner resizing on KDE Wayland.
+  - **Live connected devices:** View active clients in real time with automatic stale offline device pruning (5 minutes for idle browser tabs, 4 hours for offline devices).
+- **Cross-platform clients with Active Speaker coordination** —
+  - **Linux (GNOME, KDE Plasma, Hyprland/Sway, XFCE — Wayland & X11):** Native `.deb`, `.rpm`, `.AppImage`, and Arch `PKGBUILD` packages, tray popover & resizable floating window modes, multi-DE screenshot capture, automatic KDE KWin placement rule, bare-key `evdev` Hold-to-Talk (`RightAlt`, `RightCtrl`, `Pause`, `F13`) + `xdg-desktop-portal` fallback.
+  - **Windows 10/11:** Native NSIS installer, `TrayCenter` popover, native single-key Hold-to-Talk via `WH_KEYBOARD_LL` (`RightAlt`, `RightShift`, `RightCtrl`, `F8`, `F13`, `Pause` — no admin needed) plus `Ctrl+Shift+Space`.
+  - **macOS:** Native `.dmg` tray companion (Apple Silicon & Intel).
+  - **Android Companion App & PWA:** Native Kotlin companion app with a draggable `58×58 dp` Floating Push-to-Talk Overlay Bubble (circular Cancel `×` button, location-aware reply text popover, configurable `20–100%` idle opacity), automatic external media/YouTube pause while speaking (`ExternalMediaDetector`), Always-Listening continuous VAD with self-healing recovery, multi-device active-speaker gating, Play-Protect-clean zero-broad-permission screenshots via folder-scoped SAF picker (`ACTION_OPEN_DOCUMENT_TREE`), universal **Share-to-Record** (`*/*` files + browser URLs from Chrome/Firefox) directly into a voice reply, and background `voxloop open <url>` support across Android 15 / HyperOS — plus an installable HTTPS PWA fallback.
+  - **Active Speaker:** Only one claimed device reads messages aloud; Do-Not-Disturb per device.
+- **Harness-agnostic** — Works with **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Hermes**, and any CLI coding agent via standalone `voxloop listen` across any host, with optional local `agent-bus` peer discovery on the server host.
+
+---
+
+## Quickstart (1-Command Setup)
+
+### 1. Server (Linux / macOS)
+
+Installs `voxloop-server`, embedded Svelte 5 PWA, local Parakeet v3 + Kokoro-82M models, a random bearer token (`~/.config/voxloop/server.env`, `chmod 600`), and enables a user `systemd` service on Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/milansimek/voxloop/main/scripts/install.sh | bash -s -- --server
+```
+
+Expose over HTTPS (required for Android PWA & Web Push), for example with Tailscale:
+
+```bash
+tailscale serve --bg http://127.0.0.1:8787
+```
+
+*(Install everything on one workstation — server + desktop + `voxloop` CLI + agent skill — with `--all`.)*
+
+### 2. Linux Desktop (GNOME, KDE Plasma, Hyprland/Sway, XFCE — Wayland & X11)
+
+Supports **Ubuntu / Debian** (`.deb`), **Fedora / openSUSE / RHEL** (`.rpm`), and **Arch Linux & universal Linux** (`.AppImage` or [`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD)).
+
+The 1-command installer picks the right package for your distro (`.deb` → `.rpm` → `.AppImage`), installs `voxloop` + agent `SKILL.md`, configures autostart, checks `input` group membership for Wayland Hold-to-Talk, and applies the KWin popover rule when running KDE Plasma:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/milansimek/voxloop/main/scripts/install.sh | \
+  bash -s -- --desktop --cli --server https://voice.example.ts.net
+```
+
+On **Arch Linux**, you can also build & install a native pacman package (CLI + server + desktop) with:
+
+```bash
+cd packaging/arch && makepkg -si
+```
+
+### 3. Windows 10 / 11
+
+Installs the native VoxLoop desktop app (NSIS) + `voxloop.exe` in `%LOCALAPPDATA%\VoxLoop\bin` (added to user `PATH`) + agent `SKILL.md`:
+
+```powershell
+irm https://raw.githubusercontent.com/milansimek/voxloop/main/scripts/install.ps1 | iex
+```
+
+With pre-configured server URL & token:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/milansimek/voxloop/main/scripts/install.ps1))) `
+  -ServerUrl "https://voice.example.ts.net" -Token "your-token"
+```
+
+### 4. Android Companion App & PWA
+
+**Native Android Companion App** (`android/`):
+- Build and sideload from source (`cd android && ./gradlew assembleRelease`) or install an APK, then point it at your HTTPS server URL in **Settings → Server & Devices**.
+- Supports the draggable `58×58 dp` Floating Push-to-Talk Overlay Bubble (with Cancel `×` button, location-aware reply popover, and `20–100%` idle opacity), Always-Listening continuous VAD with self-healing recovery, automatic external media/YouTube pause while speaking (`ExternalMediaDetector`), multi-device active-speaker gating, Play-Protect-clean folder-scoped SAF screenshots (`ACTION_OPEN_DOCUMENT_TREE`), universal **Share-to-Record** (`*/*` files and Chrome/Firefox URLs), and background `voxloop open <url>` across Android 15 / HyperOS.
+
+**Android PWA (zero-install fallback):**
+1. Open your HTTPS server URL (e.g. `https://voice.example.ts.net`) in Chrome on Android.
+2. Tap **Install app** / **Add to Home Screen**.
+3. Open **Settings → Server & Devices** to enable **Web Push Notifications** and claim **Active Speaker** when wearing earbuds.
+
+### 5. Docker
+
+```bash
+# 1. Download local ONNX speech models into a persistent volume
+docker run --rm -v voxloop-data:/data \
+  ghcr.io/milansimek/voxloop:latest download-models --models all
+
+# 2. Run the server (with embedded Svelte 5 PWA + ffmpeg)
+docker run -d --name voxloop --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 \
+  -v voxloop-data:/data \
+  -e VOXLOOP_TOKEN="replace-with-random-token" \
+  ghcr.io/milansimek/voxloop:latest
+```
+
+### 6. Install with your AI Coding Agent
+
+Copy and paste this prompt into Claude Code, Codex, Antigravity, OpenCode, or Hermes:
+
+```text
+Install and configure VoxLoop (https://voxloop.sh | https://github.com/milansimek/voxloop) on this machine:
+1. Run `curl -fsSL https://raw.githubusercontent.com/milansimek/voxloop/main/scripts/install.sh | bash -s -- --all` (or `--cli --server https://voice.example.ts.net --token <TOKEN>` if the server already runs elsewhere).
+2. Verify `voxloop whoami` and `voxloop voices` succeed, and confirm `~/.agents/skills/voxloop/SKILL.md` is installed.
+3. Send me a test spoken message with `voxloop notify "VoxLoop is connected and ready."` and arm `voxloop listen --timeout 12h --json` in the background.
+```
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Agents["Coding Agents (Any Host)"]
+    A1["Claude Code / Codex / Antigravity\nOpenCode / Hermes"] -->|voxloop ask / notify / listen| V["voxloop CLI"]
+  end
+
+  subgraph Server["voxloop-server (Single Rust Binary)"]
+    API["Axum HTTP + SSE\n+ Static Svelte 5 PWA"]
+    DB[("SQLite WAL\nMessages & Sessions")]
+    TTS["TTS Engine\nKokoro-82M / Chirp 3: HD / Qwen3-TTS /\nOpenAI / Fish / Deepgram / 11Labs"]
+    STT["Parakeet TDT 0.6B v3\nINT8 ONNX STT + ffmpeg"]
+    ROUTE["Smart Dispatch Router\nFuzzy + Optional Stage-2 LLM"]
+    PUSH["Web Push\nRFC 8291 / 8292"]
+    API <--> DB
+    API --> TTS
+    API --> STT
+    API --> ROUTE
+    API --> PUSH
+  end
+
+  subgraph Clients["Human Clients (Active Speaker Coordinated)"]
+    LIN["Linux (GNOME / KDE / Hyprland / XFCE)\nTauri v2 Tray App + Screenshots"]
+    WIN["Windows 10/11 & macOS\nTauri v2 Tray App + Screenshots"]
+    AND["Android Companion App / PWA\nFloating Bubble + VAD + Share"]
+  end
+
+  V <-->|HTTP + Long-Poll| API
+  API <-->|SSE + Audio + PTT + Files| LIN
+  API <-->|SSE + Audio + PTT + Files| WIN
+  API <-->|SSE + Audio + PTT + Files| AND
+  PUSH -.->|Wake Notification| AND
+```
+
+| Path | Responsibility |
+|---|---|
+| `crates/core` | Shared protocol types, SSE `StreamEvent` schema, duration parser, voice presets |
+| `crates/server` | HTTP/SSE API, SQLite WAL store, Parakeet STT, Kokoro + cloud/OpenAI-compat TTS, smart router, 50 MiB sandboxed attachments, live device tracking, Web Push |
+| `crates/voxloop` | Static agent CLI (`ask`, `notify`, `listen`, `done`, `open`, `attachment`, `sessions`, `voices`, `whoami`, `config`) |
+| `crates/desktop` | Tauri v2 native tray app (`desktop-core` pure-Rust logic + `src-tauri` Linux/Windows/macOS shell, zoom-scaled windows, multi-DE screenshot capture) |
+| `android/` | Native Android Kotlin companion app (floating PTT bubble, continuous VAD, `ExternalMediaDetector`, SAF screenshots, Share-to-Record, background `open`, WebView settings bridge) |
+| `web/` | Svelte 5 + TypeScript + Vite PWA & desktop/mobile UI (5-category responsive Settings, attachment paste/drop/chips, live connected devices) |
+| `skill/SKILL.md` | Agent skill teaching spoken-style phrasing, background `voxloop listen`, attachment handling, and link/choice etiquette |
+
+---
+
+## `voxloop` CLI Cheat Sheet
+
+`voxloop` automatically detects your agent harness, git project, host, and session title.
+
+```bash
+# Configure server URL and optional bearer token (stored 0600 in ~/.config/voxloop/config.json)
+voxloop config set --server https://voice.example.ts.net --token <token>
+voxloop config show
+
+# Ask a short spoken question and wait for voice, choice, or text reply
+voxloop ask "Staging deploy passed all checks. Release to production now or wait?" \
+  --choices "Release now,Wait" \
+  --link "Release plan=https://example.com/releases/42" \
+  --wait --timeout 12h
+
+# Fire-and-forget voice notification with clickable links and custom voice/speed
+voxloop notify --voice us_deep_male --speed 1.15 \
+  "Billing API build finished with zero warnings." \
+  --link "Build log=https://example.com/builds/42"
+
+# Close an open prompt if the user replied in chat first
+voxloop done msg-01J...
+
+# Stand by for human-initiated voice instructions (works standalone on any host)
+# Automatically downloads any attached screenshots/files and returns their local paths
+voxloop listen --timeout 12h --json
+
+# Open a URL directly in the browser on the active or targeted device (including Android 15 / HyperOS)
+voxloop open https://example.com/pr/42 --device active
+
+# Download a specific attachment by ID (prints its local file path)
+voxloop attachment att-01J... --out ./screenshot.png
+
+# Inspect live routable sessions, voice presets, open prompts, and detected identity
+voxloop sessions
+voxloop voices
+voxloop list
+voxloop whoami
+```
+
+> **Attachments in CLI replies:** When a reply includes screenshots or dev files (up to 50 MiB), `voxloop ask --wait` and `voxloop listen` automatically download them to the local attachments cache and include their local disk paths in JSON/stdout. Server copies auto-prune after 7 days.
+
+**Exit codes:** `0` replied / success · `1` error or dismissed · `4` timeout (`--wait` or `listen`).
+
+---
+
+## Server Environment Variables
+
+All flags can be passed either via CLI (`voxloop-server serve --help`) or environment variables (e.g. `~/.config/voxloop/server.env`):
+
+| Variable | Default | Description |
+|---|---|---|
+| `VOXLOOP_BIND` | `127.0.0.1:8787` | HTTP listen address (`0.0.0.0:8787` in Docker) |
+| `VOXLOOP_DATA_DIR` | `~/.local/share/voxloop` | Persistent directory for SQLite DB, audio cache, and ONNX models |
+| `VOXLOOP_WEB_DIR` | `./web/dist` (if present) | Built static Svelte 5 PWA directory |
+| `VOXLOOP_TOKEN` | *(unset)* | Optional Bearer write token protecting agent CLI write endpoints |
+| `VOXLOOP_VAPID_SUBJECT` | `mailto:voxloop@example.com` | Contact URI for Web Push VAPID JWTs |
+| `VOXLOOP_DEFAULT_PREVIEW_SECS` | `5` | Default editable countdown seconds after STT before auto-send |
+| `TTS_PROVIDER` | `local_kokoro` | `local_kokoro`, `google_chirp`, `openai_compat`, `fish_audio`, `deepgram`, `elevenlabs`, or `none` |
+| `TTS_DEFAULT_VOICE` | *(auto per peer)* | Override deterministic per-peer voice assignment |
+| `TTS_INTRO_VOICE` | `bf_emma` | Announcer voice for `"New message from <session>."` (`none` disables) |
+| `TTS_LEAD_IN_MS` | `500` | Silent lead-in (ms) prepended to wake Bluetooth audio (`0` disables) |
+| `GOOGLE_TTS_API_KEY` / `GOOGLE_TTS_ACCESS_TOKEN` / `GOOGLE_TTS_VOICE` / `GOOGLE_TTS_QUOTA_PROJECT` / `GOOGLE_TTS_LANGUAGE_CODE` / `GOOGLE_TTS_LOCALES` | `en-GB-Chirp3-HD-Charon` · `en-GB,en-AU,en-US,nl-NL` | Used standalone with `TTS_PROVIDER=google_chirp` **or** alongside any local/other provider — dynamically discovers all 30 Google Chirp 3: HD speakers via `GET /v1/voices` (cached 6h, with a full 30-speaker fallback) across `GOOGLE_TTS_LOCALES` (`4 × 30 = 120` UK/AU/US/NL voices by default, or `*`/`all` for every locale) and merges them alongside your local voices |
+| `TTS_BASE_URL` / `TTS_API_KEY` / `TTS_MODEL` / `TTS_VOICE` | — | Used when `TTS_PROVIDER=openai_compat` (works with local Qwen3-TTS server, Kokoro-FastAPI, OpenAI) |
+| `FISH_API_KEY` / `FISH_MODEL` / `FISH_VOICE_ID` | `s3-pro` | Used when `TTS_PROVIDER=fish_audio` |
+| `DEEPGRAM_API_KEY` / `DEEPGRAM_MODEL` | `aura-2-thalia-en` | Used when `TTS_PROVIDER=deepgram` |
+| `ELEVENLABS_API_KEY` / `ELEVENLABS_MODEL` / `ELEVENLABS_VOICE_ID` | `eleven_flash_v2_5` | Used when `TTS_PROVIDER=elevenlabs` |
+| `DISPATCH_LLM_URL` | *(unset)* | Optional OpenAI-compatible base URL (e.g. Ollama/vLLM/OpenAI) for Stage-2 smart routing |
+| `DISPATCH_LLM_MODEL` | *(unset)* | Model name for Stage-2 dispatch LLM routing |
+| `DISPATCH_LLM_API_KEY` | *(unset)* | Optional Bearer API key for Stage-2 dispatch LLM |
+| `DISPATCH_LLM_TIMEOUT_MS` | `1500` | Timeout in milliseconds for Stage-2 LLM routing fallback |
+
+---
+
+## Wayland & Troubleshooting FAQ
+
+- **Hold-to-Talk on Linux Wayland (`evdev` vs `xdg-desktop-portal`):**
+  - Default `evdev` supports bare single keys (`RightAlt`, `RightCtrl`, `Pause`, `F13`) and requires your user to be in the `input` group (`sudo usermod -aG input "$USER"`) — works identically across Ubuntu, Fedora, openSUSE, and Arch.
+  - **Zero-reboot start:** Run `sg input -c "voxloop-desktop >/dev/null 2>&1 &"` right after adding yourself to `input` — or switch the Push-to-Talk backend to **`xdg-desktop-portal`** in VoxLoop Settings, which works immediately without logging out.
+- **Desktop environment notes (GNOME / KDE Plasma / Hyprland / Sway / XFCE):**
+  - **GNOME:** Enable the *AppIndicator and KStatusNotifierItem Support* extension for the tray icon (preinstalled on Ubuntu; `gnome-shell-extension-appindicator` on Fedora/Arch). Screenshots automatically use `gnome-screenshot`, `gdbus`, or GNOME's `xdg-desktop-portal`.
+  - **KDE Plasma 6:** `scripts/install.sh` automatically applies the KWin bottom-right popover rule and reloads KWin (`qdbus6`/`qdbus`). Screenshots use `spectacle` with `-a`/`-m`/`-f` fallback. Switch monitors, resize natively via GTK/KWin window corners on Wayland, scale the interface (`Ctrl+` / `Ctrl-`, proportionally scaling both Tray Popover and Floating windows), or toggle **Floating Window** mode live from **Settings** — or re-anchor via `./scripts/install-linux-desktop.sh --apply-kwin-rule --monitor DP-2`.
+  - **Hyprland / Sway / wlroots:** Install `grim`, `slurp`, and `wl-clipboard` for native Wayland screenshots (active-window capture uses `hyprctl`/`swaymsg` automatically).
+  - **XFCE / X11:** Native screenshot capture falls back cleanly to XFCE / X11 utilities.
+- **Voice transcription fails on Linux server:**
+  - Ensure `ffmpeg` is installed (`sudo apt install -y ffmpeg` / `brew install ffmpeg`) — the server pipes uploaded WebM/WAV audio through `ffmpeg` into 16 kHz mono PCM for Parakeet.
+- **Android Web Push / microphone blocked:**
+  - Browsers require a secure HTTPS origin (or `localhost`) for `getUserMedia` and PushManager. Use `tailscale serve`, Caddy, or Nginx with TLS in front of `127.0.0.1:8787`.
+- **Bluetooth earbuds clip the beginning of spoken messages:**
+  - Increase **Bluetooth Wake** in Settings (or `TTS_LEAD_IN_MS=500` on the server) to prepend a short silent wake buffer before playback.
+
+---
+
+## Building from Source & Verification
+
+```bash
+# 1. Build web PWA + Rust server & CLI
+npm --prefix web ci
+npm --prefix web run check && npm --prefix web run build
+cargo build --release --workspace
+
+# 2. Run test suites
+cargo test --workspace
+cargo test --manifest-path crates/desktop/desktop-core/Cargo.toml
+
+# 3. Build native desktop tray bundle (see crates/desktop/README.md for OS deps)
+cd crates/desktop && cargo tauri build
+
+# 4. Build native Android companion APK
+cd android && ./gradlew assembleRelease
+```
+
+## License
+
+[MIT](LICENSE)

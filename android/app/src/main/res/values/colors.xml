@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matte Carbon Hardware Synth surfaces -->
+    <color name="vi_ground">#0E0E11</color>
+    <color name="vi_surface">#16161B</color>
+    <color name="vi_well">#1E1E24</color>
+    <color name="vi_well_hover">#26262E</color>
+
+    <!-- Studio ink hierarchy -->
+    <color name="vi_ink">#F5F5F7</color>
+    <color name="vi_muted">#A1A1AA</color>
+    <color name="vi_faint">#71717A</color>
+
+    <!-- Uniform 1dp hardware borders -->
+    <color name="vi_border">#2A2A33</color>
+    <color name="vi_border_strong">#3A3A46</color>
+
+    <!-- Signal Coral-Orange primary & Warm Amber secondary -->
+    <color name="vi_signal">#FF6B35</color>
+    <color name="vi_signal_deep">#EA580C</color>
+    <color name="vi_signal_soft">#2BFF6B35</color>
+    <color name="vi_amber">#F59E0B</color>
+    <color name="vi_amber_soft">#2BF59E0B</color>
+
+    <!-- Semantic status indicators -->
+    <color name="vi_tx">#EF4444</color>
+    <color name="vi_tx_soft">#2EEF4444</color>
+    <color name="vi_ok">#22C55E</color>
+    <color name="vi_ok_soft">#2922C55E</color>
+    <color name="vi_ok_border">#5922C55E</color>
+    <color name="vi_warn">#F59E0B</color>
+    <color name="vi_warn_soft">#29F59E0B</color>
+    <color name="vi_warn_border">#59F59E0B</color>
+</resources>

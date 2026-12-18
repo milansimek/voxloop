@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VoxLoop</string>
+    <string name="channel_live_name">VoxLoop Live Voice</string>
+    <string name="channel_live_desc">Persistent connection for hands-free voice listening and background agent speech.</string>
+    <string name="channel_alerts_name">VoxLoop Remote Links</string>
+    <string name="channel_alerts_desc">One-tap link notifications when remote browser open cannot launch automatically.</string>
+    <string name="action_mute">Mute</string>
+    <string name="action_listen">Listen</string>
+    <string name="action_hide_bubble">Hide Bubble</string>
+    <string name="action_show_bubble">Show Bubble</string>
+    <string name="action_stop_service">Stop</string>
+    <string name="settings_title">VoxLoop Settings</string>
+    <string name="setup_title">Connect to VoxLoop</string>
+    <string name="setup_subtitle">Enter your VoxLoop server URL to start persistent hands-free listening and background agent playback.</string>
+    <string name="server_url_hint">https://voxloop.example.com</string>
+    <string name="token_hint">Bearer token (optional)</string>
+    <string name="connect_and_start">Connect &amp; Start</string>
+    <string name="save_settings">Save &amp; Apply</string>
+    <string name="perm_granted">Granted</string>
+    <string name="perm_needed">Needed</string>
+    <string name="perm_optional">Optional</string>
+    <string name="recent_screenshots_label">Screenshots folder (1-tap &amp; voice)</string>
+    <string name="recent_screenshots_desc">Choose only your Screenshots folder (e.g. DCIM/Screenshots or Pictures/Screenshots) — VoxLoop never accesses other photos.</string>
+    <string name="floating_bubble_title">Floating PTT bubble</string>
+    <string name="floating_bubble_subtitle">Tap to talk · Drag to move (uses Display over other apps)</string>
+    <string name="floating_bubble_toggle_desc">Toggle floating Push-to-Talk bubble</string>
+    <string name="bubble_reply_popover_title">Bubble reply text popover</string>
+    <string name="bubble_reply_popover_subtitle">Show incoming agent message text next to the floating bubble</string>
+    <string name="pause_during_media_title">Pause during video / media</string>
+    <string name="pause_during_media_subtitle">Hold agent voice playback while another app plays video or audio</string>
+</resources>

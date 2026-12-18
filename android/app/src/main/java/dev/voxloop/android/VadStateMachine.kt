@@ -1,0 +1,216 @@
+package dev.voxloop.android
+
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+enum class VadPhase {
+    IDLE,
+    LISTENING,
+    SPEAKING,
+    ECHO_GATED,
+}
+
+data class VadFrameResult(
+    val phase: VadPhase,
+    val micLevel: Float,
+    val completedUtterancePcm: ShortArray? = null,
+)
+
+/**
+ * Pure Kotlin continuous Voice Activity Detection state machine operating on 20 ms
+ * frames of 16 kHz mono 16-bit PCM audio.
+ *
+ * Features:
+ * - 400 ms circular pre-roll buffer so initial consonants are never clipped.
+ * - Adaptive ambient noise floor + configurable sensitivity threshold.
+ * - 180 ms speech-onset confirmation to reject brief taps, clicks, or bumps.
+ * - Configurable trailing silence timeout (default 3000 ms) + 45 s max utterance cap.
+ * - Self-playback echo gate (active during TTS playback + 450 ms post-playback cooldown).
+ */
+class VadStateMachine(
+    @Volatile var silenceTimeoutMs: Long = VoxLoopPrefs.DEFAULT_SILENCE_TIMEOUT_MS,
+    @Volatile var sensitivity: VadSensitivity = VadSensitivity.MEDIUM,
+) {
+    private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAME_COUNT + 2)
+    private val onsetFrames = ArrayList<ShortArray>(ONSET_CONFIRM_FRAMES + 2)
+    private val utteranceFrames = ArrayList<ShortArray>(256)
+
+    private var noiseFloorRms = INITIAL_NOISE_FLOOR
+    private var speaking = false
+    private var onsetConsecutiveActive = 0
+    private var trailingSilenceMs = 0L
+    private var utteranceDurationMs = 0L
+
+    @Volatile private var ttsPlaying = false
+    @Volatile private var ttsEndedAtMs = 0L
+
+    fun setTtsPlaying(playing: Boolean, nowMs: Long) {
+        if (playing) {
+            ttsPlaying = true
+        } else if (ttsPlaying) {
+            ttsPlaying = false
+            ttsEndedAtMs = nowMs
+        }
+    }
+
+    fun isEchoGated(nowMs: Long): Boolean {
+        if (ttsPlaying) return true
+        return ttsEndedAtMs > 0L && (nowMs - ttsEndedAtMs) < TTS_ECHO_COOLDOWN_MS
+    }
+
+    fun reset() {
+        preRollFrames.clear()
+        onsetFrames.clear()
+        utteranceFrames.clear()
+        speaking = false
+        onsetConsecutiveActive = 0
+        trailingSilenceMs = 0L
+        utteranceDurationMs = 0L
+    }
+
+    fun processFrame(frame: ShortArray, nowMs: Long): VadFrameResult {
+        if (isEchoGated(nowMs)) {
+            if (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty()) {
+                reset()
+            }
+            return VadFrameResult(phase = VadPhase.ECHO_GATED, micLevel = 0f)
+        }
+
+        val rms = computeRms(frame)
+        val sens = sensitivity
+        val onsetThreshold = max(sens.minRms, noiseFloorRms * sens.noiseMultiplier)
+        val sustainThreshold = onsetThreshold * SUSTAIN_HYSTERESIS_RATIO
+        val normalizedLevel = normalizeMicLevel(rms, onsetThreshold)
+        val frameCopy = frame.copyOf()
+
+        if (!speaking) {
+            val isSpeechEnergy = rms >= onsetThreshold
+            if (isSpeechEnergy) {
+                onsetConsecutiveActive += 1
+                onsetFrames.add(frameCopy)
+
+                if (onsetConsecutiveActive >= ONSET_CONFIRM_FRAMES) {
+                    // Speech confirmed: stitch pre-roll + onset frames into active utterance.
+                    speaking = true
+                    trailingSilenceMs = 0L
+                    utteranceFrames.clear()
+                    for (pre in preRollFrames) {
+                        utteranceFrames.add(pre)
+                    }
+                    preRollFrames.clear()
+                    utteranceFrames.addAll(onsetFrames)
+                    onsetFrames.clear()
+                    onsetConsecutiveActive = 0
+                    utteranceDurationMs = utteranceFrames.size * FRAME_DURATION_MS
+                    return VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
+                }
+            } else {
+                // Brief click/tap failed onset confirmation — fold frames into pre-roll & update noise floor.
+                if (onsetFrames.isNotEmpty()) {
+                    for (stale in onsetFrames) {
+                        pushPreRoll(stale)
+                    }
+                    onsetFrames.clear()
+                    onsetConsecutiveActive = 0
+                }
+                pushPreRoll(frameCopy)
+                updateNoiseFloor(rms)
+            }
+            return VadFrameResult(phase = VadPhase.LISTENING, micLevel = normalizedLevel)
+        }
+
+        // Currently capturing active speech.
+        utteranceFrames.add(frameCopy)
+        utteranceDurationMs += FRAME_DURATION_MS
+
+        if (rms >= sustainThreshold) {
+            trailingSilenceMs = 0L
+        } else {
+            trailingSilenceMs += FRAME_DURATION_MS
+        }
+
+        val hitSilenceEnd = trailingSilenceMs >= silenceTimeoutMs
+        val hitMaxDuration = utteranceDurationMs >= MAX_UTTERANCE_MS
+
+        if (hitSilenceEnd || hitMaxDuration) {
+            val completed = finalizeUtterance(trimTrailingSilence = hitSilenceEnd)
+            reset()
+            return VadFrameResult(
+                phase = VadPhase.LISTENING,
+                micLevel = normalizedLevel,
+                completedUtterancePcm = completed,
+            )
+        }
+
+        return VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
+    }
+
+    private fun pushPreRoll(frame: ShortArray) {
+        if (preRollFrames.size >= PRE_ROLL_FRAME_COUNT) {
+            preRollFrames.removeFirst()
+        }
+        preRollFrames.addLast(frame)
+    }
+
+    private fun updateNoiseFloor(rms: Float) {
+        val alpha = if (rms < noiseFloorRms) NOISE_ALPHA_DOWN else NOISE_ALPHA_UP
+        val next = noiseFloorRms + alpha * (rms - noiseFloorRms)
+        noiseFloorRms = next.coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+    }
+
+    private fun finalizeUtterance(trimTrailingSilence: Boolean): ShortArray {
+        var keepFrames = utteranceFrames.size
+        if (trimTrailingSilence && trailingSilenceMs > TAIL_KEEP_MS) {
+            val excessFrames = ((trailingSilenceMs - TAIL_KEEP_MS) / FRAME_DURATION_MS).toInt()
+            keepFrames = max(ONSET_CONFIRM_FRAMES, utteranceFrames.size - excessFrames)
+        }
+        var totalSamples = 0
+        for (i in 0 until keepFrames) {
+            totalSamples += utteranceFrames[i].size
+        }
+        val out = ShortArray(totalSamples)
+        var offset = 0
+        for (i in 0 until keepFrames) {
+            val chunk = utteranceFrames[i]
+            chunk.copyInto(out, offset)
+            offset += chunk.size
+        }
+        return out
+    }
+
+    companion object {
+        const val SAMPLE_RATE_HZ = 16_000
+        const val FRAME_DURATION_MS = 20L
+        const val FRAME_SAMPLES = 320 // 20 ms @ 16 kHz
+        const val PRE_ROLL_MS = 400L
+        const val PRE_ROLL_FRAME_COUNT = (PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 20 frames
+        const val SPEECH_ONSET_MS = 180L
+        const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 9 frames
+        const val MAX_UTTERANCE_MS = 45_000L
+        const val TTS_ECHO_COOLDOWN_MS = 450L
+
+        private const val TAIL_KEEP_MS = 240L
+        private const val SUSTAIN_HYSTERESIS_RATIO = 0.72f
+        private const val INITIAL_NOISE_FLOOR = 0.006f
+        private const val MIN_NOISE_FLOOR = 0.002f
+        private const val MAX_NOISE_FLOOR = 0.060f
+        private const val NOISE_ALPHA_UP = 0.03f
+        private const val NOISE_ALPHA_DOWN = 0.12f
+
+        fun computeRms(frame: ShortArray): Float {
+            if (frame.isEmpty()) return 0f
+            var sumSq = 0.0
+            for (sample in frame) {
+                val normalized = sample / 32768.0
+                sumSq += normalized * normalized
+            }
+            return sqrt(sumSq / frame.size).toFloat()
+        }
+
+        private fun normalizeMicLevel(rms: Float, threshold: Float): Float {
+            val ceiling = max(threshold * 4.5f, 0.18f)
+            return min(1f, max(0f, rms / ceiling))
+        }
+    }
+}

@@ -1,0 +1,231 @@
+package dev.voxloop.android
+
+import android.content.SharedPreferences
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.security.SecureRandom
+
+class VoxLoopPrefsTest {
+
+    @Test
+    fun safeHttpUrlAcceptsValidHttpAndHttps() {
+        assertTrue(UrlValidator.isSafeHttpUrl("https://voxloop.example.com"))
+        assertTrue(UrlValidator.isSafeHttpUrl("http://192.168.1.25:8787/dashboard?tab=live#top"))
+        assertTrue(UrlValidator.isSafeHttpUrl("HTTPS://EXAMPLE.ORG/path/to/page"))
+        assertTrue(UrlValidator.isSafeHttpUrl("http://[::1]:8080/health"))
+    }
+
+    @Test
+    fun safeHttpUrlRejectsUnsafeSchemesAndMalformedInputs() {
+        assertFalse(UrlValidator.isSafeHttpUrl(null))
+        assertFalse(UrlValidator.isSafeHttpUrl(""))
+        assertFalse(UrlValidator.isSafeHttpUrl("   "))
+        assertFalse(UrlValidator.isSafeHttpUrl("file:///etc/passwd"))
+        assertFalse(UrlValidator.isSafeHttpUrl("javascript:alert(1)"))
+        assertFalse(UrlValidator.isSafeHttpUrl("intent://scan/#Intent;scheme=zxing;end"))
+        assertFalse(UrlValidator.isSafeHttpUrl("data:text/html,<script>alert(1)</script>"))
+        assertFalse(UrlValidator.isSafeHttpUrl("tel:+1234567890"))
+        assertFalse(UrlValidator.isSafeHttpUrl("content://media/external/file/1"))
+        assertFalse(UrlValidator.isSafeHttpUrl("https://"))
+        assertFalse(UrlValidator.isSafeHttpUrl("https:///missing-host"))
+        assertFalse(UrlValidator.isSafeHttpUrl("https://example.com/has space"))
+        assertFalse(UrlValidator.isSafeHttpUrl("https://example.com/\nnewline"))
+    }
+
+    @Test
+    fun normalizeServerUrlAddsHttpsAndStripsTrailingSlash() {
+        assertEquals("https://voice.example.com", UrlValidator.normalizeServerUrl("voice.example.com/"))
+        assertEquals("http://10.0.0.5:8080", UrlValidator.normalizeServerUrl("  http://10.0.0.5:8080///  "))
+        assertEquals("", UrlValidator.normalizeServerUrl("javascript:alert(1)"))
+        assertEquals("", UrlValidator.normalizeServerUrl("   "))
+    }
+
+    @Test
+    fun deviceIdGeneratorFollowsAndroidEightHexFormat() {
+        val id = VoxLoopPrefs.generateDeviceId(SecureRandom())
+        assertTrue("Unexpected device id format: $id", Regex("^android-[0-9a-f]{8}$").matches(id))
+    }
+
+    @Test
+    fun normalizeSilenceTimeoutMapsOlderValuesAndClampsOutOfRange() {
+        assertEquals(1500L, VoxLoopPrefs.normalizeSilenceTimeoutMs(1500L))
+        assertEquals(2000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(2000L))
+        assertEquals(2500L, VoxLoopPrefs.normalizeSilenceTimeoutMs(2500L))
+        assertEquals(3000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(3000L))
+        assertEquals(4000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(4000L))
+        assertEquals(5000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(5000L))
+
+        // Out-of-range and intermediate values normalize cleanly without cutting pauses short.
+        assertEquals(1500L, VoxLoopPrefs.normalizeSilenceTimeoutMs(1000L))
+        assertEquals(2000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(1750L))
+        assertEquals(2500L, VoxLoopPrefs.normalizeSilenceTimeoutMs(2250L))
+        assertEquals(3000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(2750L))
+        assertEquals(4000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(3500L))
+        assertEquals(5000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(7500L))
+        assertEquals(3000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(0L))
+        assertEquals(3000L, VoxLoopPrefs.normalizeSilenceTimeoutMs(-500L))
+    }
+
+    @Test
+    fun recentUrlDeduperBlocksDuplicatesWithinFiveSecondsAndAllowsAfter() {
+        val deduper = RecentUrlDeduper(windowMs = 5_000L)
+        assertTrue(deduper.shouldAccept("open-01", nowMs = 1_000L))
+        assertFalse(deduper.shouldAccept("open-01", nowMs = 3_500L))
+        assertFalse(deduper.shouldAccept("open-01", nowMs = 5_999L))
+        assertTrue(deduper.shouldAccept("open-01", nowMs = 6_000L))
+        assertTrue(deduper.shouldAccept("open-02", nowMs = 6_100L))
+    }
+
+    @Test
+    fun floatingBubbleEnabledAndCoordinatesPersistAcrossRestarts() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertTrue(firstSession.floatingBubbleEnabled)
+        assertFalse(firstSession.hasSavedBubblePosition())
+        assertTrue(firstSession.bubbleSnapRight)
+
+        firstSession.floatingBubbleEnabled = false
+        firstSession.saveBubblePosition(x = 24, y = 740, snapRight = false)
+
+        // Fresh VoxLoopPrefs reading same backing store simulates process restart
+        val secondSession = VoxLoopPrefs(backing)
+        assertFalse(secondSession.floatingBubbleEnabled)
+        assertTrue(secondSession.hasSavedBubblePosition())
+        assertEquals(24, secondSession.bubbleX)
+        assertEquals(740, secondSession.bubbleY)
+        assertFalse(secondSession.bubbleSnapRight)
+
+        secondSession.floatingBubbleEnabled = true
+        secondSession.saveBubblePosition(x = 890, y = 1120, snapRight = true)
+
+        val thirdSession = VoxLoopPrefs(backing)
+        assertTrue(thirdSession.floatingBubbleEnabled)
+        assertEquals(890, thirdSession.bubbleX)
+        assertEquals(1120, thirdSession.bubbleY)
+        assertTrue(thirdSession.bubbleSnapRight)
+    }
+
+    @Test
+    fun popoverMediaPauseAnd1500msSilencePersistAcrossRestarts() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertTrue(firstSession.bubbleReplyPopoverEnabled)
+        assertTrue(firstSession.pauseDuringMediaPlayback)
+        assertEquals(3000L, firstSession.silenceTimeoutMs)
+
+        firstSession.bubbleReplyPopoverEnabled = false
+        firstSession.pauseDuringMediaPlayback = false
+        firstSession.silenceTimeoutMs = 1500L
+
+        val secondSession = VoxLoopPrefs(backing)
+        assertFalse(secondSession.bubbleReplyPopoverEnabled)
+        assertFalse(secondSession.pauseDuringMediaPlayback)
+        assertEquals(1500L, secondSession.silenceTimeoutMs)
+
+        secondSession.bubbleReplyPopoverEnabled = true
+        secondSession.pauseDuringMediaPlayback = true
+
+        val thirdSession = VoxLoopPrefs(backing)
+        assertTrue(thirdSession.bubbleReplyPopoverEnabled)
+        assertTrue(thirdSession.pauseDuringMediaPlayback)
+        assertEquals(1500L, thirdSession.silenceTimeoutMs)
+    }
+
+    @Test
+    fun floatingBubbleOpacityDefaultsTo85Clamps20To100AndPersists() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertEquals(85, firstSession.floatingBubbleOpacity)
+
+        firstSession.floatingBubbleOpacity = 5
+        assertEquals(20, firstSession.floatingBubbleOpacity)
+
+        firstSession.floatingBubbleOpacity = 150
+        assertEquals(100, firstSession.floatingBubbleOpacity)
+
+        firstSession.floatingBubbleOpacity = 42
+        val secondSession = VoxLoopPrefs(backing)
+        assertEquals(42, secondSession.floatingBubbleOpacity)
+    }
+
+    @Test
+    fun screenshotFolderUriDefaultsEmptyTrimsAndPersistsAcrossRestarts() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertEquals("", firstSession.screenshotFolderUri)
+
+        val treeUri = "content://com.android.externalstorage.documents/tree/primary%3ADCIM%2FScreenshots"
+        firstSession.screenshotFolderUri = "  $treeUri  "
+        assertEquals(treeUri, firstSession.screenshotFolderUri)
+
+        val secondSession = VoxLoopPrefs(backing)
+        assertEquals(treeUri, secondSession.screenshotFolderUri)
+
+        secondSession.screenshotFolderUri = ""
+        val thirdSession = VoxLoopPrefs(backing)
+        assertEquals("", thirdSession.screenshotFolderUri)
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = HashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = (data[key] as? String) ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? MutableSet<String>) ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (data[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = REMOVED
+            }
+            override fun clear(): SharedPreferences.Editor = apply { clearAll = true }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                for ((k, v) in pending) {
+                    if (v === REMOVED) data.remove(k) else data[k] = v
+                }
+            }
+        }
+
+        private object REMOVED
+    }
+}

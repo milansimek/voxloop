@@ -1,0 +1,89 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "VoxLoop",
+  "version": "0.3.18",
+  "identifier": "dev.voxloop.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../../web run dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "npm --prefix ../../web run build",
+    "frontendDist": "../../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "VoxLoop",
+        "width": 378,
+        "height": 560,
+        "decorations": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "resizable": true,
+        "visible": false,
+        "shadow": true,
+        "transparent": false
+      },
+      {
+        "label": "recording-hud",
+        "title": "VoxLoop HUD — Pill",
+        "url": "index.html?overlay=1",
+        "width": 244,
+        "height": 44,
+        "decorations": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "visible": false,
+        "shadow": false,
+        "transparent": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "homepage": "https://voxloop.sh",
+    "license": "MIT",
+    "category": "Utility",
+    "shortDescription": "VoxLoop system tray companion for coding agents",
+    "longDescription": "Native system tray companion for VoxLoop with global Push-to-Talk, unread badge icons, and multi-desktop Linux support.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/bin/voxloop-launch": "../packaging/voxloop-launch"
+        },
+        "desktopTemplate": "../packaging/voxloop.desktop.hbs"
+      },
+      "rpm": {
+        "files": {
+          "/usr/bin/voxloop-launch": "../packaging/voxloop-launch"
+        },
+        "desktopTemplate": "../packaging/voxloop.desktop.hbs",
+        "depends": [
+          "libgtk-3.so.0()(64bit)",
+          "libwebkit2gtk-4.1.so.0()(64bit)",
+          "libasound.so.2()(64bit)"
+        ]
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "10.15",
+      "infoPlist": "Info.plist"
+    }
+  }
+}

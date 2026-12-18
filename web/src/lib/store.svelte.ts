@@ -1,0 +1,3095 @@
+import {
+  ApiError,
+  apiUrl,
+  arrayBufferToBase64Url,
+  claimActiveSpeaker,
+  clearSpeakerProfile,
+  dismissMessage,
+  enrollSpeakerSample,
+  fetchConfig,
+  fetchDictionary,
+  fetchDispatchConfig,
+  fetchSessions,
+  fetchSpeakerStatus,
+  fetchVoicesCatalog,
+  markAllMessagesRead,
+  matchDispatchTarget,
+  normalizeBaseUrl,
+  registerDevice,
+  sendDispatch,
+  sendReply,
+  setDeviceDnd,
+  subscribeWebPush,
+  transcribeAudio,
+  updateDictionary,
+  updateDispatchConfig,
+  updateSpeakerSettings,
+  updateVoiceConfig,
+  uploadAttachment,
+  urlBase64ToUint8Array,
+  verifySpeakerSample,
+} from './api';
+import {
+  detectDesktopScreenshotCommand,
+  screenshotModeLabel,
+} from './screenshotTrigger';
+import {
+  base64ToBlob,
+  captureDesktopScreenshot,
+  configureTauriPttShortcut,
+  defaultDeviceLabel,
+  detectPlatform,
+  fetchTauriPopoverMonitor,
+  fetchTauriPopoverSize,
+  fetchTauriPttStatus,
+  fetchTauriWindowMode,
+  hideRecordingOverlay,
+  isNativeAndroidShell,
+  isSafeExternalUrl,
+  isTauri,
+  listTauriMonitors,
+  openExternalUrl,
+  setTauriPopoverMonitor,
+  setTauriPopoverSize,
+  setTauriRecordingIndicator,
+  syncTauriPttConfig,
+  syncTauriUnreadCount,
+  syncTauriWindowMode,
+  type TauriPttStatus,
+} from './tauri';
+import {
+  BLUETOOTH_WAKE_OPTIONS,
+  DEFAULT_BLUETOOTH_WAKE_MS,
+  DEFAULT_HANDS_FREE_SENSITIVITY,
+  DEFAULT_HANDS_FREE_SILENCE_MS,
+  DEFAULT_PAUSE_PRESET,
+  DEFAULT_PLAYBACK_RATE,
+  DEFAULT_PREVIEW_SECS,
+  DEFAULT_VOICE_PROVIDER_PREFERENCE,
+  DEFAULT_VOLUME,
+  HANDS_FREE_SENSITIVITY_OPTIONS,
+  HANDS_FREE_SILENCE_OPTIONS,
+  MAX_ATTACHMENT_BYTES,
+  MAX_PENDING_ATTACHMENTS,
+  MAX_TTS_SPEED,
+  MIN_TTS_SPEED,
+  PAUSE_PRESETS,
+  PLAYBACK_RATES,
+  STICKY_TARGET_TTL_MS,
+  VOICE_PROVIDER_PREFERENCES,
+  VOICE_SPEED_STEPS,
+  isImageAttachment,
+  type AppSettings,
+  type AttachmentRef,
+  type BluetoothWakeMs,
+  type ComposerMode,
+  type ConnectionState,
+  type DeviceInfo,
+  type DictionaryConfig,
+  type DictionaryEntry,
+  type DictionaryResponse,
+  type DispatchConfigResponse,
+  type DispatchMatchResponse,
+  type HandsFreeSensitivity,
+  type HandsFreeSilenceMs,
+  type LinuxHotkeyBackend,
+  type MonitorInfo,
+  type OpenUrlEvent,
+  type PausePreset,
+  type PlatformKind,
+  type PlaybackRate,
+  type PopoverSize,
+  type PreviewSecs,
+  type PttKey,
+  type RecordingIndicatorMode,
+  type ReplyVia,
+  type RoutableSession,
+  type ScreenshotMode,
+  type SentDispatchItem,
+  type ServerConfigInfo,
+  type SessionSource,
+  type SpeakerProfileStatus,
+  type SpeakerVerifyResponse,
+  type StickyTarget,
+  type StreamEvent,
+  type ThemeMode,
+  type TtsModelInfo,
+  type UpdateDictionaryRequest,
+  type UpdateSpeakerSettingsRequest,
+  type UpdateVoiceConfigRequest,
+  type VoiceMessage,
+  type VoicePreset,
+  type VoiceProviderPreference,
+  type VoicesCatalogResponse,
+  type WindowMode,
+} from './types';
+
+const STORAGE_DEVICE_ID = 'voxloop.device_id';
+const STORAGE_SETTINGS = 'voxloop.settings';
+const STORAGE_LAST_INTRO_VOICE = 'vi_last_intro_voice';
+const DEFAULT_INTRO_VOICE = 'us_warm_female';
+
+const VALID_PTT_KEYS: readonly PttKey[] = [
+  'RightAlt',
+  'RightCtrl',
+  'RightShift',
+  'Pause',
+  'F13',
+  'F8',
+  'Ctrl+Shift+Space',
+];
+
+function isValidPttKey(value: unknown): value is PttKey {
+  return typeof value === 'string' && (VALID_PTT_KEYS as readonly string[]).includes(value);
+}
+
+const STREAM_EVENT_TYPES = [
+  'queue_snapshot',
+  'message_created',
+  'message_audio_ready',
+  'message_replied',
+  'message_dismissed',
+  'dispatch_sent',
+  'dispatch_delivered',
+  'speaker_changed',
+  'dnd_changed',
+  'open_url',
+] as const;
+
+function randomId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().slice(0, 12);
+  }
+  return Math.random().toString(36).slice(2, 14);
+}
+
+function loadDeviceId(platform: PlatformKind): string {
+  try {
+    const existing = localStorage.getItem(STORAGE_DEVICE_ID);
+    if (existing && existing.trim()) return existing;
+    const fresh = `${platform}-${randomId()}`;
+    localStorage.setItem(STORAGE_DEVICE_ID, fresh);
+    return fresh;
+  } catch {
+    return `${platform}-${randomId()}`;
+  }
+}
+
+function clampVolume(value: unknown, fallback = DEFAULT_VOLUME): number {
+  if (typeof value !== 'number' && typeof value !== 'string') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(1, Math.round(num * 100) / 100));
+}
+
+function loadLastIntroVoice(): string {
+  try {
+    const raw = localStorage.getItem(STORAGE_LAST_INTRO_VOICE)?.trim();
+    if (raw && raw.toLowerCase() !== 'none') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return DEFAULT_INTRO_VOICE;
+}
+
+function saveLastIntroVoice(voiceId: string): void {
+  const trimmed = voiceId.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'none') return;
+  try {
+    localStorage.setItem(STORAGE_LAST_INTRO_VOICE, trimmed);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function defaultSettings(platform: PlatformKind): AppSettings {
+  return {
+    previewSecs: DEFAULT_PREVIEW_SECS,
+    stripFillers: true,
+    playbackRate: DEFAULT_PLAYBACK_RATE,
+    volume: DEFAULT_VOLUME,
+    bluetoothWakeMs:
+      platform === 'linux' || platform === 'windows' || platform === 'macos'
+        ? DEFAULT_BLUETOOTH_WAKE_MS
+        : 0,
+    theme: 'system',
+    serverUrl: '',
+    linuxHotkeyBackend: 'evdev',
+    pttKey: platform === 'macos' ? 'Ctrl+Shift+Space' : 'RightAlt',
+    windowMode: 'popover',
+    recordingIndicator: 'full',
+    allowRemoteOpen: true,
+    handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
+    handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
+  };
+}
+
+function loadSettings(platform: PlatformKind): AppSettings {
+  const defaults = defaultSettings(platform);
+  try {
+    const raw = localStorage.getItem(STORAGE_SETTINGS);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const validPreview = [0, 2, 5, 10, -1].includes(Number(parsed.previewSecs))
+      ? (Number(parsed.previewSecs) as PreviewSecs)
+      : defaults.previewSecs;
+    const parsedRate = Number(parsed.playbackRate);
+    const validRate = (PLAYBACK_RATES as readonly number[]).includes(parsedRate)
+      ? (parsedRate as PlaybackRate)
+      : defaults.playbackRate;
+    const parsedWake =
+      parsed.bluetoothWakeMs !== undefined && parsed.bluetoothWakeMs !== null
+        ? Number(parsed.bluetoothWakeMs)
+        : Number.NaN;
+    const validWake: BluetoothWakeMs = (BLUETOOTH_WAKE_OPTIONS as readonly number[]).includes(
+      parsedWake,
+    )
+      ? (parsedWake as BluetoothWakeMs)
+      : defaults.bluetoothWakeMs;
+    const validTheme: ThemeMode =
+      parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'system'
+        ? parsed.theme
+        : defaults.theme;
+    const validBackend: LinuxHotkeyBackend =
+      parsed.linuxHotkeyBackend === 'portal' || parsed.linuxHotkeyBackend === 'evdev'
+        ? parsed.linuxHotkeyBackend
+        : defaults.linuxHotkeyBackend;
+    const validKey: PttKey = isValidPttKey(parsed.pttKey) ? parsed.pttKey : defaults.pttKey;
+    const validWindowMode: WindowMode =
+      parsed.windowMode === 'popover' || parsed.windowMode === 'floating'
+        ? parsed.windowMode
+        : defaults.windowMode;
+    const validRecordingIndicator: RecordingIndicatorMode =
+      parsed.recordingIndicator === 'full' ||
+      parsed.recordingIndicator === 'compact' ||
+      parsed.recordingIndicator === 'pill'
+        ? parsed.recordingIndicator
+        : defaults.recordingIndicator;
+    const rawSilenceMs = Number(parsed.handsFreeSilenceMs);
+    // Existing browsers may have 1500ms persisted in localStorage; map to 2000ms.
+    const parsedSilenceMs = rawSilenceMs === 1500 ? 2000 : rawSilenceMs;
+    const validSilenceMs: HandsFreeSilenceMs = (
+      HANDS_FREE_SILENCE_OPTIONS as readonly number[]
+    ).includes(parsedSilenceMs)
+      ? (parsedSilenceMs as HandsFreeSilenceMs)
+      : defaults.handsFreeSilenceMs;
+    const validSensitivity: HandsFreeSensitivity =
+      typeof parsed.handsFreeSensitivity === 'string' &&
+      (HANDS_FREE_SENSITIVITY_OPTIONS as readonly string[]).includes(parsed.handsFreeSensitivity)
+        ? (parsed.handsFreeSensitivity as HandsFreeSensitivity)
+        : defaults.handsFreeSensitivity;
+
+    return {
+      previewSecs: validPreview,
+      stripFillers:
+        typeof parsed.stripFillers === 'boolean' ? parsed.stripFillers : defaults.stripFillers,
+      playbackRate: validRate,
+      volume: clampVolume(parsed.volume, defaults.volume),
+      bluetoothWakeMs: validWake,
+      theme: validTheme,
+      serverUrl: typeof parsed.serverUrl === 'string' ? parsed.serverUrl : defaults.serverUrl,
+      linuxHotkeyBackend: validBackend,
+      pttKey: validKey,
+      windowMode: validWindowMode,
+      recordingIndicator: validRecordingIndicator,
+      allowRemoteOpen:
+        typeof parsed.allowRemoteOpen === 'boolean'
+          ? parsed.allowRemoteOpen
+          : defaults.allowRemoteOpen,
+      handsFreeSilenceMs: validSilenceMs,
+      handsFreeSensitivity: validSensitivity,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function saveSettings(settings: AppSettings): void {
+  try {
+    localStorage.setItem(STORAGE_SETTINGS, JSON.stringify(settings));
+  } catch {
+    // Ignore private browsing storage errors
+  }
+}
+
+export function applyTheme(theme: ThemeMode): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  if (theme === 'system') {
+    delete root.dataset.theme;
+  } else {
+    root.dataset.theme = theme;
+  }
+}
+
+function normalizeVoiceSetting(
+  raw: string | null | undefined,
+  emptySentinel: 'auto' | 'none',
+): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === emptySentinel) return null;
+  return trimmed;
+}
+
+function normalizePausePreset(raw: unknown): PausePreset | null {
+  if (typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase();
+  return (PAUSE_PRESETS as readonly string[]).includes(norm) ? (norm as PausePreset) : null;
+}
+
+function normalizeVoiceProviderPreference(raw: unknown): VoiceProviderPreference | null {
+  if (typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase();
+  return (VOICE_PROVIDER_PREFERENCES as readonly string[]).includes(norm)
+    ? (norm as VoiceProviderPreference)
+    : null;
+}
+
+function stripVoicePrefix(id: string): string {
+  return id.replace(/^[a-z]{2}_/, '');
+}
+
+function computeMessageAgeSecs(createdAt: string): number | null {
+  const ts = Date.parse(createdAt);
+  if (Number.isNaN(ts)) return null;
+  return Math.max(0, Math.floor((Date.now() - ts) / 1000));
+}
+
+export function compareCreatedDesc(aIso: string, bIso: string): number {
+  const aTs = Date.parse(aIso);
+  const bTs = Date.parse(bIso);
+  if (!Number.isNaN(aTs) && !Number.isNaN(bTs) && aTs !== bTs) {
+    return bTs - aTs;
+  }
+  return bIso.localeCompare(aIso);
+}
+
+export function formatVoiceSpeed(speed: number): string {
+  const hundredths = Math.round(speed * 100);
+  const value = hundredths / 100;
+  return `${hundredths % 10 === 0 ? value.toFixed(1) : value.toFixed(2)}×`;
+}
+
+export function findVoicePreset(
+  presets: VoicePreset[],
+  voiceId: string | null | undefined,
+): VoicePreset | undefined {
+  if (!voiceId) return undefined;
+  const norm = voiceId.trim().toLowerCase();
+  if (!norm) return undefined;
+  const exact = presets.find((preset) => preset.id.toLowerCase() === norm);
+  if (exact) return exact;
+  const stripped = stripVoicePrefix(norm);
+  return presets.find((preset) => {
+    const candidate = preset.id.toLowerCase();
+    return candidate === stripped || stripVoicePrefix(candidate) === stripped;
+  });
+}
+
+function describeAttachmentCount(attachments: AttachmentRef[]): string {
+  const n = attachments.length;
+  if (n === 0) return '';
+  const allImages = attachments.every((att) => isImageAttachment(att));
+  if (allImages) return n === 1 ? '1 image' : `${n} images`;
+  const anyImages = attachments.some((att) => isImageAttachment(att));
+  if (!anyImages) return n === 1 ? '1 file' : `${n} files`;
+  return n === 1 ? '1 attachment' : `${n} attachments`;
+}
+
+export class VoxLoopStore {
+  readonly platform: PlatformKind;
+  readonly deviceId: string;
+  readonly deviceLabel: string;
+  readonly desktopRuntime: boolean;
+  readonly nativeAndroidRuntime: boolean;
+
+  settings = $state<AppSettings>({
+    previewSecs: DEFAULT_PREVIEW_SECS,
+    stripFillers: true,
+    playbackRate: DEFAULT_PLAYBACK_RATE,
+    volume: DEFAULT_VOLUME,
+    bluetoothWakeMs: DEFAULT_BLUETOOTH_WAKE_MS,
+    theme: 'system',
+    serverUrl: '',
+    linuxHotkeyBackend: 'evdev',
+    pttKey: 'RightAlt',
+    windowMode: 'popover',
+    recordingIndicator: 'full',
+    allowRemoteOpen: true,
+    handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
+    handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
+  });
+
+  messages = $state<VoiceMessage[]>([]);
+  dispatches = $state<SentDispatchItem[]>([]);
+  sessions = $state<RoutableSession[]>([]);
+  sessionsLoading = $state(false);
+  composerModePreference = $state<ComposerMode>('reply');
+  pinnedDispatchTarget = $state<RoutableSession | null>(null);
+  stickyTarget = $state<StickyTarget | null>(null);
+  defaultDispatchTarget = $state<string | null>(null);
+  defaultDispatchSaving = $state(false);
+  friendlyNamesEnabled = $state(false);
+  sessionNicknames = $state<Record<string, string>>({});
+  friendlyNamesSaving = $state(false);
+  devices = $state<DeviceInfo[]>([]);
+  activeSpeakerDeviceId = $state<string | null>(null);
+  unreadCount = $state(0);
+  selectedMessageId = $state<string | null>(null);
+  selectedDispatchId = $state<string | null>(null);
+  connectionState = $state<ConnectionState>('connecting');
+  serverConfig = $state<ServerConfigInfo | null>(null);
+  configError = $state<string | null>(null);
+  activeTab = $state<'queue' | 'sessions'>('queue');
+  voicePresets = $state<VoicePreset[]>([]);
+  activeDefaultVoice = $state<string | null>(null);
+  activeIntroVoice = $state<string | null>(null);
+  lastIntroVoice = $state<string>(DEFAULT_INTRO_VOICE);
+  voiceSpeeds = $state<Record<string, number>>({});
+  sessionVoices = $state<Record<string, string>>({});
+  sessionSpeeds = $state<Record<string, number>>({});
+  activeVoiceModel = $state<string | null>(null);
+  voiceModels = $state<TtsModelInfo[]>([]);
+  activePausePreset = $state<PausePreset>(DEFAULT_PAUSE_PRESET);
+  preferredVoiceProvider = $state<VoiceProviderPreference>(DEFAULT_VOICE_PROVIDER_PREFERENCE);
+  voiceTtsProvider = $state<string | null>(null);
+  pausePresetAvailable = $state(false);
+  voiceModelSwitching = $state(false);
+  voicesLoading = $state(false);
+  voicesSaving = $state(false);
+  voicesError = $state<string | null>(null);
+  pttStatus = $state<TauriPttStatus | null>(null);
+  pttConfiguring = $state(false);
+  recordingIndicatorSaving = $state(false);
+  monitors = $state<MonitorInfo[]>([]);
+  popoverMonitor = $state<string | null>(null);
+  monitorsLoading = $state(false);
+  monitorsSaving = $state(false);
+  popoverSize = $state<PopoverSize>('medium');
+  popoverSizeSaving = $state(false);
+
+  settingsOpen = $state(false);
+  replyBusy = $state(false);
+  markingAllRead = $state(false);
+  toast = $state<{ text: string; tone: 'info' | 'ok' | 'error' } | null>(null);
+  pendingOpenUrl = $state<OpenUrlEvent | null>(null);
+  pendingAttachments = $state<AttachmentRef[]>([]);
+  capturingScreenshot = $state(false);
+  uploadingAttachment = $state(false);
+  lightboxAttachment = $state<AttachmentRef | null>(null);
+
+  pushSupported = $state(false);
+  pushSubscribed = $state(false);
+  pushBusy = $state(false);
+  pushError = $state<string | null>(null);
+
+  handsFreePhase = $state<'idle' | 'transcribing' | 'sending'>('idle');
+  handsFreePendingTranscript = $state('');
+  lastHandsFreeSent = $state<{
+    seq: number;
+    text: string;
+    targetLabel: string | null;
+  } | null>(null);
+  handsFreeNotice = $state<{ text: string; tone: 'info' | 'warn' | 'ok' | 'error' } | null>(null);
+  speakerRecordingActive = $state(false);
+  speakerStatus = $state<SpeakerProfileStatus | null>(null);
+  speakerLoading = $state(false);
+  speakerSaving = $state(false);
+  speakerUnavailable = $state(false);
+  speakerError = $state<string | null>(null);
+  dictionaryConfig = $state<DictionaryConfig | null>(null);
+  dictionaryBuiltinEntries = $state<DictionaryEntry[]>([]);
+  dictionaryLoading = $state(false);
+  dictionarySaving = $state(false);
+  dictionaryUnavailable = $state(false);
+  dictionaryError = $state<string | null>(null);
+
+  private eventSource: EventSource | null = null;
+  private reconnectTimer: number | null = null;
+  private reconnectAttempt = 0;
+  private lastStreamActivityAt = 0;
+  private streamWatchdogTimer: number | null = null;
+  private toastTimer: number | null = null;
+  private stickyTargetTimer: number | null = null;
+  private handsFreeNoticeTimer: number | null = null;
+  private handsFreeQueue: Blob[] = [];
+  private handsFreeDraining = false;
+  private handsFreeSentSeq = 0;
+  private pttPollTimers: number[] = [];
+  private recentOpenUrls = new Map<string, number>();
+  private pendingDeepLinkId: string | null = null;
+  private messageCreatedListener: ((msg: VoiceMessage) => void) | null = null;
+  private messageRemovedListener: ((id: string) => void) | null = null;
+  private messageAudioReadyListener:
+    | ((
+        id: string,
+        audioUrl: string | null,
+        durationMs: number | null,
+        error?: string | null,
+      ) => void)
+    | null = null;
+  private disposed = false;
+  private sharedAttachmentBound = false;
+
+  private readonly handleSharedAttachmentEvent = (ev: Event): void => {
+    if (this.disposed) return;
+    const detail = (ev as CustomEvent<unknown>).detail;
+    if (!detail || typeof detail !== 'object') return;
+
+    const record = detail as Record<string, unknown>;
+
+    const tryPushRef = (candidate: unknown): boolean => {
+      if (!candidate || typeof candidate !== 'object') return false;
+      const obj = candidate as Record<string, unknown>;
+      if (typeof obj.id !== 'string' || !obj.id.trim() || typeof obj.url !== 'string' || !obj.url.trim()) {
+        return false;
+      }
+      const hasDimensions =
+        typeof obj.width === 'number' &&
+        Number.isFinite(obj.width) &&
+        typeof obj.height === 'number' &&
+        Number.isFinite(obj.height);
+      const ref: AttachmentRef = {
+        id: obj.id.trim(),
+        url: obj.url.trim(),
+        mime:
+          typeof obj.mime === 'string' && obj.mime.trim()
+            ? obj.mime.trim()
+            : hasDimensions
+              ? 'image/png'
+              : 'application/octet-stream',
+        ...(typeof obj.filename === 'string' && obj.filename.trim()
+          ? { filename: obj.filename.trim() }
+          : {}),
+        ...(typeof obj.width === 'number' && Number.isFinite(obj.width) ? { width: obj.width } : {}),
+        ...(typeof obj.height === 'number' && Number.isFinite(obj.height) ? { height: obj.height } : {}),
+        bytes: typeof obj.bytes === 'number' && Number.isFinite(obj.bytes) ? obj.bytes : 0,
+        ...(typeof obj.local_path === 'string' && obj.local_path.trim()
+          ? { local_path: obj.local_path.trim() }
+          : {}),
+      };
+      return this.addPendingAttachment(ref);
+    };
+
+    if (Array.isArray(record.attachments)) {
+      let added = 0;
+      for (const item of record.attachments) {
+        if (tryPushRef(item)) added += 1;
+      }
+      if (added > 0) {
+        this.showToast(
+          added === 1 ? 'Shared attachment added.' : `Added ${added} shared attachments.`,
+          'ok',
+        );
+      }
+      return;
+    }
+
+    if (record.attachment && tryPushRef(record.attachment)) {
+      this.showToast('Shared attachment added.', 'ok');
+      return;
+    }
+
+    if (tryPushRef(record)) {
+      this.showToast('Shared attachment added.', 'ok');
+      return;
+    }
+
+    const base64 =
+      typeof record.data_base64 === 'string'
+        ? record.data_base64
+        : typeof record.base64 === 'string'
+          ? record.base64
+          : null;
+    if (base64 && base64.trim()) {
+      const mime =
+        typeof record.mime === 'string' && record.mime.trim()
+          ? record.mime.trim()
+          : 'application/octet-stream';
+      const filename =
+        typeof record.filename === 'string' && record.filename.trim()
+          ? record.filename.trim()
+          : undefined;
+      try {
+        const blob = base64ToBlob(base64, mime);
+        void this.addAttachmentFromBlob(blob, filename);
+      } catch {
+        this.showToast('Could not read shared attachment.', 'error');
+      }
+    }
+  };
+
+  constructor() {
+    this.desktopRuntime = isTauri();
+    this.nativeAndroidRuntime = isNativeAndroidShell();
+    this.platform = detectPlatform();
+    this.deviceId = loadDeviceId(this.platform);
+    this.deviceLabel = defaultDeviceLabel(this.platform);
+    this.settings = loadSettings(this.platform);
+    this.lastIntroVoice = loadLastIntroVoice();
+    applyTheme(this.settings.theme);
+
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const msgParam = params.get('msg');
+      if (msgParam) {
+        this.pendingDeepLinkId = msgParam;
+      }
+      this.pushSupported =
+        !this.desktopRuntime &&
+        'serviceWorker' in navigator &&
+        'PushManager' in window &&
+        'Notification' in window;
+    }
+  }
+
+  get baseUrl(): string {
+    return normalizeBaseUrl(this.settings.serverUrl);
+  }
+
+  get isActiveSpeaker(): boolean {
+    return this.activeSpeakerDeviceId === this.deviceId;
+  }
+
+  get myDevice(): DeviceInfo | undefined {
+    return this.devices.find((d) => d.device_id === this.deviceId);
+  }
+
+  get connectedDevices(): DeviceInfo[] {
+    return this.devices
+      .filter((d) => d.online === true)
+      .sort((a, b) => {
+        const aActive = this.activeSpeakerDeviceId
+          ? a.device_id === this.activeSpeakerDeviceId
+          : a.is_active_speaker;
+        const bActive = this.activeSpeakerDeviceId
+          ? b.device_id === this.activeSpeakerDeviceId
+          : b.is_active_speaker;
+        if (aActive !== bActive) return aActive ? -1 : 1;
+        return compareCreatedDesc(a.last_seen_at, b.last_seen_at);
+      });
+  }
+
+  get isDnd(): boolean {
+    return this.myDevice?.dnd_enabled ?? false;
+  }
+
+  get waitingMessages(): VoiceMessage[] {
+    return this.messages.filter((m) => m.status === 'waiting');
+  }
+
+  get waitingAskMessages(): VoiceMessage[] {
+    return this.messages.filter((m) => m.status === 'waiting' && m.mode === 'ask');
+  }
+
+  get resolvedMessages(): VoiceMessage[] {
+    return this.messages.filter((m) => m.status !== 'waiting');
+  }
+
+  get activeDispatch(): SentDispatchItem | undefined {
+    if (!this.selectedDispatchId) return undefined;
+    return this.dispatches.find((d) => d.id === this.selectedDispatchId);
+  }
+
+  get activeMessage(): VoiceMessage | undefined {
+    if (this.selectedMessageId) {
+      const found = this.messages.find((m) => m.id === this.selectedMessageId);
+      if (found) return found;
+    }
+    return this.waitingAskMessages[0] ?? this.messages[0];
+  }
+
+  get canReplyToActive(): boolean {
+    return Boolean(!this.activeDispatch && this.activeMessage && this.activeMessage.status === 'waiting');
+  }
+
+  get composerMode(): ComposerMode {
+    return this.canReplyToActive ? this.composerModePreference : 'dispatch';
+  }
+
+  get canCompose(): boolean {
+    return !this.desktopRuntime || Boolean(this.baseUrl);
+  }
+
+  get listeningSessionsCount(): number {
+    return this.sessions.filter((s) => s.listening).length;
+  }
+
+  get isIntroMuted(): boolean {
+    return this.activeIntroVoice === null;
+  }
+
+  get rememberedIntroVoice(): string {
+    return this.activeIntroVoice ?? this.lastIntroVoice;
+  }
+
+  get showPausePresetControl(): boolean {
+    const provider = (this.voiceTtsProvider ?? this.serverConfig?.tts_provider ?? '')
+      .trim()
+      .toLowerCase();
+    return (
+      this.pausePresetAvailable ||
+      provider === 'openai_compat' ||
+      provider === 'qwen3_tts' ||
+      provider === 'qwen3-tts'
+    );
+  }
+
+  setLifecycleListeners(listeners: {
+    onMessageCreated?: (msg: VoiceMessage) => void;
+    onMessageResolved?: (id: string) => void;
+    onMessageAudioReady?: (
+      id: string,
+      audioUrl: string | null,
+      durationMs: number | null,
+      error?: string | null,
+    ) => void;
+  }): void {
+    this.messageCreatedListener = listeners.onMessageCreated ?? null;
+    this.messageRemovedListener = listeners.onMessageResolved ?? null;
+    this.messageAudioReadyListener = listeners.onMessageAudioReady ?? null;
+  }
+
+  start(): void {
+    this.disposed = false;
+    if (typeof window !== 'undefined' && !this.sharedAttachmentBound) {
+      window.addEventListener('voxloop:shared-attachment', this.handleSharedAttachmentEvent);
+      this.sharedAttachmentBound = true;
+    }
+    if (this.desktopRuntime) {
+      void this.syncInitialWindowMode();
+      void this.syncInitialRecordingIndicator();
+      void this.refreshMonitors();
+      if (this.platform === 'linux') {
+        void this.syncDesktopHotkeys();
+      } else {
+        void this.syncInitialNativePttStatus();
+      }
+    }
+    if (this.desktopRuntime && !this.baseUrl) {
+      this.connectionState = 'offline';
+      this.configError = 'Enter your VoxLoop Server URL above and click Apply.';
+      this.settingsOpen = true;
+      return;
+    }
+    void this.loadConfig();
+    void this.registerSelf();
+    void this.refreshSessions();
+    this.connectStream();
+    void this.checkPushSubscription();
+  }
+
+  destroy(): void {
+    this.disposed = true;
+    if (typeof window !== 'undefined' && this.sharedAttachmentBound) {
+      window.removeEventListener('voxloop:shared-attachment', this.handleSharedAttachmentEvent);
+      this.sharedAttachmentBound = false;
+    }
+    this.closeStream();
+    this.clearStickyTarget();
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+    }
+    if (this.handsFreeNoticeTimer !== null) {
+      window.clearTimeout(this.handsFreeNoticeTimer);
+      this.handsFreeNoticeTimer = null;
+    }
+    this.handsFreeQueue = [];
+    for (const timer of this.pttPollTimers) {
+      window.clearTimeout(timer);
+    }
+    this.pttPollTimers = [];
+  }
+
+  selectMessage(id: string): void {
+    this.selectedDispatchId = null;
+    this.selectedMessageId = id;
+    this.settingsOpen = false;
+    this.activeTab = 'queue';
+    const msg = this.messages.find((m) => m.id === id);
+    if (msg && msg.status === 'waiting') {
+      this.composerModePreference = 'reply';
+    } else {
+      void this.refreshSessions();
+    }
+  }
+
+  selectDispatch(id: string): void {
+    this.selectedDispatchId = id;
+    this.settingsOpen = false;
+    this.activeTab = 'queue';
+    void this.refreshSessions();
+  }
+
+  setActiveTab(tab: 'queue' | 'sessions'): void {
+    this.activeTab = tab;
+    if (tab === 'sessions') {
+      void this.refreshSessions();
+      if (this.voicePresets.length === 0 && !this.voicesLoading) {
+        void this.loadVoicesCatalog();
+      }
+    }
+  }
+
+  setComposerMode(mode: ComposerMode): void {
+    this.composerModePreference = mode;
+    if (mode === 'dispatch') {
+      void this.refreshSessions();
+    }
+  }
+
+  setPinnedDispatchTarget(session: RoutableSession | null): void {
+    this.pinnedDispatchTarget = session;
+  }
+
+  setStickyTarget(peer: string, source: SessionSource, label?: string | null): void {
+    const cleanPeer = peer.trim();
+    if (!cleanPeer) return;
+    if (this.stickyTargetTimer !== null) {
+      window.clearTimeout(this.stickyTargetTimer);
+      this.stickyTargetTimer = null;
+    }
+    const resolvedLabel = this.resolveDisplayLabelForPeer(cleanPeer, label);
+    const expiresAt = Date.now() + STICKY_TARGET_TTL_MS;
+    this.stickyTarget = {
+      peer: cleanPeer,
+      source,
+      label: resolvedLabel,
+      expiresAt,
+    };
+    if (typeof window !== 'undefined' && !this.disposed) {
+      this.stickyTargetTimer = window.setTimeout(() => {
+        this.stickyTargetTimer = null;
+        if (this.stickyTarget && Date.now() >= this.stickyTarget.expiresAt) {
+          this.stickyTarget = null;
+        }
+      }, STICKY_TARGET_TTL_MS);
+    }
+  }
+
+  clearStickyTarget(): void {
+    if (this.stickyTargetTimer !== null) {
+      window.clearTimeout(this.stickyTargetTimer);
+      this.stickyTargetTimer = null;
+    }
+    this.stickyTarget = null;
+  }
+
+  getActiveStickyTarget(): StickyTarget | null {
+    const current = this.stickyTarget;
+    if (!current) return null;
+    if (Date.now() < current.expiresAt) {
+      return current;
+    }
+    this.clearStickyTarget();
+    return null;
+  }
+
+  getActiveStickySession(): RoutableSession | null {
+    const sticky = this.getActiveStickyTarget();
+    if (!sticky) return null;
+    return this.resolveStickySession(sticky);
+  }
+
+  private resolveStickySession(sticky: StickyTarget): RoutableSession {
+    const live =
+      this.sessions.find((s) => s.peer === sticky.peer && s.source === sticky.source) ??
+      this.sessions.find((s) => s.peer === sticky.peer);
+    if (live) return live;
+    return {
+      id: `${sticky.source}:${sticky.peer}`,
+      peer: sticky.peer,
+      harness: 'other',
+      host: '',
+      project: '',
+      title: sticky.label !== sticky.peer ? sticky.label : undefined,
+      source: sticky.source,
+      listening: true,
+      last_seen_at: new Date().toISOString(),
+    };
+  }
+
+  private resolveSessionSourceForPeer(peer: string): SessionSource {
+    const live = this.sessions.find((s) => s.peer === peer);
+    return live?.source ?? 'voxloop';
+  }
+
+  private resolveDisplayLabelForPeer(peer: string, preferredLabel?: string | null): string {
+    const explicit = preferredLabel?.trim();
+    if (explicit) return explicit;
+    const nick = this.getSessionNickname(peer);
+    if (nick) return nick;
+    const live = this.sessions.find((s) => s.peer === peer);
+    if (live) return this.formatHandsFreeSessionLabel(live);
+    return peer;
+  }
+
+  private formatMessageTargetLabel(msg: VoiceMessage): string {
+    return (
+      msg.sender_nickname?.trim() ||
+      this.getSessionNickname(msg.agent_peer) ||
+      msg.session_title?.trim() ||
+      msg.agent_peer
+    );
+  }
+
+  cyclePlaybackRate(): PlaybackRate {
+    const idx = PLAYBACK_RATES.indexOf(this.settings.playbackRate);
+    const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length] ?? DEFAULT_PLAYBACK_RATE;
+    this.updateSettings({ playbackRate: next });
+    return next;
+  }
+
+  async refreshSessions(): Promise<RoutableSession[]> {
+    if (!this.canCompose) {
+      this.sessions = [];
+      return [];
+    }
+    this.sessionsLoading = true;
+    try {
+      const [list, dispatchCfg] = await Promise.all([
+        fetchSessions(this.baseUrl),
+        fetchDispatchConfig(this.baseUrl).catch(() => null),
+      ]);
+      this.sessions = list;
+      if (dispatchCfg) {
+        this.applyDispatchConfig(dispatchCfg);
+      }
+      if (this.pinnedDispatchTarget) {
+        const refreshed = list.find(
+          (s) =>
+            s.peer === this.pinnedDispatchTarget?.peer &&
+            s.source === this.pinnedDispatchTarget?.source,
+        );
+        if (refreshed) {
+          this.pinnedDispatchTarget = refreshed;
+        }
+      }
+      if (this.stickyTarget) {
+        if (Date.now() >= this.stickyTarget.expiresAt) {
+          this.clearStickyTarget();
+        } else {
+          const refreshed =
+            list.find(
+              (s) =>
+                s.peer === this.stickyTarget?.peer && s.source === this.stickyTarget?.source,
+            ) ?? list.find((s) => s.peer === this.stickyTarget?.peer);
+          if (refreshed) {
+            const refreshedLabel = this.formatHandsFreeSessionLabel(refreshed);
+            if (
+              refreshed.source !== this.stickyTarget.source ||
+              refreshedLabel !== this.stickyTarget.label
+            ) {
+              this.stickyTarget = {
+                ...this.stickyTarget,
+                source: refreshed.source,
+                label: refreshedLabel,
+              };
+            }
+          }
+        }
+      }
+      return list;
+    } catch {
+      return this.sessions;
+    } finally {
+      this.sessionsLoading = false;
+    }
+  }
+
+  getSessionNickname(peer: string | null | undefined): string | null {
+    if (!peer) return null;
+    const live = this.sessions.find((s) => s.peer === peer);
+    const liveNick = live?.nickname?.trim();
+    if (liveNick) return liveNick;
+    const overrideNick = this.sessionNicknames[peer]?.trim();
+    return overrideNick || null;
+  }
+
+  focusDeepLink(id: string): void {
+    const found = this.messages.find((m) => m.id === id);
+    if (found) {
+      this.selectedDispatchId = null;
+      this.selectedMessageId = found.id;
+      this.settingsOpen = false;
+      this.activeTab = 'queue';
+      this.pendingDeepLinkId = null;
+    } else {
+      this.pendingDeepLinkId = id;
+    }
+  }
+
+  getMessageById(id: string): VoiceMessage | undefined {
+    return this.messages.find((m) => m.id === id);
+  }
+
+  showToast(text: string, tone: 'info' | 'ok' | 'error' = 'info'): void {
+    this.toast = { text, tone };
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+    }
+    if (this.handsFreeNoticeTimer !== null) {
+      window.clearTimeout(this.handsFreeNoticeTimer);
+      this.handsFreeNoticeTimer = null;
+    }
+    this.handsFreeQueue = [];
+    this.toastTimer = window.setTimeout(() => {
+      this.toast = null;
+    }, 3600);
+  }
+
+  updateSettings(patch: Partial<AppSettings>): void {
+    const prevBase = this.baseUrl;
+    const prevBackend = this.settings.linuxHotkeyBackend;
+    const prevKey = this.settings.pttKey;
+    const normalizedPatch =
+      patch.volume !== undefined
+        ? { ...patch, volume: clampVolume(patch.volume, this.settings.volume) }
+        : patch;
+
+    this.settings = { ...this.settings, ...normalizedPatch };
+    saveSettings(this.settings);
+    applyTheme(this.settings.theme);
+
+    if (this.baseUrl !== prevBase) {
+      this.reconnectAttempt = 0;
+      this.clearStickyTarget();
+      if (this.desktopRuntime && !this.baseUrl) {
+        this.closeStream();
+        this.serverConfig = null;
+        this.defaultDispatchTarget = null;
+        this.friendlyNamesEnabled = false;
+        this.sessionNicknames = {};
+        this.voicePresets = [];
+        this.activeDefaultVoice = null;
+        this.activeIntroVoice = null;
+        this.voiceSpeeds = {};
+        this.sessionVoices = {};
+        this.sessionSpeeds = {};
+        this.activeVoiceModel = null;
+        this.voiceModels = [];
+        this.activePausePreset = DEFAULT_PAUSE_PRESET;
+        this.preferredVoiceProvider = DEFAULT_VOICE_PROVIDER_PREFERENCE;
+        this.voiceTtsProvider = null;
+        this.pausePresetAvailable = false;
+        this.voicesError = null;
+        this.speakerStatus = null;
+        this.speakerUnavailable = false;
+        this.speakerError = null;
+        this.connectionState = 'offline';
+        this.configError = 'Enter your VoxLoop Server URL above and click Apply.';
+      } else {
+        void this.loadConfig();
+        void this.registerSelf();
+        void this.refreshSessions();
+        this.connectStream();
+        this.showToast('Reconnecting to updated server URL.', 'info');
+      }
+    }
+
+    if (
+      this.desktopRuntime &&
+      (this.settings.linuxHotkeyBackend !== prevBackend || this.settings.pttKey !== prevKey)
+    ) {
+      void this.syncDesktopHotkeys();
+    }
+  }
+
+  async refreshPttStatus(): Promise<void> {
+    if (!this.desktopRuntime || this.disposed) return;
+    this.pttStatus = await fetchTauriPttStatus();
+  }
+
+  private async syncInitialNativePttStatus(): Promise<void> {
+    const status = await fetchTauriPttStatus();
+    if (this.disposed) return;
+    this.pttStatus = status;
+    if (status && isValidPttKey(status.key) && status.key !== this.settings.pttKey) {
+      this.settings = { ...this.settings, pttKey: status.key };
+      saveSettings(this.settings);
+    }
+  }
+
+  async refreshMonitors(): Promise<void> {
+    if (!this.desktopRuntime || this.disposed) return;
+    this.monitorsLoading = true;
+    try {
+      const [monitors, active, size] = await Promise.all([
+        listTauriMonitors(),
+        fetchTauriPopoverMonitor(),
+        fetchTauriPopoverSize(),
+      ]);
+      if (this.disposed) return;
+      this.monitors = monitors;
+      this.popoverMonitor = active;
+      if (size) {
+        this.popoverSize = size;
+      }
+    } finally {
+      this.monitorsLoading = false;
+    }
+  }
+
+  async setPopoverSize(size: PopoverSize): Promise<void> {
+    if (!this.desktopRuntime || this.popoverSizeSaving) return;
+    this.popoverSizeSaving = true;
+    try {
+      const saved = await setTauriPopoverSize(size);
+      if (this.disposed) return;
+      this.popoverSize = saved;
+      const label = saved === 'small' ? 'Small' : saved === 'large' ? 'Large' : 'Medium';
+      this.showToast(`Popover size set to ${label}.`, 'ok');
+    } catch (err) {
+      this.showToast(
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err.trim()
+            ? err
+            : 'Could not update popover size.',
+        'error',
+      );
+    } finally {
+      this.popoverSizeSaving = false;
+    }
+  }
+
+  async setPopoverMonitor(monitor: string | null): Promise<void> {
+    if (!this.desktopRuntime || this.monitorsSaving) return;
+    this.monitorsSaving = true;
+    try {
+      const saved = await setTauriPopoverMonitor(monitor);
+      if (this.disposed) return;
+      this.popoverMonitor = saved;
+      this.showToast(
+        saved ? `Popover pinned to ${saved}.` : 'Popover set to Auto (primary monitor).',
+        'ok',
+      );
+    } catch (err) {
+      this.showToast(
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err.trim()
+            ? err
+            : 'Could not update popover monitor.',
+        'error',
+      );
+    } finally {
+      this.monitorsSaving = false;
+    }
+  }
+
+  async setWindowMode(mode: WindowMode): Promise<void> {
+    const prev = this.settings.windowMode;
+    this.settings = { ...this.settings, windowMode: mode };
+    saveSettings(this.settings);
+    if (!this.desktopRuntime) return;
+    const err = await syncTauriWindowMode(mode);
+    if (err) {
+      this.settings = { ...this.settings, windowMode: prev };
+      saveSettings(this.settings);
+      this.showToast(err, 'error');
+      return;
+    }
+    this.showToast(
+      mode === 'floating' ? 'Switched to floating window.' : 'Switched to tray popover.',
+      'info',
+    );
+  }
+
+  applyExternalWindowMode(mode: WindowMode): void {
+    if (this.settings.windowMode === mode) return;
+    this.settings = { ...this.settings, windowMode: mode };
+    saveSettings(this.settings);
+  }
+
+  async setRecordingIndicator(mode: RecordingIndicatorMode): Promise<void> {
+    if (this.recordingIndicatorSaving) return;
+    const prev = this.settings.recordingIndicator;
+    this.settings = { ...this.settings, recordingIndicator: mode };
+    saveSettings(this.settings);
+    if (!this.desktopRuntime) return;
+
+    this.recordingIndicatorSaving = true;
+    try {
+      const { config, error } = await setTauriRecordingIndicator(mode);
+      if (this.disposed) return;
+      if (error) {
+        this.settings = { ...this.settings, recordingIndicator: prev };
+        saveSettings(this.settings);
+        this.showToast(error, 'error');
+        return;
+      }
+      const saved = config?.recording_indicator;
+      if (saved === 'full' || saved === 'compact' || saved === 'pill') {
+        this.settings = { ...this.settings, recordingIndicator: saved };
+        saveSettings(this.settings);
+      }
+      if (this.settings.recordingIndicator === 'full') {
+        void hideRecordingOverlay();
+      }
+      const label =
+        this.settings.recordingIndicator === 'pill'
+          ? 'Tiny pill'
+          : this.settings.recordingIndicator === 'compact'
+            ? 'Compact bar'
+            : 'Full window';
+      this.showToast(`Recording indicator set to ${label}.`, 'ok');
+    } finally {
+      this.recordingIndicatorSaving = false;
+    }
+  }
+
+  private async syncInitialRecordingIndicator(): Promise<void> {
+    const { config } = await setTauriRecordingIndicator(this.settings.recordingIndicator);
+    if (this.disposed) return;
+    const saved = config?.recording_indicator;
+    if (
+      (saved === 'full' || saved === 'compact' || saved === 'pill') &&
+      saved !== this.settings.recordingIndicator
+    ) {
+      this.settings = { ...this.settings, recordingIndicator: saved };
+      saveSettings(this.settings);
+    }
+  }
+
+  async configurePttShortcut(): Promise<void> {
+    if (!this.desktopRuntime || this.pttConfiguring) return;
+    this.pttConfiguring = true;
+    try {
+      const err = await configureTauriPttShortcut();
+      if (err) {
+        this.showToast(err, 'error');
+      }
+      await this.refreshPttStatus();
+      this.schedulePttStatusRefresh(1500);
+      this.schedulePttStatusRefresh(4000);
+    } finally {
+      this.pttConfiguring = false;
+    }
+  }
+
+  private schedulePttStatusRefresh(delayMs: number): void {
+    const timer = window.setTimeout(() => {
+      this.pttPollTimers = this.pttPollTimers.filter((id) => id !== timer);
+      void this.refreshPttStatus();
+    }, delayMs);
+    this.pttPollTimers.push(timer);
+  }
+
+  private async syncInitialWindowMode(): Promise<void> {
+    const nativeMode = await fetchTauriWindowMode();
+    if (this.disposed) return;
+    if (nativeMode) {
+      if (this.settings.windowMode !== nativeMode) {
+        this.settings = { ...this.settings, windowMode: nativeMode };
+        saveSettings(this.settings);
+      }
+    } else if (this.settings.windowMode !== 'popover') {
+      await syncTauriWindowMode(this.settings.windowMode);
+    }
+  }
+
+  private async syncDesktopHotkeys(): Promise<void> {
+    const err = await syncTauriPttConfig(
+      this.settings.linuxHotkeyBackend,
+      this.settings.pttKey,
+    );
+    const status = await fetchTauriPttStatus();
+    if (status) {
+      this.pttStatus = err && !status.error ? { ...status, error: err } : status;
+    } else if (err) {
+      this.pttStatus = {
+        backend: this.settings.linuxHotkeyBackend,
+        key: this.settings.pttKey,
+        active_backend: null,
+        detail: null,
+        error: err,
+      };
+    }
+    // Re-poll after 800ms so async evdev keyboard attach / portal bind status appears
+    this.schedulePttStatusRefresh(800);
+  }
+
+  async toggleActiveSpeaker(): Promise<void> {
+    if (this.isActiveSpeaker) {
+      this.showToast('This device already owns audio playback.', 'info');
+      return;
+    }
+    try {
+      await claimActiveSpeaker(this.baseUrl, {
+        device_id: this.deviceId,
+        label: this.deviceLabel,
+        platform: this.platform,
+      });
+      this.activeSpeakerDeviceId = this.deviceId;
+      this.devices = this.devices.map((d) => ({
+        ...d,
+        is_active_speaker: d.device_id === this.deviceId,
+      }));
+      this.showToast('Speaking on this device.', 'ok');
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not claim active speaker.',
+        'error',
+      );
+    }
+  }
+
+  async setActiveSpeakerDevice(device: DeviceInfo): Promise<void> {
+    if (device.device_id === this.activeSpeakerDeviceId) {
+      return;
+    }
+    try {
+      await claimActiveSpeaker(this.baseUrl, {
+        device_id: device.device_id,
+        label: device.label,
+        platform: device.platform,
+      });
+      this.activeSpeakerDeviceId = device.device_id;
+      this.devices = this.devices.map((d) => ({
+        ...d,
+        is_active_speaker: d.device_id === device.device_id,
+      }));
+      this.showToast(
+        device.device_id === this.deviceId
+          ? 'Speaking on this device.'
+          : `Speaking on ${device.label}.`,
+        'ok',
+      );
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not switch active speaker.',
+        'error',
+      );
+    }
+  }
+
+  async toggleDnd(): Promise<void> {
+    const next = !this.isDnd;
+    try {
+      await setDeviceDnd(this.baseUrl, {
+        device_id: this.deviceId,
+        enabled: next,
+      });
+      this.updateLocalDnd(this.deviceId, next);
+      this.showToast(next ? 'Do Not Disturb enabled.' : 'Do Not Disturb off.', 'info');
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not update Do Not Disturb.',
+        'error',
+      );
+    }
+  }
+
+  openLightbox(att: AttachmentRef): void {
+    if (!isImageAttachment(att)) return;
+    this.lightboxAttachment = att;
+  }
+
+  closeLightbox(): void {
+    this.lightboxAttachment = null;
+  }
+
+  addPendingAttachment(att: AttachmentRef): boolean {
+    if (this.pendingAttachments.some((existing) => existing.id === att.id)) {
+      return false;
+    }
+    if (this.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
+      this.showToast(`Up to ${MAX_PENDING_ATTACHMENTS} attachments can be added at once.`, 'info');
+      return false;
+    }
+    this.pendingAttachments = [...this.pendingAttachments, att];
+    return true;
+  }
+
+  removePendingAttachment(id: string): void {
+    this.pendingAttachments = this.pendingAttachments.filter((a) => a.id !== id);
+    if (this.lightboxAttachment?.id === id) {
+      this.lightboxAttachment = null;
+    }
+  }
+
+  clearPendingAttachments(): void {
+    this.pendingAttachments = [];
+  }
+
+  async addAttachmentFromBlob(blob: Blob, filename?: string): Promise<AttachmentRef | null> {
+    if (!this.canCompose) {
+      this.showToast('Configure server URL before attaching files.', 'error');
+      return null;
+    }
+    if (this.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
+      this.showToast(`Up to ${MAX_PENDING_ATTACHMENTS} attachments can be added at once.`, 'info');
+      return null;
+    }
+    if (blob.size === 0) {
+      this.showToast('File is empty.', 'error');
+      return null;
+    }
+    if (blob.size > MAX_ATTACHMENT_BYTES) {
+      const maxMb = Math.round(MAX_ATTACHMENT_BYTES / (1024 * 1024));
+      this.showToast(`File must be ${maxMb} MB or smaller.`, 'error');
+      return null;
+    }
+
+    this.uploadingAttachment = true;
+    try {
+      const uploaded = await uploadAttachment(this.baseUrl, blob, filename);
+      if (this.disposed) return null;
+      this.addPendingAttachment(uploaded);
+      return uploaded;
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not upload attachment.',
+        'error',
+      );
+      return null;
+    } finally {
+      this.uploadingAttachment = false;
+    }
+  }
+
+  async captureAndAttachDesktopScreenshot(mode: ScreenshotMode): Promise<AttachmentRef | null> {
+    if (!this.desktopRuntime) return null;
+    if (!this.canCompose) {
+      this.showToast('Configure server URL before capturing screenshots.', 'error');
+      return null;
+    }
+    if (this.pendingAttachments.length >= MAX_PENDING_ATTACHMENTS) {
+      this.showToast(`Up to ${MAX_PENDING_ATTACHMENTS} attachments can be added at once.`, 'info');
+      return null;
+    }
+    if (this.capturingScreenshot) return null;
+
+    this.capturingScreenshot = true;
+    try {
+      const blob = await captureDesktopScreenshot(mode);
+      if (this.disposed) return null;
+      const uploaded = await uploadAttachment(this.baseUrl, blob, `screenshot-${mode}.png`);
+      if (this.disposed) return null;
+      this.addPendingAttachment(uploaded);
+      this.showToast(`Attached ${screenshotModeLabel(mode).toLowerCase()} screenshot.`, 'ok');
+      return uploaded;
+    } catch (err) {
+      if (!this.disposed) {
+        const msg =
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : `Could not capture ${screenshotModeLabel(mode).toLowerCase()}.`;
+        this.showToast(msg, 'info');
+      }
+      return null;
+    } finally {
+      this.capturingScreenshot = false;
+    }
+  }
+
+  private async maybeAutoCaptureScreenshot(text: string): Promise<string | null> {
+    if (!this.desktopRuntime || this.pendingAttachments.length > 0 || !text) {
+      return null;
+    }
+    const mode = detectDesktopScreenshotCommand(text);
+    if (!mode) return null;
+
+    const label = screenshotModeLabel(mode).toLowerCase();
+    this.showToast(`Capturing ${label}…`, 'info');
+    this.capturingScreenshot = true;
+    try {
+      const blob = await captureDesktopScreenshot(mode);
+      if (this.disposed) return null;
+      const uploaded = await uploadAttachment(this.baseUrl, blob, `screenshot-${mode}.png`);
+      if (this.disposed) return null;
+      this.addPendingAttachment(uploaded);
+      return null;
+    } catch (err) {
+      const reason =
+        err instanceof Error && err.message.trim() ? err.message.trim() : `${label} unavailable`;
+      return `Screenshot skipped (${reason})`;
+    } finally {
+      this.capturingScreenshot = false;
+    }
+  }
+
+  async replyToActive(
+    text: string,
+    via: ReplyVia,
+    opts?: { silentToast?: boolean },
+  ): Promise<boolean> {
+    const target = this.activeMessage;
+    if (!target || target.status !== 'waiting') return false;
+    const trimmed = text.trim();
+    if (!trimmed && this.pendingAttachments.length === 0) return false;
+
+    this.replyBusy = true;
+    try {
+      const captureWarning =
+        via === 'choice' ? null : await this.maybeAutoCaptureScreenshot(trimmed);
+      const attachmentsToSend = [...this.pendingAttachments];
+      const attachmentIds = attachmentsToSend.map((a) => a.id);
+      const resp = await sendReply(
+        this.baseUrl,
+        target.id,
+        {
+          text: trimmed,
+          via,
+          device_id: this.deviceId,
+        },
+        attachmentIds.length > 0 ? attachmentIds : undefined,
+      );
+      this.clearPendingAttachments();
+      this.upsertMessage(resp.message);
+      this.messageRemovedListener?.(resp.message.id);
+      this.recomputeUnread();
+      this.advanceSelectionAfterResolve(resp.message.id);
+      this.setStickyTarget(
+        target.agent_peer,
+        this.resolveSessionSourceForPeer(target.agent_peer),
+        this.formatMessageTargetLabel(target),
+      );
+      if (!this.sessions.some((s) => s.peer === target.agent_peer)) {
+        void this.refreshSessions();
+      }
+      if (captureWarning) {
+        this.showToast(`Reply sent to ${target.agent_peer} · ${captureWarning}.`, 'info');
+      } else if (!opts?.silentToast) {
+        const suffix =
+          attachmentsToSend.length > 0 ? ` with ${describeAttachmentCount(attachmentsToSend)}` : '';
+        this.showToast(`Reply sent to ${target.agent_peer}${suffix}.`, 'ok');
+      }
+      return true;
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not send reply.',
+        'error',
+      );
+      return false;
+    } finally {
+      this.replyBusy = false;
+    }
+  }
+
+  async dispatchToSession(
+    target: RoutableSession,
+    text: string,
+    opts?: { routingNote?: string; silentToast?: boolean },
+  ): Promise<boolean> {
+    const trimmed = text.trim();
+    if (!trimmed && this.pendingAttachments.length === 0) return false;
+
+    const wasDispatchMode = this.composerMode === 'dispatch';
+    this.replyBusy = true;
+    try {
+      const captureWarning = await this.maybeAutoCaptureScreenshot(trimmed);
+      const attachmentsToSend = [...this.pendingAttachments];
+      const attachmentIds = attachmentsToSend.map((a) => a.id);
+      const resp = await sendDispatch(
+        this.baseUrl,
+        {
+          peer: target.peer,
+          source: target.source,
+          text: trimmed,
+          device_id: this.deviceId,
+        },
+        attachmentIds.length > 0 ? attachmentIds : undefined,
+      );
+      this.clearPendingAttachments();
+      const delivered = resp.recipient_listening || target.source === 'agent-bus';
+      const now = new Date().toISOString();
+      this.upsertDispatch({
+        id: resp.id,
+        peer: resp.peer || target.peer,
+        source: target.source,
+        project: target.project,
+        title: target.title ?? null,
+        text: trimmed,
+        from_device: this.deviceId,
+        delivered,
+        created_at: now,
+        delivered_at: delivered ? now : null,
+        ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
+      });
+      this.setStickyTarget(
+        resp.peer || target.peer,
+        target.source,
+        this.formatHandsFreeSessionLabel(target),
+      );
+      if (this.waitingMessages.length === 0 || wasDispatchMode) {
+        this.selectDispatch(resp.id);
+      } else {
+        void this.refreshSessions();
+      }
+      const nick = target.nickname?.trim();
+      const baseTitle = target.title?.trim();
+      const targetName = nick
+        ? baseTitle && baseTitle.toLowerCase() !== nick.toLowerCase()
+          ? `${nick} (${baseTitle})`
+          : nick
+        : baseTitle || resp.peer || target.peer;
+      if (captureWarning) {
+        this.showToast(`Sent to ${nick || resp.peer || target.peer} · ${captureWarning}.`, 'info');
+      } else if (!opts?.silentToast) {
+        const suffix =
+          attachmentsToSend.length > 0 ? ` · ${describeAttachmentCount(attachmentsToSend)}` : '';
+        if (opts?.routingNote) {
+          this.showToast(`Routed → ${targetName} · ${opts.routingNote}${suffix}`, 'ok');
+        } else {
+          this.showToast(`Sent to ${nick || resp.peer || target.peer}${suffix}`, 'ok');
+        }
+      }
+      return true;
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : `Could not send to ${target.peer}.`,
+        'error',
+      );
+      return false;
+    } finally {
+      this.replyBusy = false;
+    }
+  }
+
+  setHandsFreeNotice(
+    text: string,
+    tone: 'info' | 'warn' | 'ok' | 'error' = 'info',
+    durationMs = 3000,
+  ): void {
+    this.handsFreeNotice = { text, tone };
+    if (this.handsFreeNoticeTimer !== null) {
+      window.clearTimeout(this.handsFreeNoticeTimer);
+    }
+    this.handsFreeNoticeTimer = window.setTimeout(() => {
+      this.handsFreeNotice = null;
+      this.handsFreeNoticeTimer = null;
+    }, durationMs);
+  }
+
+  clearHandsFreeNotice(): void {
+    if (this.handsFreeNoticeTimer !== null) {
+      window.clearTimeout(this.handsFreeNoticeTimer);
+      this.handsFreeNoticeTimer = null;
+    }
+    this.handsFreeNotice = null;
+  }
+
+  enqueueHandsFreeUtterance(wavBlob: Blob): void {
+    if (this.disposed || !this.canCompose) return;
+    this.handsFreeQueue.push(wavBlob);
+    if (!this.handsFreeDraining) {
+      void this.drainHandsFreeQueue();
+    }
+  }
+
+  private async drainHandsFreeQueue(): Promise<void> {
+    this.handsFreeDraining = true;
+    try {
+      while (this.handsFreeQueue.length > 0 && !this.disposed) {
+        const nextBlob = this.handsFreeQueue.shift();
+        if (!nextBlob) continue;
+        await this.processHandsFreeUtterance(nextBlob);
+      }
+    } finally {
+      this.handsFreeDraining = false;
+      this.handsFreePhase = 'idle';
+    }
+  }
+
+  private async processHandsFreeUtterance(wavBlob: Blob): Promise<void> {
+    this.handsFreePhase = 'transcribing';
+    try {
+      const res = await transcribeAudio(
+        this.baseUrl,
+        wavBlob,
+        'utterance.wav',
+        this.settings.stripFillers,
+        true,
+      );
+      if (this.disposed) return;
+
+      if (res.speaker_rejected) {
+        const scorePart =
+          typeof res.speaker_score === 'number' ? ` (${res.speaker_score.toFixed(2)})` : '';
+        this.setHandsFreeNotice(`Ignored · other voice${scorePart}`, 'warn', 3000);
+        return;
+      }
+
+      const trimmed = res.text.trim();
+      if (!trimmed) {
+        return;
+      }
+
+      this.handsFreePhase = 'sending';
+      this.handsFreePendingTranscript = trimmed;
+      const sent = await this.routeAndSendHandsFreeText(trimmed);
+      if (sent) {
+        this.handsFreeSentSeq += 1;
+        this.lastHandsFreeSent = {
+          seq: this.handsFreeSentSeq,
+          text: sent.text,
+          targetLabel: sent.targetLabel,
+        };
+        const snippet = sent.text.length > 48 ? `${sent.text.slice(0, 48)}…` : sent.text;
+        this.showToast(`Sent: "${snippet}"`, 'ok');
+      }
+    } catch (err) {
+      if (this.disposed) return;
+      const msg = err instanceof Error ? err.message : 'Transcription failed.';
+      this.setHandsFreeNotice(msg, 'error', 3600);
+    } finally {
+      if (!this.disposed) {
+        this.handsFreePhase = 'idle';
+        this.handsFreePendingTranscript = '';
+      }
+    }
+  }
+
+  private formatHandsFreeSessionLabel(session: RoutableSession): string {
+    const nick = session.nickname?.trim() || this.sessionNicknames[session.peer]?.trim();
+    if (nick) return nick;
+    const title = session.title?.trim();
+    if (title) return title;
+    const project = session.project?.trim();
+    if (project && project !== session.peer) return project;
+    return session.peer;
+  }
+
+  private async routeAndSendHandsFreeText(
+    trimmed: string,
+  ): Promise<{ text: string; targetLabel: string | null } | null> {
+    const activeMsg = this.canReplyToActive ? this.activeMessage : undefined;
+    const isReplyMode = this.composerMode === 'reply' && Boolean(activeMsg);
+    const isWaitingAsk = Boolean(isReplyMode && activeMsg && activeMsg.mode === 'ask');
+    const isWaitingNotify = Boolean(isReplyMode && activeMsg && activeMsg.mode === 'notify');
+
+    if (!isReplyMode && this.pinnedDispatchTarget) {
+      const targetLabel = this.formatHandsFreeSessionLabel(this.pinnedDispatchTarget);
+      const ok = await this.dispatchToSession(this.pinnedDispatchTarget, trimmed, {
+        silentToast: true,
+      });
+      return ok ? { text: trimmed, targetLabel } : null;
+    }
+
+    const hadSessions = this.sessions.length > 0;
+    const sessionsPromise = this.refreshSessions();
+
+    let match: DispatchMatchResponse | null = null;
+    try {
+      const matchOpts =
+        isWaitingNotify && activeMsg
+          ? {
+              activeNotifyPeer: activeMsg.agent_peer,
+              activeNotifyAgeSecs: computeMessageAgeSecs(activeMsg.created_at),
+            }
+          : undefined;
+      match = await matchDispatchTarget(this.baseUrl, trimmed, matchOpts);
+    } catch (err) {
+      // Matcher error should never block replying to an active card or active sticky lock
+      if (!isReplyMode && !this.getActiveStickyTarget()) {
+        const msg = err instanceof Error ? err.message : 'Could not route spoken message.';
+        this.setHandsFreeNotice(msg, 'error', 3500);
+        return null;
+      }
+    }
+
+    if (!hadSessions) {
+      await sessionsPromise;
+    }
+
+    // 1. Explicit agent address at start of sentence ALWAYS wins
+    if (match?.explicit_address && match.matched) {
+      const body = (match.cleaned_body ?? '').trim() || trimmed;
+      if (isReplyMode && activeMsg && match.matched.session.peer === activeMsg.agent_peer) {
+        const targetLabel = this.formatMessageTargetLabel(activeMsg);
+        const ok = await this.replyToActive(body, 'voice', { silentToast: true });
+        return ok ? { text: body, targetLabel } : null;
+      }
+      const ok = await this.dispatchToSession(match.matched.session, body, {
+        silentToast: true,
+      });
+      return ok
+        ? {
+            text: body,
+            targetLabel: this.formatHandsFreeSessionLabel(match.matched.session),
+          }
+        : null;
+    }
+
+    // 2a. Unaddressed speech while a waiting `ask` card is active replies to that `ask` card
+    if (isWaitingAsk && activeMsg) {
+      const targetLabel = this.formatMessageTargetLabel(activeMsg);
+      const ok = await this.replyToActive(trimmed, 'voice', { silentToast: true });
+      return ok ? { text: trimmed, targetLabel } : null;
+    }
+
+    // 2b. Unaddressed follow-up while 60s sticky conversation lock is active
+    const sticky = this.getActiveStickyTarget();
+    if (sticky) {
+      if (isWaitingNotify && activeMsg && activeMsg.agent_peer === sticky.peer) {
+        const targetLabel = this.formatMessageTargetLabel(activeMsg);
+        const ok = await this.replyToActive(trimmed, 'voice', { silentToast: true });
+        return ok ? { text: trimmed, targetLabel } : null;
+      }
+      if (!this.sessions.some((s) => s.peer === sticky.peer)) {
+        await sessionsPromise;
+      }
+      const refreshedSticky = this.getActiveStickyTarget() ?? sticky;
+      const targetSession = this.resolveStickySession(refreshedSticky);
+      const targetLabel = this.formatHandsFreeSessionLabel(targetSession) || refreshedSticky.label;
+      const ok = await this.dispatchToSession(targetSession, trimmed, {
+        silentToast: true,
+      });
+      return ok ? { text: trimmed, targetLabel } : null;
+    }
+
+    // 2c. Fall back to active waiting notify card or normal matchDispatch result
+    if (isWaitingNotify && activeMsg) {
+      const targetLabel = this.formatMessageTargetLabel(activeMsg);
+      const ok = await this.replyToActive(trimmed, 'voice', { silentToast: true });
+      return ok ? { text: trimmed, targetLabel } : null;
+    }
+
+    if (match?.matched) {
+      const body = (match.cleaned_body ?? '').trim() || trimmed;
+      const ok = await this.dispatchToSession(match.matched.session, body, {
+        silentToast: true,
+      });
+      return ok
+        ? {
+            text: body,
+            targetLabel: this.formatHandsFreeSessionLabel(match.matched.session),
+          }
+        : null;
+    }
+
+    const snippet = trimmed.length > 42 ? `${trimmed.slice(0, 42)}…` : trimmed;
+    this.setHandsFreeNotice(`No agent matched: "${snippet}"`, 'warn', 3500);
+    return null;
+  }
+
+  async loadSpeakerStatus(silent = false): Promise<SpeakerProfileStatus | null> {
+    if (!this.canCompose) {
+      this.speakerStatus = null;
+      this.speakerUnavailable = false;
+      this.speakerError = null;
+      return null;
+    }
+    if (!silent) {
+      this.speakerLoading = true;
+      this.speakerError = null;
+    }
+    try {
+      const status = await fetchSpeakerStatus(this.baseUrl);
+      if (this.disposed) return null;
+      this.speakerStatus = status;
+      this.speakerUnavailable = false;
+      this.speakerError = null;
+      return status;
+    } catch (err) {
+      if (this.disposed) return null;
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        this.speakerUnavailable = true;
+        this.speakerStatus = null;
+        this.speakerError = null;
+      } else if (!silent) {
+        this.speakerUnavailable = true;
+        this.speakerError =
+          err instanceof Error ? err.message : 'Could not reach speaker voice lock endpoint.';
+      }
+      return null;
+    } finally {
+      if (!silent) {
+        this.speakerLoading = false;
+      }
+    }
+  }
+
+  async saveSpeakerSettings(patch: UpdateSpeakerSettingsRequest): Promise<boolean> {
+    if (!this.canCompose || this.speakerSaving) return false;
+    this.speakerSaving = true;
+    this.speakerError = null;
+    try {
+      const updated = await updateSpeakerSettings(this.baseUrl, patch);
+      if (this.disposed) return false;
+      this.speakerStatus = updated;
+      this.speakerUnavailable = false;
+      if (patch.enabled !== undefined) {
+        this.showToast(
+          updated.enabled ? 'Speaker voice lock enabled.' : 'Speaker voice lock turned off.',
+          updated.enabled ? 'ok' : 'info',
+        );
+      } else if (patch.threshold !== undefined) {
+        this.showToast(`Voice match threshold set to ${updated.threshold.toFixed(2)}.`, 'ok');
+      } else if (patch.apply_to_ptt !== undefined) {
+        this.showToast(
+          updated.apply_to_ptt
+            ? 'Voice lock now applies to Hands-Free and Hold-to-Talk.'
+            : 'Voice lock applies to Hands-Free only.',
+          'info',
+        );
+      }
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update speaker settings.';
+      this.speakerError = msg;
+      this.showToast(msg, 'error');
+      return false;
+    } finally {
+      this.speakerSaving = false;
+    }
+  }
+
+  async enrollSpeaker(blob: Blob): Promise<SpeakerProfileStatus | null> {
+    if (!this.canCompose || this.speakerSaving) return null;
+    this.speakerSaving = true;
+    this.speakerError = null;
+    try {
+      const res = await enrollSpeakerSample(this.baseUrl, blob, 'enroll.wav');
+      if (this.disposed) return null;
+      this.speakerStatus = res.status;
+      this.speakerUnavailable = false;
+      const count = res.status.sample_count;
+      this.showToast(
+        `Voice sample recorded (${count} ${count === 1 ? 'sample' : 'samples'} enrolled).`,
+        'ok',
+      );
+      return res.status;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not enroll voice sample.';
+      this.speakerError = msg;
+      this.showToast(msg, 'error');
+      return null;
+    } finally {
+      this.speakerSaving = false;
+    }
+  }
+
+  async verifySpeaker(blob: Blob): Promise<SpeakerVerifyResponse | null> {
+    if (!this.canCompose || this.speakerSaving) return null;
+    this.speakerSaving = true;
+    this.speakerError = null;
+    try {
+      const res = await verifySpeakerSample(this.baseUrl, blob, 'verify.wav');
+      if (this.disposed) return null;
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not verify voice sample.';
+      this.speakerError = msg;
+      this.showToast(msg, 'error');
+      return null;
+    } finally {
+      this.speakerSaving = false;
+    }
+  }
+
+  async deleteSpeakerProfile(): Promise<boolean> {
+    if (!this.canCompose || this.speakerSaving) return false;
+    this.speakerSaving = true;
+    this.speakerError = null;
+    try {
+      const updated = await clearSpeakerProfile(this.baseUrl);
+      if (this.disposed) return false;
+      this.speakerStatus = updated;
+      this.speakerUnavailable = false;
+      this.showToast('Voiceprint cleared.', 'info');
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not clear voiceprint.';
+      this.speakerError = msg;
+      this.showToast(msg, 'error');
+      return false;
+    } finally {
+      this.speakerSaving = false;
+    }
+  }
+
+  async loadDictionary(silent = false): Promise<DictionaryResponse | null> {
+    if (!this.canCompose) {
+      this.dictionaryConfig = null;
+      this.dictionaryBuiltinEntries = [];
+      this.dictionaryUnavailable = false;
+      this.dictionaryError = null;
+      return null;
+    }
+    if (!silent) {
+      this.dictionaryLoading = true;
+      this.dictionaryError = null;
+    }
+    try {
+      const res = await fetchDictionary(this.baseUrl);
+      if (this.disposed) return null;
+      this.dictionaryConfig = res.config;
+      this.dictionaryBuiltinEntries = res.builtin_entries;
+      this.dictionaryUnavailable = false;
+      this.dictionaryError = null;
+      return res;
+    } catch (err) {
+      if (this.disposed) return null;
+      if (err instanceof ApiError && (err.status === 404 || err.status === 501)) {
+        this.dictionaryUnavailable = true;
+        this.dictionaryConfig = null;
+        this.dictionaryBuiltinEntries = [];
+        this.dictionaryError = null;
+      } else if (!silent) {
+        this.dictionaryUnavailable = true;
+        this.dictionaryError =
+          err instanceof Error ? err.message : 'Could not reach custom dictionary endpoint.';
+      }
+      return null;
+    } finally {
+      if (!silent) {
+        this.dictionaryLoading = false;
+      }
+    }
+  }
+
+  async saveDictionary(
+    patch: UpdateDictionaryRequest,
+    toastMsg?: string,
+  ): Promise<boolean> {
+    if (!this.canCompose || this.dictionarySaving) return false;
+    this.dictionarySaving = true;
+    this.dictionaryError = null;
+    try {
+      const updated = await updateDictionary(this.baseUrl, patch);
+      if (this.disposed) return false;
+      this.dictionaryConfig = updated.config;
+      this.dictionaryBuiltinEntries = updated.builtin_entries;
+      this.dictionaryUnavailable = false;
+      if (toastMsg) {
+        this.showToast(toastMsg, 'ok');
+      }
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update custom dictionary.';
+      this.dictionaryError = msg;
+      this.showToast(msg, 'error');
+      return false;
+    } finally {
+      this.dictionarySaving = false;
+    }
+  }
+
+  async dismissMessage(id: string): Promise<void> {
+    if (this.replyBusy || this.markingAllRead) return;
+    const target = this.messages.find((m) => m.id === id);
+    if (!target || target.status !== 'waiting') return;
+
+    this.replyBusy = true;
+    try {
+      await dismissMessage(this.baseUrl, target.id);
+      this.markDismissed(target.id);
+      this.messageRemovedListener?.(target.id);
+      this.recomputeUnread();
+      this.advanceSelectionAfterResolve(target.id);
+      this.showToast(
+        target.mode === 'ask' ? 'Message discarded.' : 'Notification dismissed.',
+        'info',
+      );
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not dismiss message.',
+        'error',
+      );
+    } finally {
+      this.replyBusy = false;
+    }
+  }
+
+  async dismissActive(): Promise<void> {
+    const target = this.activeMessage;
+    if (!target || target.status !== 'waiting') return;
+    await this.dismissMessage(target.id);
+  }
+
+  async markAllMessagesRead(): Promise<boolean> {
+    if (!this.canCompose || this.markingAllRead) return false;
+    if (this.unreadCount === 0 && this.waitingMessages.length === 0) return false;
+
+    const prevWaitingIds = this.waitingMessages.map((m) => m.id);
+    this.markingAllRead = true;
+    try {
+      const resp = await markAllMessagesRead(this.baseUrl);
+      if (this.disposed) return false;
+
+      const now = new Date().toISOString();
+      this.messages = this.sortMessages(
+        this.messages.map((m) =>
+          m.status === 'waiting'
+            ? { ...m, status: 'dismissed', replied_at: m.replied_at ?? now }
+            : m,
+        ),
+      );
+      for (const id of prevWaitingIds) {
+        this.messageRemovedListener?.(id);
+      }
+      this.setUnreadCount(resp.unread_count);
+
+      const n = resp.dismissed_count;
+      this.showToast(
+        n === 1 ? 'Marked 1 message read' : `Marked ${n} messages read`,
+        'ok',
+      );
+      return true;
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not mark messages read.',
+        'error',
+      );
+      return false;
+    } finally {
+      this.markingAllRead = false;
+    }
+  }
+
+  async toggleWebPush(): Promise<void> {
+    if (!this.pushSupported || this.pushBusy) return;
+    this.pushBusy = true;
+    this.pushError = null;
+
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const existing = await reg.pushManager.getSubscription();
+
+      if (this.pushSubscribed && existing) {
+        await existing.unsubscribe();
+        this.pushSubscribed = false;
+        this.showToast('Web Push notifications disabled on this device.', 'info');
+        return;
+      }
+
+      const vapidKey = this.serverConfig?.vapid_public_key;
+      if (!vapidKey) {
+        this.pushError = 'Server has no VAPID public key configured.';
+        return;
+      }
+
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        this.pushError = 'Notification permission was not granted.';
+        return;
+      }
+
+      const sub =
+        existing ??
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidKey),
+        }));
+
+      const p256dh = arrayBufferToBase64Url(sub.getKey('p256dh'));
+      const authSecret = arrayBufferToBase64Url(sub.getKey('auth'));
+      await subscribeWebPush(this.baseUrl, {
+        device_id: this.deviceId,
+        endpoint: sub.endpoint,
+        p256dh,
+        auth_secret: authSecret,
+      });
+
+      this.pushSubscribed = true;
+      this.showToast('Web Push enabled for lock-screen alerts.', 'ok');
+    } catch (err) {
+      this.pushError =
+        err instanceof Error ? err.message : 'Could not update Web Push subscription.';
+    } finally {
+      this.pushBusy = false;
+    }
+  }
+
+  private async checkPushSubscription(): Promise<void> {
+    if (!this.pushSupported) return;
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      this.pushSubscribed = Boolean(sub);
+    } catch {
+      this.pushSubscribed = false;
+    }
+  }
+
+  getVoiceSpeed(voiceId: string): number {
+    const raw = this.voiceSpeeds[voiceId];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : 1.0;
+  }
+
+  getSessionSpeed(peer: string): number | null {
+    const raw = this.sessionSpeeds[peer];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+  }
+
+  async cycleVoiceSpeed(voiceId: string): Promise<number> {
+    const current = this.getVoiceSpeed(voiceId);
+    let closestIdx = 0;
+    let bestDiff = Number.POSITIVE_INFINITY;
+    for (let i = 0; i < VOICE_SPEED_STEPS.length; i += 1) {
+      const diff = Math.abs(VOICE_SPEED_STEPS[i] - current);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        closestIdx = i;
+      }
+    }
+    const next = VOICE_SPEED_STEPS[(closestIdx + 1) % VOICE_SPEED_STEPS.length] ?? 1.0;
+    const ok = await this.setVoiceConfig({
+      voice_speed: { voice_id: voiceId, speed: next },
+    });
+    return ok ? this.getVoiceSpeed(voiceId) : current;
+  }
+
+  private rememberIntroVoice(voiceId: string | null | undefined): void {
+    const normalized = normalizeVoiceSetting(voiceId, 'none');
+    if (!normalized) return;
+    this.lastIntroVoice = normalized;
+    saveLastIntroVoice(normalized);
+  }
+
+  async toggleIntroMuted(): Promise<boolean> {
+    if (this.activeIntroVoice) {
+      this.rememberIntroVoice(this.activeIntroVoice);
+      return this.setVoiceConfig({ intro_voice: 'none' });
+    }
+    const restore = this.lastIntroVoice || DEFAULT_INTRO_VOICE;
+    return this.setVoiceConfig({ intro_voice: restore });
+  }
+
+  private applyVoicesCatalog(
+    catalog: VoicesCatalogResponse,
+    preserveExistingPresets = false,
+  ): void {
+    if (!preserveExistingPresets || (Array.isArray(catalog.voices) && catalog.voices.length > 0)) {
+      this.voicePresets = catalog.voices ?? [];
+    }
+    this.activeDefaultVoice = normalizeVoiceSetting(catalog.default_voice, 'auto');
+    this.activeIntroVoice = normalizeVoiceSetting(catalog.intro_voice, 'none');
+    if (this.activeIntroVoice) {
+      this.rememberIntroVoice(this.activeIntroVoice);
+    }
+    this.voiceSpeeds = catalog.voice_speeds ? { ...catalog.voice_speeds } : {};
+    if (catalog.session_voices !== undefined) {
+      this.sessionVoices = { ...catalog.session_voices };
+    } else if (!preserveExistingPresets) {
+      this.sessionVoices = {};
+    }
+    this.sessionSpeeds = catalog.session_speeds ? { ...catalog.session_speeds } : {};
+    this.activeVoiceModel = catalog.active_model ?? null;
+    this.voiceModels = catalog.models ?? [];
+    if (catalog.tts_provider) {
+      this.voiceTtsProvider = catalog.tts_provider;
+    }
+    const normalizedPause = normalizePausePreset(catalog.pause_preset);
+    if (normalizedPause) {
+      this.activePausePreset = normalizedPause;
+      this.pausePresetAvailable = true;
+    } else if (!preserveExistingPresets) {
+      this.activePausePreset = DEFAULT_PAUSE_PRESET;
+      this.pausePresetAvailable = false;
+    }
+    const normalizedProvider = normalizeVoiceProviderPreference(catalog.preferred_voice_provider);
+    if (normalizedProvider) {
+      this.preferredVoiceProvider = normalizedProvider;
+    } else if (!preserveExistingPresets) {
+      this.preferredVoiceProvider = DEFAULT_VOICE_PROVIDER_PREFERENCE;
+    }
+  }
+
+  async loadVoicesCatalog(): Promise<void> {
+    if (this.desktopRuntime && !this.baseUrl) {
+      this.voicePresets = [];
+      this.activeDefaultVoice = null;
+      this.activeIntroVoice = null;
+      this.voiceSpeeds = {};
+      this.sessionVoices = {};
+      this.sessionSpeeds = {};
+      this.activeVoiceModel = null;
+      this.voiceModels = [];
+      this.activePausePreset = DEFAULT_PAUSE_PRESET;
+      this.preferredVoiceProvider = DEFAULT_VOICE_PROVIDER_PREFERENCE;
+      this.voiceTtsProvider = null;
+      this.pausePresetAvailable = false;
+      this.voicesError = null;
+      return;
+    }
+    this.voicesLoading = true;
+    this.voicesError = null;
+    try {
+      const catalog = await fetchVoicesCatalog(this.baseUrl);
+      this.applyVoicesCatalog(catalog);
+    } catch (err) {
+      this.voicesError =
+        err instanceof Error ? err.message : 'Could not load voice presets.';
+    } finally {
+      this.voicesLoading = false;
+    }
+  }
+
+  async setSessionVoice(peer: string, voiceId: string | null): Promise<void> {
+    if (this.voicesSaving || !this.canCompose) return;
+    this.voicesSaving = true;
+    this.voicesError = null;
+    try {
+      const updated = await updateVoiceConfig(this.baseUrl, {
+        session_voice: { peer, voice_id: voiceId },
+      });
+      this.applyVoicesCatalog(updated, true);
+      if (updated.session_voices === undefined) {
+        const next = { ...this.sessionVoices };
+        if (voiceId) {
+          next[peer] = voiceId;
+        } else {
+          delete next[peer];
+        }
+        this.sessionVoices = next;
+      }
+
+      const session = this.sessions.find((s) => s.peer === peer);
+      const sessionName = session?.title?.trim() || session?.project?.trim() || peer;
+      if (voiceId) {
+        const match = findVoicePreset(this.voicePresets, voiceId);
+        const voiceLabel = match ? match.label : voiceId;
+        this.showToast(`Voice for ${sessionName} set to ${voiceLabel}.`, 'ok');
+      } else {
+        this.showToast(`Voice override cleared for ${sessionName}.`, 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update session voice.';
+      this.voicesError = msg;
+      this.showToast(msg, 'error');
+    } finally {
+      this.voicesSaving = false;
+    }
+  }
+
+  async setSessionSpeed(peer: string, speed: number | null): Promise<void> {
+    if (this.voicesSaving || !this.canCompose) return;
+    const normalizedSpeed =
+      speed === null
+        ? null
+        : Math.round(Math.max(MIN_TTS_SPEED, Math.min(MAX_TTS_SPEED, speed)) * 100) / 100;
+    this.voicesSaving = true;
+    this.voicesError = null;
+    try {
+      const updated = await updateVoiceConfig(this.baseUrl, {
+        session_speed: { peer, speed: normalizedSpeed },
+      });
+      this.applyVoicesCatalog(updated, true);
+
+      if (normalizedSpeed !== null) {
+        const saved = this.getSessionSpeed(peer) ?? normalizedSpeed;
+        this.showToast(`Speed ${formatVoiceSpeed(saved)} saved`, 'ok');
+      } else {
+        this.showToast('Speed reset to default', 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not update session speed.';
+      this.voicesError = msg;
+      this.showToast(msg, 'error');
+    } finally {
+      this.voicesSaving = false;
+    }
+  }
+
+  async setActiveVoiceModel(modelId: string): Promise<void> {
+    if (this.voiceModelSwitching || modelId === this.activeVoiceModel) return;
+    this.voiceModelSwitching = true;
+    this.voicesError = null;
+    try {
+      const updated = await updateVoiceConfig(this.baseUrl, { model_id: modelId });
+      this.applyVoicesCatalog(updated, true);
+      const targetId = this.activeVoiceModel ?? modelId;
+      const matched = this.voiceModels.find((m) => m.id === targetId);
+      const label = matched ? matched.label : targetId;
+      this.showToast(`Switched speech model to ${label}`, 'ok');
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not switch speech model.';
+      this.voicesError = message;
+      this.showToast(message, 'error');
+    } finally {
+      this.voiceModelSwitching = false;
+    }
+  }
+
+  async setPausePreset(preset: PausePreset): Promise<boolean> {
+    if (preset === this.activePausePreset) return true;
+    return this.setVoiceConfig({ pause_preset: preset });
+  }
+
+  async setPreferredVoiceProvider(pref: VoiceProviderPreference): Promise<boolean> {
+    if (pref === this.preferredVoiceProvider) return true;
+    return this.setVoiceConfig({ preferred_voice_provider: pref });
+  }
+
+  async setVoiceConfig(patch: UpdateVoiceConfigRequest): Promise<boolean> {
+    if (this.voicesSaving) return false;
+    this.voicesSaving = true;
+    try {
+      const updated = await updateVoiceConfig(this.baseUrl, patch);
+      this.applyVoicesCatalog(updated, true);
+      if (patch.pause_preset !== undefined && !normalizePausePreset(updated.pause_preset)) {
+        this.activePausePreset = patch.pause_preset;
+      }
+      if (
+        patch.preferred_voice_provider !== undefined &&
+        !normalizeVoiceProviderPreference(updated.preferred_voice_provider)
+      ) {
+        this.preferredVoiceProvider = patch.preferred_voice_provider;
+      }
+      this.voicesError = null;
+
+      if (
+        patch.preferred_voice_provider !== undefined &&
+        patch.pause_preset === undefined &&
+        patch.default_voice === undefined &&
+        patch.intro_voice === undefined &&
+        patch.voice_speed === undefined
+      ) {
+        const saved = this.preferredVoiceProvider;
+        if (saved === 'google_chirp') {
+          this.showToast('Agent voices restricted to Google Chirp.', 'ok');
+        } else if (saved === 'local') {
+          this.showToast('Agent voices restricted to Local (Qwen).', 'ok');
+        } else {
+          this.showToast('Agent voice source set to All providers.', 'info');
+        }
+      } else if (
+        patch.pause_preset !== undefined &&
+        patch.default_voice === undefined &&
+        patch.intro_voice === undefined &&
+        patch.voice_speed === undefined &&
+        patch.preferred_voice_provider === undefined
+      ) {
+        const saved = this.activePausePreset;
+        const label =
+          saved === 'off'
+            ? 'Off'
+            : saved === 'brisk'
+              ? 'Brisk'
+              : saved === 'balanced'
+                ? 'Balanced'
+                : 'Studio';
+        this.showToast(`Sentence pauses set to ${label}.`, saved === 'off' ? 'info' : 'ok');
+      } else if (
+        patch.voice_speed !== undefined &&
+        patch.default_voice === undefined &&
+        patch.intro_voice === undefined &&
+        patch.pause_preset === undefined &&
+        patch.preferred_voice_provider === undefined
+      ) {
+        const match = findVoicePreset(this.voicePresets, patch.voice_speed.voice_id);
+        const label = match ? match.label : patch.voice_speed.voice_id;
+        const savedSpeed = this.getVoiceSpeed(patch.voice_speed.voice_id);
+        const formatted = formatVoiceSpeed(savedSpeed);
+        if (Math.abs(savedSpeed - 1.0) < 0.001) {
+          this.showToast(`${label} speed reset to ${formatted}.`, 'info');
+        } else {
+          this.showToast(`${label} speed set to ${formatted}.`, 'ok');
+        }
+      } else if (
+        patch.default_voice !== undefined &&
+        patch.intro_voice === undefined &&
+        patch.voice_speed === undefined &&
+        patch.pause_preset === undefined &&
+        patch.preferred_voice_provider === undefined
+      ) {
+        if (patch.default_voice === 'auto' || !this.activeDefaultVoice) {
+          this.showToast('Main voice set to per-agent.', 'ok');
+        } else {
+          const match = findVoicePreset(this.voicePresets, this.activeDefaultVoice);
+          this.showToast(
+            `Main voice set to ${match ? match.label : this.activeDefaultVoice}.`,
+            'ok',
+          );
+        }
+      } else if (
+        patch.intro_voice !== undefined &&
+        patch.default_voice === undefined &&
+        patch.voice_speed === undefined &&
+        patch.pause_preset === undefined &&
+        patch.preferred_voice_provider === undefined
+      ) {
+        if (patch.intro_voice === 'none' || !this.activeIntroVoice) {
+          const remembered = findVoicePreset(this.voicePresets, this.lastIntroVoice);
+          this.showToast(
+            `Spoken intro muted (${remembered ? remembered.label : this.lastIntroVoice} saved).`,
+            'info',
+          );
+        } else {
+          this.rememberIntroVoice(this.activeIntroVoice);
+          const match = findVoicePreset(this.voicePresets, this.activeIntroVoice);
+          this.showToast(
+            `Spoken intro active: ${match ? match.label : this.activeIntroVoice}.`,
+            'ok',
+          );
+        }
+      } else {
+        this.showToast('Voice settings updated.', 'ok');
+      }
+      return true;
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not update voice settings.',
+        'error',
+      );
+      return false;
+    } finally {
+      this.voicesSaving = false;
+    }
+  }
+
+  private applyDispatchConfig(cfg: DispatchConfigResponse): void {
+    if (cfg.default_target !== undefined) {
+      const saved = cfg.default_target?.trim() || null;
+      this.defaultDispatchTarget = saved;
+      if (this.serverConfig) {
+        this.serverConfig = {
+          ...this.serverConfig,
+          default_dispatch_target: saved,
+        };
+      }
+    }
+    if (typeof cfg.friendly_names_enabled === 'boolean') {
+      this.friendlyNamesEnabled = cfg.friendly_names_enabled;
+    }
+    if (cfg.session_nicknames !== undefined) {
+      this.sessionNicknames = { ...cfg.session_nicknames };
+    }
+  }
+
+  async setDefaultDispatchTarget(target: string | null): Promise<boolean> {
+    if (this.defaultDispatchSaving || !this.canCompose) return false;
+    this.defaultDispatchSaving = true;
+    const trimmed = target?.trim() ?? '';
+    const payload = trimmed ? trimmed : null;
+    try {
+      const res = await updateDispatchConfig(this.baseUrl, { default_target: payload });
+      this.applyDispatchConfig(res);
+      const saved = res.default_target?.trim() || null;
+      if (saved) {
+        this.showToast(`Default catch-all session set to "${saved}".`, 'ok');
+      } else {
+        this.showToast('Default catch-all session cleared.', 'info');
+      }
+      return true;
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not update default catch-all session.',
+        'error',
+      );
+      return false;
+    } finally {
+      this.defaultDispatchSaving = false;
+    }
+  }
+
+  async setFriendlyNamesEnabled(enabled: boolean): Promise<void> {
+    if (this.friendlyNamesSaving || !this.canCompose) return;
+    this.friendlyNamesSaving = true;
+    try {
+      const res = await updateDispatchConfig(this.baseUrl, {
+        friendly_names_enabled: enabled,
+      });
+      this.applyDispatchConfig(res);
+      if (res.friendly_names_enabled === undefined) {
+        this.friendlyNamesEnabled = enabled;
+      }
+      await this.refreshSessions();
+      this.showToast(
+        this.friendlyNamesEnabled
+          ? 'Friendly agent names enabled.'
+          : 'Friendly agent names turned off.',
+        this.friendlyNamesEnabled ? 'ok' : 'info',
+      );
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : 'Could not update friendly agent names.',
+        'error',
+      );
+    } finally {
+      this.friendlyNamesSaving = false;
+    }
+  }
+
+  async setSessionNickname(peer: string, nickname: string | null): Promise<void> {
+    if (this.friendlyNamesSaving || !this.canCompose) return;
+    this.friendlyNamesSaving = true;
+    const trimmed = nickname?.trim() ?? '';
+    const payload = trimmed ? trimmed : null;
+    try {
+      const res = await updateDispatchConfig(this.baseUrl, {
+        session_nickname: { peer, nickname: payload },
+      });
+      this.applyDispatchConfig(res);
+      if (res.session_nicknames === undefined) {
+        const next = { ...this.sessionNicknames };
+        if (payload) {
+          next[peer] = payload;
+        } else {
+          delete next[peer];
+        }
+        this.sessionNicknames = next;
+      }
+      await this.refreshSessions();
+      if (payload) {
+        this.showToast(`Named ${peer} as ${payload}`, 'ok');
+      } else {
+        this.showToast(`Reset callsign for ${peer}`, 'info');
+      }
+    } catch (err) {
+      this.showToast(
+        err instanceof Error ? err.message : `Could not update callsign for ${peer}.`,
+        'error',
+      );
+    } finally {
+      this.friendlyNamesSaving = false;
+    }
+  }
+
+  private async loadConfig(): Promise<void> {
+    this.configError = null;
+    try {
+      const [config, dispatchCfg] = await Promise.all([
+        fetchConfig(this.baseUrl),
+        fetchDispatchConfig(this.baseUrl).catch(() => null),
+      ]);
+      this.serverConfig = config;
+      this.defaultDispatchTarget = config?.default_dispatch_target?.trim() || null;
+      if (dispatchCfg) {
+        this.applyDispatchConfig(dispatchCfg);
+      }
+      void this.loadSpeakerStatus(true);
+      void this.loadDictionary(true);
+    } catch (err) {
+      this.configError = err instanceof Error ? err.message : 'Server unreachable.';
+    }
+  }
+
+  private async registerSelf(): Promise<void> {
+    try {
+      await registerDevice(this.baseUrl, {
+        device_id: this.deviceId,
+        label: this.deviceLabel,
+        platform: this.platform,
+      });
+    } catch {
+      // SSE reconnect will retry on connection
+    }
+  }
+
+  private connectStream(): void {
+    this.closeStream();
+    if (this.disposed) return;
+
+    this.connectionState = this.reconnectAttempt === 0 ? 'connecting' : 'reconnecting';
+    const url = apiUrl(this.baseUrl, `/stream?device_id=${encodeURIComponent(this.deviceId)}`);
+
+    try {
+      const es = new EventSource(url);
+      this.eventSource = es;
+
+      const touchActivity = () => {
+        this.lastStreamActivityAt = Date.now();
+      };
+
+      es.onopen = () => {
+        if (this.disposed || this.eventSource !== es) return;
+        touchActivity();
+        this.connectionState = 'connected';
+        this.reconnectAttempt = 0;
+        if (this.streamWatchdogTimer !== null) {
+          window.clearInterval(this.streamWatchdogTimer);
+        }
+        this.streamWatchdogTimer = window.setInterval(() => {
+          if (this.disposed || this.eventSource !== es) return;
+          if (Date.now() - this.lastStreamActivityAt > 45_000) {
+            this.reconnectAttempt = Math.max(this.reconnectAttempt, 1);
+            this.closeStream();
+            this.connectStream();
+          }
+        }, 15_000);
+        void this.registerSelf();
+        void this.refreshSessions();
+        if (!this.serverConfig) {
+          void this.loadConfig();
+        }
+      };
+
+      const handleRaw = (rawData: string) => {
+        touchActivity();
+        if (!rawData) return;
+        try {
+          const event = JSON.parse(rawData) as StreamEvent;
+          this.applyStreamEvent(event);
+        } catch {
+          // Ignore non-JSON keepalive comments
+        }
+      };
+
+      es.onmessage = (ev: MessageEvent<string>) => {
+        handleRaw(ev.data);
+      };
+
+      es.addEventListener('ping', () => {
+        touchActivity();
+      });
+
+      for (const evtName of STREAM_EVENT_TYPES) {
+        es.addEventListener(evtName, (ev: Event) => {
+          const msgEv = ev as MessageEvent<string>;
+          handleRaw(msgEv.data);
+        });
+      }
+
+      es.onerror = () => {
+        this.closeStream();
+        if (this.disposed) return;
+        this.connectionState = navigator.onLine === false ? 'offline' : 'reconnecting';
+        const delayMs = Math.min(15000, 1000 * 2 ** Math.min(this.reconnectAttempt, 4));
+        this.reconnectAttempt += 1;
+        this.reconnectTimer = window.setTimeout(() => {
+          this.connectStream();
+        }, delayMs);
+      };
+    } catch {
+      this.connectionState = 'offline';
+    }
+  }
+
+  private closeStream(): void {
+    if (this.streamWatchdogTimer !== null) {
+      window.clearInterval(this.streamWatchdogTimer);
+      this.streamWatchdogTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.eventSource) {
+      this.eventSource.close();
+      this.eventSource = null;
+    }
+  }
+
+  private applyStreamEvent(event: StreamEvent): void {
+    switch (event.type) {
+      case 'queue_snapshot': {
+        const prevWaitingIds = new Set(
+          this.messages.filter((m) => m.status === 'waiting').map((m) => m.id),
+        );
+        this.messages = this.sortMessages(event.messages);
+        this.dispatches = this.sortDispatches(event.dispatches ?? []);
+        this.devices = event.devices;
+        this.activeSpeakerDeviceId = event.active_speaker_device_id;
+        this.setUnreadCount(event.unread_count);
+
+        const nextWaitingIds = new Set(
+          this.messages.filter((m) => m.status === 'waiting').map((m) => m.id),
+        );
+        for (const id of prevWaitingIds) {
+          if (!nextWaitingIds.has(id)) {
+            this.messageRemovedListener?.(id);
+          }
+        }
+
+        if (this.pendingDeepLinkId) {
+          const target = this.messages.find((m) => m.id === this.pendingDeepLinkId);
+          if (target) {
+            this.selectedDispatchId = null;
+            this.selectedMessageId = target.id;
+            this.pendingDeepLinkId = null;
+          }
+        }
+        if (
+          this.selectedDispatchId &&
+          !this.dispatches.some((d) => d.id === this.selectedDispatchId)
+        ) {
+          this.selectedDispatchId = null;
+        }
+        if (
+          !this.selectedMessageId ||
+          !this.messages.some((m) => m.id === this.selectedMessageId)
+        ) {
+          this.selectedMessageId = this.waitingAskMessages[0]?.id ?? this.messages[0]?.id ?? null;
+        }
+        break;
+      }
+
+      case 'message_created': {
+        const alreadyKnown = this.messages.some((m) => m.id === event.message.id);
+        const viewingWaitingAsk = Boolean(
+          !this.activeDispatch &&
+            this.activeMessage &&
+            this.activeMessage.status === 'waiting' &&
+            this.activeMessage.mode === 'ask',
+        );
+        this.upsertMessage(event.message);
+        this.setUnreadCount(event.unread_count);
+
+        if (!alreadyKnown && event.message.status === 'waiting' && !viewingWaitingAsk) {
+          this.selectedDispatchId = null;
+          this.selectedMessageId = event.message.id;
+        } else if (!this.activeDispatch && !viewingWaitingAsk) {
+          this.selectedMessageId = event.message.id;
+        }
+        if (!alreadyKnown && event.message.status === 'waiting') {
+          if (this.isActiveSpeaker) {
+            this.autoAcknowledgeOlderNotifications(event.message.id);
+          }
+          this.messageCreatedListener?.(event.message);
+        }
+        break;
+      }
+
+      case 'message_audio_ready': {
+        this.messages = this.messages.map((m) =>
+          m.id === event.id
+            ? {
+                ...m,
+                audio_url: event.audio_url ?? m.audio_url,
+                duration_ms: event.duration_ms ?? m.duration_ms,
+              }
+            : m,
+        );
+        this.messageAudioReadyListener?.(
+          event.id,
+          event.audio_url ?? null,
+          event.duration_ms ?? null,
+          event.error ?? null,
+        );
+        break;
+      }
+
+      case 'message_replied': {
+        this.upsertMessage(event.message);
+        this.setUnreadCount(event.unread_count);
+        this.messageRemovedListener?.(event.message.id);
+        this.advanceSelectionAfterResolve(event.message.id);
+        break;
+      }
+
+      case 'message_dismissed': {
+        this.markDismissed(event.id);
+        this.setUnreadCount(event.unread_count);
+        this.messageRemovedListener?.(event.id);
+        this.advanceSelectionAfterResolve(event.id);
+        break;
+      }
+
+      case 'dispatch_sent': {
+        this.upsertDispatch(event.dispatch);
+        break;
+      }
+
+      case 'dispatch_delivered': {
+        if (event.ids.length === 0) break;
+        const idSet = new Set(event.ids);
+        const now = new Date().toISOString();
+        this.dispatches = this.dispatches.map((d) =>
+          idSet.has(d.id)
+            ? { ...d, delivered: true, delivered_at: d.delivered_at ?? now }
+            : d,
+        );
+        break;
+      }
+
+      case 'speaker_changed': {
+        this.activeSpeakerDeviceId = event.active_speaker_device_id;
+        this.devices = event.devices;
+        break;
+      }
+
+      case 'dnd_changed': {
+        this.updateLocalDnd(event.device_id, event.enabled);
+        break;
+      }
+
+      case 'open_url': {
+        this.handleOpenUrlEvent(event);
+        break;
+      }
+    }
+  }
+
+  private handleOpenUrlEvent(ev: OpenUrlEvent): void {
+    if (this.nativeAndroidRuntime) return;
+    if (ev.target_device !== this.deviceId) return;
+    const cleanUrl = ev.url.trim();
+    if (!isSafeExternalUrl(cleanUrl)) return;
+
+    let hostname: string;
+    try {
+      const parsed = new URL(cleanUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      hostname = parsed.hostname;
+    } catch {
+      return;
+    }
+
+    const now = Date.now();
+    for (const [seenUrl, ts] of this.recentOpenUrls) {
+      if (now - ts >= 5000) {
+        this.recentOpenUrls.delete(seenUrl);
+      }
+    }
+    const prev = this.recentOpenUrls.get(cleanUrl);
+    if (prev !== undefined && now - prev < 5000) {
+      return;
+    }
+    this.recentOpenUrls.set(cleanUrl, now);
+
+    const normalized: OpenUrlEvent = { ...ev, url: cleanUrl };
+
+    if (!this.settings.allowRemoteOpen) {
+      this.pendingOpenUrl = normalized;
+      return;
+    }
+
+    if (this.desktopRuntime) {
+      void openExternalUrl(cleanUrl).then((ok) => {
+        if (this.disposed) return;
+        if (ok) {
+          this.showToast(`Opened ${hostname} in browser`, 'ok');
+        } else {
+          this.pendingOpenUrl = normalized;
+        }
+      });
+      return;
+    }
+
+    if (typeof window !== 'undefined') {
+      const win = window.open(cleanUrl, '_blank', 'noopener,noreferrer');
+      if (win) {
+        this.showToast(`Opened ${hostname} in browser`, 'ok');
+      } else {
+        this.pendingOpenUrl = normalized;
+      }
+    }
+  }
+
+  openPendingUrl(): void {
+    const item = this.pendingOpenUrl;
+    if (!item) return;
+    this.pendingOpenUrl = null;
+    const cleanUrl = item.url.trim();
+    if (!isSafeExternalUrl(cleanUrl)) return;
+    let hostname = cleanUrl;
+    try {
+      hostname = new URL(cleanUrl).hostname;
+    } catch {
+      // keep fallback
+    }
+    void openExternalUrl(cleanUrl).then((ok) => {
+      if (this.disposed) return;
+      if (ok) {
+        this.showToast(`Opened ${hostname} in browser`, 'ok');
+      }
+    });
+  }
+
+  dismissPendingUrl(): void {
+    this.pendingOpenUrl = null;
+  }
+
+  private upsertDispatch(dispatch: SentDispatchItem): void {
+    const idx = this.dispatches.findIndex((d) => d.id === dispatch.id);
+    if (idx >= 0) {
+      const existing = this.dispatches[idx];
+      const copy = [...this.dispatches];
+      copy[idx] = {
+        ...existing,
+        ...dispatch,
+        delivered: existing.delivered || dispatch.delivered,
+        delivered_at: dispatch.delivered_at ?? existing.delivered_at ?? null,
+        attachments: dispatch.attachments?.length ? dispatch.attachments : existing.attachments,
+      };
+      this.dispatches = this.sortDispatches(copy);
+    } else {
+      this.dispatches = this.sortDispatches([dispatch, ...this.dispatches]);
+    }
+  }
+
+  private sortDispatches(list: SentDispatchItem[]): SentDispatchItem[] {
+    return [...list]
+      .sort((a, b) => compareCreatedDesc(a.created_at, b.created_at))
+      .slice(0, 30);
+  }
+
+  private upsertMessage(msg: VoiceMessage): void {
+    const idx = this.messages.findIndex((m) => m.id === msg.id);
+    if (idx >= 0) {
+      const copy = [...this.messages];
+      copy[idx] = msg;
+      this.messages = this.sortMessages(copy);
+    } else {
+      this.messages = this.sortMessages([msg, ...this.messages]);
+    }
+  }
+
+  private markDismissed(id: string): void {
+    this.messages = this.sortMessages(
+      this.messages.map((m) => (m.id === id ? { ...m, status: 'dismissed' } : m)),
+    );
+  }
+
+  private sortMessages(list: VoiceMessage[]): VoiceMessage[] {
+    return [...list].sort((a, b) => compareCreatedDesc(a.created_at, b.created_at));
+  }
+
+  private advanceSelectionAfterResolve(resolvedId: string): void {
+    if (this.selectedMessageId !== resolvedId) return;
+    // Only auto-advance to another blocking `ask` question; otherwise keep
+    // the latest conversation visible instead of jumping back to old notifications.
+    const nextAsk = this.waitingAskMessages[0];
+    if (nextAsk) {
+      this.selectedMessageId = nextAsk.id;
+    }
+  }
+
+  private autoAcknowledgeOlderNotifications(newestId: string): void {
+    const staleNotifies = this.messages.filter(
+      (m) => m.id !== newestId && m.status === 'waiting' && m.mode === 'notify',
+    );
+    for (const msg of staleNotifies) {
+      this.markDismissed(msg.id);
+      void dismissMessage(this.baseUrl, msg.id).catch(() => {});
+    }
+    if (staleNotifies.length > 0) {
+      this.recomputeUnread();
+    }
+  }
+
+  private updateLocalDnd(deviceId: string, enabled: boolean): void {
+    const exists = this.devices.some((d) => d.device_id === deviceId);
+    if (exists) {
+      this.devices = this.devices.map((d) =>
+        d.device_id === deviceId ? { ...d, dnd_enabled: enabled } : d,
+      );
+    } else if (deviceId === this.deviceId) {
+      this.devices = [
+        ...this.devices,
+        {
+          device_id: this.deviceId,
+          label: this.deviceLabel,
+          platform: this.platform,
+          is_active_speaker: this.isActiveSpeaker,
+          dnd_enabled: enabled,
+          last_seen_at: new Date().toISOString(),
+          online: this.connectionState === 'connected',
+        },
+      ];
+    }
+  }
+
+  private recomputeUnread(): void {
+    this.setUnreadCount(this.waitingMessages.length);
+  }
+
+  private setUnreadCount(count: number): void {
+    this.unreadCount = count;
+    if (this.desktopRuntime) {
+      void syncTauriUnreadCount(count);
+    }
+    if (typeof document !== 'undefined') {
+      document.title = count > 0 ? `(${count}) VoxLoop` : 'VoxLoop';
+    }
+  }
+}

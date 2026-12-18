@@ -1,0 +1,21 @@
+[VoxLoop Popover]
+Description=VoxLoop Popover
+above=true
+aboverule=2
+desktops=\0
+desktopsrule=2
+noborder=true
+noborderrule=2
+position=1526,464
+positionrule=4
+size=378,560
+sizerule=2
+skippager=true
+skippagerrule=2
+skipswitcher=true
+skipswitcherrule=2
+skiptaskbar=true
+skiptaskbarrule=2
+wmclass=voxloop-desktop
+wmclasscomplete=false
+wmclassmatch=1

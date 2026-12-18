@@ -1,0 +1,29 @@
+#!/bin/sh
+# Launch VoxLoop desktop, picking up the `input` group automatically
+# when the user is a member in /etc/group but the current login session
+# hasn't refreshed supplementary groups yet (so Linux evdev PTT works immediately).
+
+BIN="/usr/bin/voxloop-desktop"
+if [ ! -x "$BIN" ]; then
+  BIN="$(command -v voxloop-desktop 2>/dev/null || printf '%s' "$HOME/.local/bin/voxloop-desktop")"
+fi
+
+shell_quote() {
+  # Wrap argument in POSIX single quotes, escaping embedded single quotes as '\''
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+USER_NAME="${USER:-$(id -un)}"
+if ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx input; then
+  if getent group input 2>/dev/null | awk -F: '{print $4}' | tr ',' '\n' | grep -qx "$USER_NAME"; then
+    if command -v sg >/dev/null 2>&1; then
+      CMD="exec $(shell_quote "$BIN")"
+      for arg in "$@"; do
+        CMD="$CMD $(shell_quote "$arg")"
+      done
+      exec sg input -c "$CMD"
+    fi
+  fi
+fi
+
+exec "$BIN" "$@"

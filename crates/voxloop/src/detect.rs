@@ -1,0 +1,640 @@
+use crate::config::non_empty_env;
+use serde::Serialize;
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use voxloop_core::{HarnessKind, deterministic_voice_for_peer};
+
+#[cfg(target_os = "linux")]
+use std::fs;
+
+const AGY_HTTP_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_HTTP_RESPONSE_BYTES: u64 = 1024 * 1024;
+const SUMMARY_MAX_CHARS: usize = 80;
+const PROJECT_SLUG_MAX_CHARS: usize = 24;
+#[cfg(target_os = "linux")]
+const MAX_PROC_ANCESTOR_HOPS: usize = 16;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DetectedSession {
+    pub harness: Option<HarnessKind>,
+    pub session_id: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentContext {
+    pub agent_peer: String,
+    pub harness: HarnessKind,
+    pub host: String,
+    pub project: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    pub voice_id: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ContextOverrides<'a> {
+    pub peer: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub voice: Option<&'a str>,
+}
+
+pub fn detect_context(overrides: ContextOverrides<'_>) -> AgentContext {
+    let session = detect_session();
+    let harness = session.harness.unwrap_or(HarnessKind::Other);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    let project = overrides
+        .project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| detect_project_name(&cwd));
+
+    let agent_peer = overrides
+        .peer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_peer_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| derive_peer_name(harness, &project, session.session_id.as_deref()));
+
+    let voice_id = overrides
+        .voice
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| deterministic_voice_for_peer(&agent_peer).to_string());
+
+    AgentContext {
+        agent_peer,
+        harness,
+        host: detect_hostname(),
+        project,
+        session_id: session.session_id,
+        session_title: session.title,
+        voice_id,
+    }
+}
+
+pub fn detect_session() -> DetectedSession {
+    // 1. Antigravity
+    let agy_conv_id = non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
+    let agy_addr = non_empty_env("ANTIGRAVITY_LS_ADDRESS");
+    if agy_conv_id.is_some() || agy_addr.is_some() {
+        let title = match (&agy_addr, &agy_conv_id) {
+            (Some(addr), Some(conv_id)) => {
+                let csrf = non_empty_env("ANTIGRAVITY_CSRF_TOKEN");
+                fetch_antigravity_title(addr, conv_id, csrf.as_deref())
+            }
+            _ => None,
+        };
+        return DetectedSession {
+            harness: Some(HarnessKind::Agy),
+            session_id: agy_conv_id,
+            title,
+        };
+    }
+
+    // 2. Claude Code (Linux /proc ancestor walk -> ~/.claude/sessions/<ppid>.json)
+    if let Some(claude) = detect_claude_from_proc() {
+        return claude;
+    }
+    if non_empty_env("CLAUDECODE").is_some() || non_empty_env("CLAUDE_CODE_ENTRYPOINT").is_some() {
+        return DetectedSession {
+            harness: Some(HarnessKind::Claude),
+            session_id: None,
+            title: None,
+        };
+    }
+
+    // 3. OpenCode
+    if let Some(sid) = non_empty_env("OPENCODE_SESSION_ID") {
+        return DetectedSession {
+            harness: Some(HarnessKind::Opencode),
+            session_id: Some(sid),
+            title: None,
+        };
+    }
+
+    // 4. Hermes
+    let hermes_sid = non_empty_env("HERMES_SESSION_ID");
+    if hermes_sid.is_some() || non_empty_env("HERMES_AGENT").is_some() {
+        return DetectedSession {
+            harness: Some(HarnessKind::Hermes),
+            session_id: hermes_sid,
+            title: None,
+        };
+    }
+
+    // 5. Fallback
+    DetectedSession {
+        harness: Some(HarnessKind::Other),
+        session_id: None,
+        title: None,
+    }
+}
+
+/// Worktree-aware project name via `git rev-parse --path-format=absolute --git-common-dir`,
+/// falling back to the `cwd` basename.
+pub fn detect_project_name(cwd: &Path) -> String {
+    if let Some(name) = git_common_project_name(cwd) {
+        return name;
+    }
+    cwd.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn git_common_project_name(cwd: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    project_name_from_git_common_dir(Path::new(trimmed))
+}
+
+fn project_name_from_git_common_dir(common_dir: &Path) -> Option<String> {
+    let name = if common_dir.file_name().and_then(|s| s.to_str()) == Some(".git") {
+        common_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+    } else {
+        common_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.strip_suffix(".git").unwrap_or(s))
+    };
+
+    name.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn detect_hostname() -> String {
+    #[cfg(unix)]
+    if let Ok(content) = std::fs::read_to_string("/etc/hostname") {
+        let host = content.trim();
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+
+    if let Ok(output) = Command::new("hostname").output()
+        && output.status.success()
+        && let Ok(stdout) = String::from_utf8(output.stdout)
+    {
+        let host = stdout.trim();
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+
+    if let Some(host) = non_empty_env("HOSTNAME").or_else(|| non_empty_env("COMPUTERNAME")) {
+        return host;
+    }
+
+    "localhost".to_string()
+}
+
+/// Builds `{harness}-{project_slug}-{4char_session_id}` (sanitized to `[a-z0-9._-]`).
+pub fn derive_peer_name(
+    harness: HarnessKind,
+    project: &str,
+    session_id: Option<&str>,
+) -> String {
+    let prefix = harness.as_str();
+    let project_slug = slugify_project(project);
+
+    let short_id: Option<String> = session_id.and_then(|sid| {
+        let id: String = sid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(4)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if id.is_empty() { None } else { Some(id) }
+    });
+
+    match short_id {
+        Some(id) => format!("{prefix}-{project_slug}-{id}"),
+        None => format!("{prefix}-{project_slug}"),
+    }
+}
+
+pub fn sanitize_peer_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase()
+            || lower.is_ascii_digit()
+            || lower == '.'
+            || lower == '_'
+            || lower == '-'
+        {
+            if lower == '-' {
+                if !last_dash && !out.is_empty() {
+                    out.push('-');
+                    last_dash = true;
+                }
+            } else {
+                out.push(lower);
+                last_dash = false;
+            }
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn slugify_project(project: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in project.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.len() > PROJECT_SLUG_MAX_CHARS {
+        slug.truncate(PROJECT_SLUG_MAX_CHARS);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() {
+        slug.push_str("session");
+    }
+    slug
+}
+
+pub fn fetch_antigravity_title(
+    raw_addr: &str,
+    conversation_id: &str,
+    csrf_token: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw_addr.trim();
+    if trimmed.starts_with("https://") {
+        return None;
+    }
+    let addr = trimmed
+        .strip_prefix("http://")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if addr.is_empty() {
+        return None;
+    }
+
+    let addrs = addr.to_socket_addrs().ok()?;
+    let mut stream = None;
+    for sock_addr in addrs {
+        if let Ok(s) = TcpStream::connect_timeout(&sock_addr, AGY_HTTP_TIMEOUT) {
+            stream = Some(s);
+            break;
+        }
+    }
+    let mut stream = stream?;
+    stream.set_read_timeout(Some(AGY_HTTP_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(AGY_HTTP_TIMEOUT)).ok()?;
+
+    let body = serde_json::json!({ "conversationId": conversation_id }).to_string();
+    let mut req = format!(
+        "POST /product.v1.ConversationService/GetConversation HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Content-Type: application/json\r\n\
+         Connect-Protocol-Version: 1\r\n"
+    );
+    if let Some(token) = csrf_token {
+        req.push_str(&format!("x-antigravity-csrf-token: {token}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n\
+         {body}",
+        body.len()
+    ));
+
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let mut response = Vec::new();
+    let read_res = stream
+        .take(MAX_HTTP_RESPONSE_BYTES)
+        .read_to_end(&mut response);
+    if read_res.is_err() && response.is_empty() {
+        return None;
+    }
+
+    parse_antigravity_http_response(&response)
+}
+
+fn parse_antigravity_http_response(response: &[u8]) -> Option<String> {
+    let header_end = response.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = std::str::from_utf8(&response[..header_end]).ok()?;
+    let raw_body = &response[header_end + 4..];
+
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next()?;
+    let status_code: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    if status_code != 200 {
+        return None;
+    }
+
+    let is_chunked = lines.any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+
+    let body_bytes = if is_chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+
+    let json: Value = serde_json::from_slice(&body_bytes).ok()?;
+    json.pointer("/annotations/title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            json.pointer("/state/summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|summary| truncate_chars(summary, SUMMARY_MAX_CHARS))
+        })
+}
+
+fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = input.windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&input[..crlf]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        input = &input[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size + 2 || &input[size..size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    Some(out)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let prefix: String = s.chars().take(max_chars - 1).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+#[cfg(target_os = "linux")]
+fn claude_sessions_dir() -> Option<PathBuf> {
+    non_empty_env("HOME").map(|home| PathBuf::from(home).join(".claude/sessions"))
+}
+
+#[cfg(target_os = "linux")]
+fn detect_claude_from_proc() -> Option<DetectedSession> {
+    let sessions_dir = claude_sessions_dir()?;
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+
+    let mut pid = std::process::id();
+    for _ in 0..MAX_PROC_ANCESTOR_HOPS {
+        let ppid = read_ppid_from_proc(pid)?;
+        if ppid <= 1 || ppid == pid {
+            break;
+        }
+        if let Some(session) = read_claude_session_file(&sessions_dir, ppid) {
+            return Some(session);
+        }
+        pid = ppid;
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_claude_from_proc() -> Option<DetectedSession> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_ppid_from_proc(pid: u32) -> Option<u32> {
+    let content = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_ppid_from_proc_stat(&content)
+}
+
+pub fn parse_ppid_from_proc_stat(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+pub fn read_claude_session_file(sessions_dir: &Path, pid: u32) -> Option<DetectedSession> {
+    let path = sessions_dir.join(format!("{pid}.json"));
+    let content = std::fs::read_to_string(&path).ok()?;
+    let json: Value = serde_json::from_str(&content).ok()?;
+
+    let session_id = json
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let title = json
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Some(DetectedSession {
+        harness: Some(HarnessKind::Claude),
+        session_id,
+        title,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn derives_and_sanitizes_peer_names() {
+        assert_eq!(
+            derive_peer_name(HarnessKind::Agy, "voxloop", Some("3d99fc29-277b")),
+            "agy-voxloop-3d99"
+        );
+        assert_eq!(
+            derive_peer_name(HarnessKind::Claude, "My__App!!", Some("816E-abcd")),
+            "claude-my-app-816e"
+        );
+        assert_eq!(
+            derive_peer_name(HarnessKind::Opencode, "billing-service", None),
+            "opencode-billing-service"
+        );
+        assert_eq!(
+            derive_peer_name(HarnessKind::Hermes, "---", Some("----")),
+            "hermes-session"
+        );
+        assert_eq!(
+            sanitize_peer_name("Worker_1.prod/extra!"),
+            "worker_1.prod-extra"
+        );
+    }
+
+    #[test]
+    fn parses_git_common_dir_for_normal_worktree_and_bare_repos() {
+        assert_eq!(
+            project_name_from_git_common_dir(Path::new("/srv/dev/billing-api/.git")),
+            Some("billing-api".to_string())
+        );
+        assert_eq!(
+            project_name_from_git_common_dir(Path::new("/srv/repos/billing-api.git")),
+            Some("billing-api".to_string())
+        );
+    }
+
+    #[test]
+    fn proc_stat_parses_ppid_with_spaces_and_parens_in_comm() {
+        let stat = "4242 (node (claude code)) S 1337 4242 1337 0 -1 4194304";
+        assert_eq!(parse_ppid_from_proc_stat(stat), Some(1337));
+    }
+
+    #[test]
+    fn reads_claude_session_json_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "voxloop-claude-session-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_path = dir.join("4242.json");
+        std::fs::write(
+            &session_path,
+            r#"{"sessionId":"abc12345-dead-beef","name":"Refactor auth middleware"}"#,
+        )
+        .unwrap();
+
+        let detected = read_claude_session_file(&dir, 4242).expect("detected claude session");
+        assert_eq!(detected.harness, Some(HarnessKind::Claude));
+        assert_eq!(
+            detected.session_id.as_deref(),
+            Some("abc12345-dead-beef")
+        );
+        assert_eq!(
+            detected.title.as_deref(),
+            Some("Refactor auth middleware")
+        );
+        assert!(read_claude_session_file(&dir, 9999).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetches_antigravity_title_over_mock_rpc_with_csrf_header() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+
+            assert!(req.starts_with("POST /product.v1.ConversationService/GetConversation HTTP/1.1"));
+            assert!(req.contains("x-antigravity-csrf-token: secret-csrf"));
+            assert!(req.contains("\"conversationId\":\"conv-9876\""));
+
+            let body = serde_json::json!({
+                "annotations": { "title": "Fix checkout retry loop" }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let title = fetch_antigravity_title(
+            &format!("http://{addr}"),
+            "conv-9876",
+            Some("secret-csrf"),
+        );
+        server.join().unwrap();
+        assert_eq!(title.as_deref(), Some("Fix checkout retry loop"));
+    }
+
+    #[test]
+    fn antigravity_chunked_response_falls_back_to_truncated_summary() {
+        let long_summary = "é".repeat(95);
+        let body = serde_json::json!({
+            "annotations": { "title": "   " },
+            "state": { "summary": long_summary }
+        })
+        .to_string();
+        let body_bytes = body.as_bytes();
+        let mid = body_bytes.len() / 2;
+        let mut chunked = Vec::new();
+        chunked.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        chunked.extend_from_slice(format!("{:x}\r\n", mid).as_bytes());
+        chunked.extend_from_slice(&body_bytes[..mid]);
+        chunked.extend_from_slice(format!("\r\n{:x}\r\n", body_bytes.len() - mid).as_bytes());
+        chunked.extend_from_slice(&body_bytes[mid..]);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let title = parse_antigravity_http_response(&chunked).expect("parsed summary");
+        assert_eq!(title.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(title.ends_with('…'));
+    }
+}

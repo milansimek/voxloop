@@ -1,11 +1,44 @@
 <script lang="ts">
   import type { VoxLoopStore } from '../lib/store.svelte';
-  import { startTauriWindowDrag } from '../lib/tauri';
+  import {
+    isTauriWindowMaximized,
+    minimizeTauriWindow,
+    startTauriWindowDrag,
+    toggleMaximizeTauriWindow,
+  } from '../lib/tauri';
   import type { ThemeMode } from '../lib/types';
 
   let { store }: { store: VoxLoopStore } = $props();
 
   const isFloating = $derived(store.settings.windowMode === 'floating');
+  let isMaximized = $state(false);
+
+  $effect(() => {
+    if (!store.desktopRuntime || !isFloating) {
+      isMaximized = false;
+      return;
+    }
+
+    let cancelled = false;
+    const syncMaximized = async () => {
+      const next = await isTauriWindowMaximized();
+      if (!cancelled) {
+        isMaximized = next;
+      }
+    };
+
+    void syncMaximized();
+
+    const onResize = () => {
+      void syncMaximized();
+    };
+    window.addEventListener('resize', onResize);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('resize', onResize);
+    };
+  });
 
   const themeMeta = $derived.by((): { next: ThemeMode; label: string } => {
     switch (store.settings.theme) {
@@ -23,12 +56,25 @@
     store.updateSettings({ theme: themeMeta.next });
   }
 
+  async function handleToggleMaximize() {
+    if (!store.desktopRuntime || !isFloating) return;
+    isMaximized = await toggleMaximizeTauriWindow();
+  }
+
   function handleHeaderPointerDown(ev: PointerEvent) {
     if (!store.desktopRuntime || !isFloating || ev.button !== 0) return;
     const target = ev.target as HTMLElement | null;
-    if (target?.closest('button, a, input, select, textarea')) return;
+    if (target?.closest('button, a, input, select, textarea, [data-no-drag]')) return;
     ev.preventDefault();
     void startTauriWindowDrag();
+  }
+
+  function handleHeaderDblClick(ev: MouseEvent) {
+    if (!store.desktopRuntime || !isFloating || ev.button !== 0) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest('button, a, input, select, textarea, [data-no-drag]')) return;
+    ev.preventDefault();
+    void handleToggleMaximize();
   }
 
   const connLabel = $derived.by(() => {
@@ -52,6 +98,7 @@
   class="vi-head"
   class:vi-head-draggable={store.desktopRuntime && isFloating}
   onpointerdown={handleHeaderPointerDown}
+  ondblclick={handleHeaderDblClick}
 >
   <div class="vi-brand">
     <div class="vi-mark" aria-hidden="true">
@@ -181,6 +228,47 @@
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
       </svg>
     </button>
+
+    {#if store.desktopRuntime && isFloating}
+      <div class="vi-win-controls" data-no-drag>
+        <button
+          type="button"
+          class="vi-icon-btn"
+          data-no-drag
+          aria-label="Minimize window"
+          title="Minimize"
+          onpointerdown={(ev) => ev.stopPropagation()}
+          ondblclick={(ev) => ev.stopPropagation()}
+          onclick={() => void minimizeTauriWindow()}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="6" y1="12" x2="18" y2="12" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="vi-icon-btn"
+          data-no-drag
+          aria-label={isMaximized ? 'Restore window' : 'Maximize window'}
+          title={isMaximized ? 'Restore' : 'Maximize'}
+          onpointerdown={(ev) => ev.stopPropagation()}
+          ondblclick={(ev) => ev.stopPropagation()}
+          onclick={() => void handleToggleMaximize()}
+        >
+          {#if isMaximized}
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="8" width="12" height="12" rx="2" />
+              <path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2" />
+            </svg>
+          {:else}
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5" y="5" width="14" height="14" rx="2" />
+            </svg>
+          {/if}
+        </button>
+      </div>
+    {/if}
   </div>
 </header>
 
@@ -201,6 +289,14 @@
     text-overflow: ellipsis;
   }
 
+  .vi-win-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: 2px;
+    flex-shrink: 0;
+  }
+
   @media (max-width: 450px) {
     .vi-head {
       padding: 10px 11px;
@@ -208,6 +304,10 @@
     }
 
     .vi-tools {
+      gap: 4px;
+    }
+
+    .vi-win-controls {
       gap: 4px;
     }
 
@@ -253,6 +353,11 @@
 
     .vi-tools {
       gap: 3px;
+    }
+
+    .vi-win-controls {
+      gap: 3px;
+      margin-left: 1px;
     }
 
     .vi-pill-btn {

@@ -1,6 +1,6 @@
 mod ch1_arch;
 mod ch2_install;
-mod ch3_vask;
+mod ch3_ask;
 mod ch4_routing;
 mod ch5_voices;
 mod ch6_outro;
@@ -16,7 +16,7 @@ use crate::{FPS, HEIGHT, StudioMedia, WIDTH};
 use self::{
     ch1_arch::Ch1ArchScene,
     ch2_install::Ch2InstallScene,
-    ch3_vask::Ch3VaskScene,
+    ch3_ask::Ch3AskScene,
     ch4_routing::Ch4RoutingScene,
     ch5_voices::Ch5VoicesScene,
     ch6_outro::Ch6OutroScene,
@@ -27,7 +27,7 @@ pub struct WalkthroughVideo<'a> {
     pub media: &'a StudioMedia,
     ch1: Ch1ArchScene,
     ch2: Ch2InstallScene,
-    ch3: Ch3VaskScene,
+    ch3: Ch3AskScene,
     ch4: Ch4RoutingScene,
     ch5: Ch5VoicesScene,
     ch6: Ch6OutroScene,
@@ -39,7 +39,7 @@ impl<'a> WalkthroughVideo<'a> {
             media,
             ch1: Ch1ArchScene,
             ch2: Ch2InstallScene,
-            ch3: Ch3VaskScene,
+            ch3: Ch3AskScene,
             ch4: Ch4RoutingScene,
             ch5: Ch5VoicesScene::new(),
             ch6: Ch6OutroScene::new(),

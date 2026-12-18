@@ -432,7 +432,9 @@ fn resolve_clicked_monitor(app: &AppHandle, click: &TrayClickContext) -> Option<
 }
 
 /// Write a KDE Plasma 6 KWin Window Rule (`~/.config/kwinrulesrc`) matching exact window `title`
-/// (`titlematch=1`). Call `reconfigure_kde_kwin` after updating one or more rules.
+/// (`titlematch=1`). When `accept_focus` is `false`, forces KWin not to grant or steal focus
+/// (`acceptfocus=false`, `fsplevel=4`) for passive overlays like the Recording HUD.
+/// Call `reconfigure_kde_kwin` after updating one or more rules.
 /// No-op cleanly on non-KDE desktops. Returns `Ok(true)` if `kwriteconfig6` was available.
 #[cfg(target_os = "linux")]
 fn write_kde_kwin_window_rule(
@@ -443,6 +445,7 @@ fn write_kde_kwin_window_rule(
     pos_y: i32,
     width: u32,
     height: u32,
+    accept_focus: bool,
 ) -> Result<bool, String> {
     match Command::new("kwriteconfig6")
         .arg("--help")
@@ -467,7 +470,8 @@ fn write_kde_kwin_window_rule(
 
     let size_val = format!("{width},{height}");
     let pos_val = format!("{pos_x},{pos_y}");
-    let entries: &[(&str, &str)] = &[
+    let fsplevel = if accept_focus { "0" } else { "4" };
+    let mut entries: Vec<(&str, &str)> = vec![
         ("Description", description),
         ("wmclass", "voxloop-desktop"),
         ("wmclassmatch", "2"),
@@ -490,11 +494,15 @@ fn write_kde_kwin_window_rule(
         ("positionrule", "2"),
         ("ignoregeometry", "true"),
         ("ignoregeometryrule", "2"),
-        ("fsplevel", "0"),
+        ("fsplevel", fsplevel),
         ("fsplevelrule", "2"),
         ("desktops", r"\0"),
         ("desktopsrule", "2"),
     ];
+    if !accept_focus {
+        entries.push(("acceptfocus", "false"));
+        entries.push(("acceptfocusrule", "2"));
+    }
 
     for (key, value) in entries {
         let status = Command::new("kwriteconfig6")
@@ -508,6 +516,25 @@ fn write_kde_kwin_window_rule(
             .map_err(|e| format!("failed running kwriteconfig6 for {key}: {e}"))?;
         if !status.success() {
             return Err(format!("kwriteconfig6 failed for key '{key}' with {status}"));
+        }
+    }
+
+    if accept_focus {
+        for key in ["acceptfocus", "acceptfocusrule"] {
+            let status = Command::new("kwriteconfig6")
+                .arg("--file")
+                .arg(&kwin_rc)
+                .args(["--group", rule_group, "--key", key, "--delete"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .status()
+                .map_err(|e| format!("failed deleting {key} with kwriteconfig6: {e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "kwriteconfig6 failed deleting key '{key}' with {status}"
+                ));
+            }
         }
     }
 
@@ -596,6 +623,7 @@ pub fn sync_kde_kwin_popover_rule(
         pos_y,
         w,
         h,
+        true,
     )? {
         reconfigure_kde_kwin();
     }
@@ -653,6 +681,7 @@ pub fn sync_kde_kwin_hud_rules(
         pill_y,
         pill_w,
         pill_h,
+        false,
     )?;
     if wrote {
         wrote = write_kde_kwin_window_rule(
@@ -663,6 +692,7 @@ pub fn sync_kde_kwin_hud_rules(
             compact_y,
             compact_w,
             compact_h,
+            false,
         )?;
     }
 
@@ -1810,6 +1840,14 @@ pub fn init_recording_hud_window(app: &AppHandle, initial_mode: RecordingIndicat
     };
     let (w, h) = effective.overlay_dimensions().unwrap_or((244, 44));
     let _ = hud.set_title(recording_hud_title(effective));
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+        if let Ok(gtk_win) = hud.gtk_window() {
+            gtk_win.set_accept_focus(false);
+            gtk_win.set_focus_on_map(false);
+        }
+    }
     apply_hud_window_size(&hud, w, h);
 }
 

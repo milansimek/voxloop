@@ -3,9 +3,15 @@ import type { HandsFreeSensitivity, HandsFreeSilenceMs } from './types';
 export type VadPhase = 'off' | 'starting' | 'listening' | 'speaking' | 'gated' | 'paused';
 
 const TARGET_SAMPLE_RATE = 16000;
-const PROCESSOR_BUFFER_SIZE = 2048;
+const PROCESSOR_BUFFER_SIZE = 1024;
 const PRE_ROLL_MS = 420;
-const ONSET_MIN_MS = 180;
+const ONSET_MIN_MS = 256;
+const ONSET_SUBFRAME_COUNT = 4;
+const ONSET_SUBFRAME_MIN_ACTIVE = 3;
+const ONSET_SUBFRAME_RATIO = 0.55;
+const ONSET_MAX_CREST_FACTOR = 6.5;
+const ONSET_MIN_ZCR_16K = 0.015;
+const ONSET_MAX_ZCR_16K = 0.36;
 const ECHO_COOLDOWN_MS = 450;
 const MAX_UTTERANCE_MS = 180_000;
 const TRAILING_SILENCE_KEEP_MS = 260;
@@ -21,9 +27,9 @@ interface SensitivityConfig {
 }
 
 const SENSITIVITY_CONFIG: Record<HandsFreeSensitivity, SensitivityConfig> = {
-  low: { absFloor: 0.034, floorMult: 3.4, continueRatio: 0.65 },
-  medium: { absFloor: 0.018, floorMult: 2.5, continueRatio: 0.62 },
-  high: { absFloor: 0.009, floorMult: 1.9, continueRatio: 0.58 },
+  low: { absFloor: 0.040, floorMult: 3.8, continueRatio: 0.65 },
+  medium: { absFloor: 0.024, floorMult: 2.8, continueRatio: 0.60 },
+  high: { absFloor: 0.012, floorMult: 2.1, continueRatio: 0.56 },
 };
 
 function getAudioContextCtor(): typeof AudioContext | null {
@@ -99,6 +105,72 @@ function computeRms(samples: Float32Array): number {
     sumSq += s * s;
   }
   return Math.sqrt(sumSq / samples.length);
+}
+
+/**
+ * Pure onset classifier that separates sustained speech frames from impulsive
+ * mechanical clicks (keyboard/mouse), sub-100 Hz desk thumps, and high-frequency hisses.
+ */
+export function isSpeechLikeOnsetFrame(
+  samples: Float32Array,
+  rms: number,
+  startThreshold: number,
+  sampleRate: number,
+): boolean {
+  if (
+    samples.length < ONSET_SUBFRAME_COUNT ||
+    !Number.isFinite(rms) ||
+    rms <= 0 ||
+    rms < startThreshold ||
+    !Number.isFinite(sampleRate) ||
+    sampleRate <= 0
+  ) {
+    return false;
+  }
+
+  // 1. Sub-frame steadiness: impulsive clicks only spike 1-2 of 4 sub-frames
+  const subLen = Math.floor(samples.length / ONSET_SUBFRAME_COUNT);
+  const subThreshold = startThreshold * ONSET_SUBFRAME_RATIO;
+  let activeSubFrames = 0;
+  for (let s = 0; s < ONSET_SUBFRAME_COUNT; s += 1) {
+    const start = s * subLen;
+    const end = start + subLen;
+    let sumSq = 0;
+    for (let i = start; i < end; i += 1) {
+      const v = samples[i];
+      sumSq += v * v;
+    }
+    if (Math.sqrt(sumSq / subLen) >= subThreshold) {
+      activeSubFrames += 1;
+    }
+  }
+  if (activeSubFrames < ONSET_SUBFRAME_MIN_ACTIVE) {
+    return false;
+  }
+
+  // 2. Crest factor gate + 3. Speech-band zero-crossing rate (normalized to 16 kHz)
+  let peak = Math.abs(samples[0]);
+  let crossings = 0;
+  let prevNonNeg = samples[0] >= 0;
+  for (let i = 1; i < samples.length; i += 1) {
+    const v = samples[i];
+    const absV = v < 0 ? -v : v;
+    if (absV > peak) {
+      peak = absV;
+    }
+    const curNonNeg = v >= 0;
+    if (curNonNeg !== prevNonNeg) {
+      crossings += 1;
+      prevNonNeg = curNonNeg;
+    }
+  }
+
+  if (peak / rms >= ONSET_MAX_CREST_FACTOR) {
+    return false;
+  }
+
+  const scaledZcr = (crossings / samples.length) * (sampleRate / TARGET_SAMPLE_RATE);
+  return scaledZcr >= ONSET_MIN_ZCR_16K && scaledZcr <= ONSET_MAX_ZCR_16K;
 }
 
 function rmsToMeterLevel(rms: number): number {
@@ -403,7 +475,7 @@ export class ContinuousVadEngine {
       return false;
     }
     const frameMs =
-      this.sampleRate > 0 ? (PROCESSOR_BUFFER_SIZE / this.sampleRate) * 1000 : 128;
+      this.sampleRate > 0 ? (PROCESSOR_BUFFER_SIZE / this.sampleRate) * 1000 : 64;
     this.finalizeUtterance(frameMs);
     return true;
   }
@@ -577,7 +649,7 @@ export class ContinuousVadEngine {
     const keepThreshold = startThreshold * sensitivity.continueRatio;
 
     if (this.phase === 'listening') {
-      if (rms >= startThreshold) {
+      if (isSpeechLikeOnsetFrame(frame, rms, startThreshold, this.sampleRate)) {
         this.onsetFrames.push(frame);
         this.onsetMs += frameMs;
 
@@ -601,9 +673,11 @@ export class ContinuousVadEngine {
           this.onsetMs = 0;
         }
         this.pushPreRollFrame(frame);
-        // Adapt ambient noise floor slowly while idle & quiet
-        const clampedRms = Math.min(rms, 0.04);
-        this.noiseFloor = Math.max(0.003, Math.min(0.035, this.noiseFloor * 0.97 + clampedRms * 0.03));
+        // Adapt ambient noise floor slowly only on quiet background frames (never inflate on keystroke spikes)
+        if (rms < startThreshold) {
+          const clampedRms = Math.min(rms, 0.04);
+          this.noiseFloor = Math.max(0.003, Math.min(0.035, this.noiseFloor * 0.97 + clampedRms * 0.03));
+        }
       }
       return;
     }

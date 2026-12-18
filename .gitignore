@@ -4,7 +4,9 @@
 /crates/desktop/src-tauri/gen
 /videos/target
 /videos/out
+/videos/audio
 /videos/frames
+/.serena
 /videos/*.mp4
 /videos/*.png
 /videos/*.wav

@@ -33,6 +33,7 @@
         "decorations": false,
         "skipTaskbar": true,
         "alwaysOnTop": true,
+        "focus": false,
         "resizable": false,
         "visible": false,
         "shadow": false,

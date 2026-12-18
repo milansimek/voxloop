@@ -8,14 +8,15 @@ const REGION_PATTERNS: readonly RegExp[] = [
 
 const CLIPBOARD_PATTERNS: readonly RegExp[] = [
   /\b(?:attach|send|include|paste|grab)\s+(?:the\s+|a\s+|my\s+)?clipboard(?:\s+(?:image|screenshot))?\b/i,
-  /\bfrom\s+(?:the\s+|my\s+)?clipboard\b/i,
+  /\b(?:attach|send|include|paste|grab|take)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:screenshot|image)\s+from\s+(?:the\s+|my\s+)?clipboard\b/i,
   /\bpaste\s+(?:a\s+|the\s+|my\s+)?(?:screenshot|image)\b/i,
 ];
 
 const MONITOR_PATTERNS: readonly RegExp[] = [
-  /\b(?:attach|capture|screenshot|send|include|grab)\s+(?:of\s+)?(?:the\s+|this\s+|my\s+|current\s+|entire\s+|full\s+|whole\s+)?monitor\b/i,
-  /\b(?:attach|capture|send|include)\s+(?:the\s+|this\s+|my\s+|entire\s+|full\s+|whole\s+)?screen\b/i,
-  /\b(?:entire|full|whole)\s+(?:monitor|screen|display)\b/i,
+  /\b(?:attach|capture|screenshot|send|include|grab)\s+(?:of\s+)?(?:(?:the|this|my)\s+)?(?:(?:current|entire|full|whole)\s+)?(?:monitor|display)\b/i,
+  /\b(?:attach|capture|send|include|grab)\s+(?:(?:the|this|my)\s+)?(?:(?:entire|full|whole)\s+)?screen\b/i,
+  /\bscreenshot\s+(?:of\s+)?(?:(?:the|this|my)\s+)?(?:entire|full|whole)\s+(?:monitor|screen|display)\b/i,
+  /\b(?:entire|full|whole)\s+(?:monitor|screen|display)\s+screenshot\b/i,
 ];
 
 const WINDOW_PATTERNS: readonly RegExp[] = [

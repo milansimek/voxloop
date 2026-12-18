@@ -8,9 +8,9 @@ use crate::{FONT_DISPLAY, FONT_MONO, FONT_SANS};
 use super::theme::*;
 
 #[derive(Debug)]
-pub struct Ch3VaskScene;
+pub struct Ch3AskScene;
 
-impl Scene for Ch3VaskScene {
+impl Scene for Ch3AskScene {
     fn name(&self) -> &'static str {
         "Ch3EverydayFlow"
     }
@@ -25,13 +25,13 @@ impl Scene for Ch3VaskScene {
 
     fn audio(&self) -> AudioMap<'_> {
         // Measured durations:
-        //   ch3a_vask.wav       (studio_au_male)   =  9.697s (0.65..10.347)
+        //   ch3a_ask.wav        (studio_au_male)   =  9.697s (0.65..10.347)
         //   ch3_demo_intro.wav  (us_podcast_male)  =  1.685s (10.55..12.235)
         //   ch3_demo_body.wav   (us_calm_male)     =  3.403s (12.40..15.803)
-        //   ch3b_vask.wav       (studio_au_male)   = 15.659s (16.20..31.859)
+        //   ch3b_ask.wav        (studio_au_male)   = 15.659s (16.20..31.859)
         AudioMap::from([
             AudioTrack::new("chime.wav", Second(0.35)..Eof).gain_db(-12.5),
-            AudioTrack::new("ch3a_vask.wav", Second(0.65)..Eof)
+            AudioTrack::new("ch3a_ask.wav", Second(0.65)..Eof)
                 .gain_db(-1.6)
                 .voice(),
             AudioTrack::new("pop.wav", Second(10.35)..Eof).gain_db(-14.0),
@@ -41,7 +41,7 @@ impl Scene for Ch3VaskScene {
             AudioTrack::new("ch3_demo_body.wav", Second(12.40)..Eof)
                 .gain_db(-1.6)
                 .voice(),
-            AudioTrack::new("ch3b_vask.wav", Second(16.20)..Eof)
+            AudioTrack::new("ch3b_ask.wav", Second(16.20)..Eof)
                 .gain_db(-1.8)
                 .voice(),
             AudioTrack::new("pop.wav", Second(16.90)..Eof).gain_db(-15.0),

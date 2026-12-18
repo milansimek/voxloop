@@ -18,17 +18,7 @@ fn resolve_audio_dir() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
-    let local = PathBuf::from("audio/promo");
-    if local.exists() {
-        return local;
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let base = PathBuf::from(home).join(".local/share/voxloop/releases/videos/audio");
-    let crisp = base.join("promo-crisp-tech-lead");
-    if crisp.exists() {
-        return crisp;
-    }
-    base.join("promo")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("audio/promo")
 }
 
 fn main() -> ExitCode {
@@ -44,6 +34,11 @@ fn main() -> ExitCode {
         &runtime_media as &dyn MediaProvider,
     ]);
 
-    let video = PromoVideo::new(&static_media);
-    run_video(&video, &combined, "out/voxloop-promo.mp4")
+    let video = PromoVideo::new();
+    let mut mix = fframes::AudioMixOptions::default();
+    mix.master_gain_db = 0.55;
+    if let Some(limiter) = &mut mix.limiter {
+        limiter.ceiling_db = -2.3;
+    }
+    run_video(&video, &combined, "out/v2-final.mp4", mix)
 }

@@ -73,10 +73,10 @@ pub const VIOLET_LIGHT_BORDER: &str = "#C4B5FD";
 // Exact WAV durations measured with ffprobe on Qwen3-TTS 1.7B-Base 6-accent cast:
 //   ch1_arch.wav        (uk_london_male)     = 18.186s
 //   ch2_install.wav     (studio_ca_female)   = 23.450s
-//   ch3a_vask.wav       (studio_au_male)     =  9.697s
+//   ch3a_ask.wav        (studio_au_male)     =  9.697s
 //   ch3_demo_intro.wav  (us_podcast_male)    =  1.685s
 //   ch3_demo_body.wav   (us_calm_male)       =  3.403s
-//   ch3b_vask.wav       (studio_au_male)     = 15.659s
+//   ch3b_ask.wav        (studio_au_male)     = 15.659s
 //   ch4_routing.wav     (studio_ie_female)   = 26.831s
 //   ch5a_voices.wav     (studio_sct_scotty)  = 17.742s
 //   ch5_demo_uk.wav     (studio_uk_male)     =  5.518s

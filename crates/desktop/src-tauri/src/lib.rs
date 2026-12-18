@@ -142,6 +142,53 @@ fn set_window_size(
     Ok(())
 }
 
+/// Minimize the main window.
+#[tauri::command]
+fn minimize_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(tray::MAIN_WINDOW_LABEL) {
+        window
+            .minimize()
+            .map_err(|e| format!("failed to minimize window: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Toggle maximize/restore on the main window when in Floating mode.
+#[tauri::command]
+fn toggle_maximize_window(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let is_floating = state
+        .tray
+        .lock()
+        .map(|t| t.window_mode == WindowMode::Floating)
+        .unwrap_or(false);
+    if !is_floating {
+        return Ok(false);
+    }
+    let Some(window) = app.get_webview_window(tray::MAIN_WINDOW_LABEL) else {
+        return Ok(false);
+    };
+    let currently_maximized = window.is_maximized().unwrap_or(false);
+    if currently_maximized {
+        window
+            .unmaximize()
+            .map_err(|e| format!("failed to restore window: {e}"))?;
+        Ok(false)
+    } else {
+        window
+            .maximize()
+            .map_err(|e| format!("failed to maximize window: {e}"))?;
+        Ok(true)
+    }
+}
+
+/// Return whether the main window is currently maximized.
+#[tauri::command]
+fn is_window_maximized(app: AppHandle) -> bool {
+    app.get_webview_window(tray::MAIN_WINDOW_LABEL)
+        .and_then(|window| window.is_maximized().ok())
+        .unwrap_or(false)
+}
+
 /// Update the system tray badge icon with the current unread waiting-message count.
 #[tauri::command]
 fn set_unread_count(app: AppHandle, state: State<'_, AppState>, count: usize) {
@@ -663,37 +710,62 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
             return Err(err);
         }
     };
-    let should_hide = matches!(
+    let should_hide_main = matches!(
         parsed_mode,
         ScreenshotMode::ActiveWindow | ScreenshotMode::Region
     );
+    let should_hide_hud = matches!(
+        parsed_mode,
+        ScreenshotMode::ActiveWindow | ScreenshotMode::Region | ScreenshotMode::CurrentMonitor
+    );
 
-    let was_visible = if should_hide {
-        let (tx, mut rx) = tauri::async_runtime::channel::<bool>(1);
+    let (main_was_visible, hud_was_visible) = if should_hide_main || should_hide_hud {
+        let (tx, mut rx) = tauri::async_runtime::channel::<(bool, bool)>(1);
         let app_hide = app.clone();
         if app
             .run_on_main_thread(move || {
-                let visible = app_hide
-                    .get_webview_window(tray::MAIN_WINDOW_LABEL)
-                    .and_then(|w| w.is_visible().ok())
-                    .unwrap_or(false);
-                if visible {
-                    tray::hide_window(&app_hide);
-                }
-                let _ = tx.try_send(visible);
+                let main_visible = if should_hide_main {
+                    let visible = app_hide
+                        .get_webview_window(tray::MAIN_WINDOW_LABEL)
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if visible {
+                        tray::hide_window(&app_hide);
+                    }
+                    visible
+                } else {
+                    false
+                };
+                let hud_visible = if should_hide_hud {
+                    let hud = app_hide.get_webview_window(tray::RECORDING_HUD_WINDOW_LABEL);
+                    let visible = hud
+                        .as_ref()
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if visible {
+                        if let Some(hud_win) = hud {
+                            let _ = hud_win.hide();
+                        }
+                    }
+                    visible
+                } else {
+                    false
+                };
+                let _ = tx.try_send((main_visible, hud_visible));
             })
             .is_ok()
         {
-            rx.recv().await.unwrap_or(false)
+            rx.recv().await.unwrap_or((false, false))
         } else {
-            false
+            (false, false)
         }
     } else {
-        false
+        (false, false)
     };
 
+    let hid_any = main_was_visible || hud_was_visible;
     let capture_res = tauri::async_runtime::spawn_blocking(move || {
-        if was_visible {
+        if hid_any {
             std::thread::sleep(Duration::from_millis(SCREENSHOT_HIDE_SETTLE_MS));
         }
         let shot = voxloop_desktop_core::screenshot::capture_screenshot(parsed_mode)?;
@@ -711,10 +783,27 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
     .await
     .map_err(|e| format!("failed running screenshot capture task: {e}"));
 
-    if was_visible {
+    if main_was_visible || hud_was_visible {
         let app_show = app.clone();
         let _ = app.run_on_main_thread(move || {
-            tray::show_window(&app_show);
+            if main_was_visible {
+                tray::show_window(&app_show);
+            }
+            if hud_was_visible {
+                let hud_still_active = app_show
+                    .state::<AppState>()
+                    .tray
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| t.hud_active_mode.is_some());
+                if hud_still_active {
+                    if let Some(hud_win) =
+                        app_show.get_webview_window(tray::RECORDING_HUD_WINDOW_LABEL)
+                    {
+                        let _ = hud_win.show();
+                    }
+                }
+            }
         });
     }
 
@@ -1183,6 +1272,9 @@ pub fn run() {
             get_window_mode,
             set_window_mode,
             set_window_size,
+            minimize_window,
+            toggle_maximize_window,
+            is_window_maximized,
             list_monitors,
             get_popover_monitor,
             set_popover_monitor,

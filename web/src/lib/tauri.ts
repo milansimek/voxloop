@@ -483,6 +483,32 @@ export async function startTauriWindowResize(direction: WindowResizeDir): Promis
   }
 }
 
+export async function minimizeTauriWindow(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke<void>('minimize_window');
+  } catch {
+    // Ignore outside desktop shell
+  }
+}
+
+export async function toggleMaximizeTauriWindow(): Promise<boolean> {
+  if (!isTauri()) return false;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const maximized = await invoke<boolean>('toggle_maximize_window');
+    return maximized === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function isTauriWindowMaximized(): Promise<boolean> {
+  const maximized = await invokeTauri<boolean>('is_window_maximized');
+  return maximized === true;
+}
+
 export interface ScreenshotResponse {
   data_base64: string;
   mime: string;

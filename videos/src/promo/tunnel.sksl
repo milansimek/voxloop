@@ -1,0 +1,68 @@
+uniform float3 iResolution;
+uniform float uTime;
+uniform float uCharge;
+uniform float uFlood;
+
+half4 main(float2 coord) {
+    float3 orange = float3(234., 88., 12.) / 255.;
+    // The caller maps the final .40 s to [0, 1], inclusive of the last frame.
+    if (uFlood >= .9999) {
+        return half4(half3(orange), 1.);
+    }
+
+    float2 center = float2(.5, .47) * iResolution.xy;
+    float2 p = (coord - center) / iResolution.y;
+    float r = length(p);
+    float corner = length(iResolution.xy - center) / iResolution.y;
+    float front = (corner + .14) * (exp(3.2*uFlood)-1.)/(exp(3.2)-1.);
+    float edge = r - front;
+    if (edge < -.14) {
+        return half4(half3(orange), 1.);
+    }
+
+    float charge = uCharge * uCharge;
+    float travel = uTime * (1.45 + 1.85 * charge);
+    float angle = atan(p.y, p.x + .000001) + .23 * uTime;
+    float3 ray = normalize(float3(p, .68));
+    // March only the cylindrical band containing the molten wall. Equal
+    // radial steps stretch along grazing rays looking down the bore.
+    float slope = ray.z / max(length(ray.xy), .055);
+    float grain = fract(52.982 * fract(dot(coord, float2(.06711, .005837))));
+    float light = 0.;
+    float transmission = 1.;
+    for (int i = 0; i < 32; ++i) {
+        float radius = .52 + .03 * (float(i) + .35 + .30 * grain);
+        float depth = radius * slope;
+        float z = depth + travel;
+
+        // The large folds carry finer, faster streams of liquid gold.
+        float swell = sin(3. * angle + 1.42 * z + .7 * sin(2. * angle - z));
+        float twist = angle + .26 * z + .13 * swell;
+        float curl = sin(5. * twist - 2.7 * z + 1.3 * swell);
+        float vein = sin(13. * twist + 1.8 * curl + .83 * z - uTime);
+        float wall = 1. + .17 * swell + .107 * curl + .045 * vein;
+        float d = radius - wall;
+        float sheet = 1. / (1. + 850. * d * d);
+        float mist = 1. / (1. + 64. * d * d);
+        float thread = .5 + .5 * cos(37. * twist + 3. * vein + 2. * curl - z);
+        float heat = .5 + .5 * sin(7. * twist + 1.6 * curl + z);
+        float fire = .04 + heat * heat * (.36 + 1.45 * thread * thread);
+
+        light += transmission * (sheet * fire + .045 * mist) / (1. + .045 * depth);
+        transmission *= 1. - .32 * sheet;
+    }
+
+    // Copper shadows, amber body and a cream highlight at the hottest folds.
+    float energy = light * (.72 + .65 * charge) * (1. - .55 * smoothstep(.47, 1.06, r));
+    float core = r / (.058 + .058 * charge);
+    energy += (3.4 + charge) / (1. + core * core);
+    energy += .52 * exp(-abs(p.y) * 145. - r * 4.);
+    float3 col = float3(.023, .013, .018) + 1. - exp(-float3(1.7, .46, .084) * energy);
+    col += float3(.04, .20, .58) * smoothstep(2., 4.5, energy);
+    col += (grain - .5) * .012;
+
+    float ignition = smoothstep(0., .25, uFlood);
+    col += ignition * float3(1., .57, .17) * exp(-90. * edge * edge);
+    float fill = ignition * (1. - smoothstep(-.14, .055, edge));
+    return half4(half3(mix(min(col, float3(1.)), orange, fill)), 1.);
+}

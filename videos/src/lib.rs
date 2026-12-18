@@ -25,6 +25,7 @@ pub fn run_video<'a, V: Video + Send + Sync>(
     video: &V,
     media: &'a dyn MediaProvider<'a>,
     default_output: &str,
+    audio_mix: fframes::AudioMixOptions,
 ) -> ExitCode {
     let gpu = SkiaVulkanCtx::new(V::WIDTH, V::HEIGHT).expect("Vulkan Skia GPU context");
 
@@ -32,6 +33,7 @@ pub fn run_video<'a, V: Video + Send + Sync>(
         video,
         RenderOptions {
             media: Some(media),
+            audio_mix,
             default_font: FONT_SANS,
             video_encoder_options: EncoderOptions {
                 preferred_encoder: Some("libx264"),

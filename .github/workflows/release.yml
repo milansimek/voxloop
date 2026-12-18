@@ -248,7 +248,7 @@ jobs:
           }
 
           while IFS= read -r -d '' f; do copy_norm "$f"; done < <(
-            find crates/desktop/src-tauri/target -type f \( -path '*/bundle/deb/*.deb' -o -path '*/bundle/rpm/*.rpm' -o -path '*/bundle/appimage/*.AppImage' -o -path '*/bundle/dmg/*.dmg' \) -print0
+            find crates/desktop/src-tauri/target -type f \( -path '*/bundle/deb/*.deb' -o -path '*/bundle/rpm/*.rpm' -o \( -path '*/bundle/appimage/*.AppImage' ! -name 'linuxdeploy*' ! -name 'appimagetool*' \) -o -path '*/bundle/dmg/*.dmg' \) -print0
           )
 
           if [ -z "$(ls -A dist-desktop)" ]; then

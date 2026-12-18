@@ -40,5 +40,10 @@ fn main() -> ExitCode {
     ]);
 
     let video = WalkthroughVideo::new(&static_media);
-    run_video(&video, &combined, "out/voxloop-walkthrough.mp4")
+    run_video(
+        &video,
+        &combined,
+        "out/voxloop-walkthrough.mp4",
+        Default::default(),
+    )
 }

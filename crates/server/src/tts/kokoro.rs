@@ -1,5 +1,6 @@
 use super::{
-    SynthesizeOptions, SynthesizedAudio, TtsError, TtsProvider, pcm_f32_to_ogg_opus,
+    SynthesizeOptions, SynthesizedAudio, TtsError, TtsProvider, normalize_speech_loudness,
+    pcm_f32_to_ogg_opus,
 };
 use crate::ort_env::shared_ort_env;
 use async_trait::async_trait;
@@ -106,6 +107,7 @@ impl TtsProvider for LocalKokoroProvider {
                 }
                 all_pcm.extend_from_slice(&samples);
             }
+            normalize_speech_loudness(&mut all_pcm, KOKORO_SAMPLE_RATE);
             Ok(all_pcm)
         })
         .await

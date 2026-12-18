@@ -1,6 +1,6 @@
 use super::{
     SynthesizeOptions, SynthesizedAudio, TtsBackendCatalog, TtsError, TtsProvider,
-    estimate_duration_ms_from_text,
+    estimate_duration_ms_from_text, normalize_encoded_audio_to_ogg_opus,
 };
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -131,12 +131,9 @@ impl TtsProvider for FishAudioProvider {
             .unwrap_or("audio/ogg;codecs=opus")
             .to_string();
         let bytes = resp.bytes().await?.to_vec();
+        let duration_ms = estimate_duration_ms_from_text(text);
 
-        Ok(SynthesizedAudio {
-            bytes,
-            content_type,
-            duration_ms: estimate_duration_ms_from_text(text),
-        })
+        Ok(normalize_encoded_audio_to_ogg_opus(bytes, content_type, duration_ms).await)
     }
 }
 
@@ -229,12 +226,9 @@ impl TtsProvider for DeepgramProvider {
             .unwrap_or("audio/ogg;codecs=opus")
             .to_string();
         let bytes = resp.bytes().await?.to_vec();
+        let duration_ms = estimate_duration_ms_from_text(text);
 
-        Ok(SynthesizedAudio {
-            bytes,
-            content_type,
-            duration_ms: estimate_duration_ms_from_text(text),
-        })
+        Ok(normalize_encoded_audio_to_ogg_opus(bytes, content_type, duration_ms).await)
     }
 }
 
@@ -613,12 +607,9 @@ impl TtsProvider for OpenAiCompatProvider {
             .unwrap_or("audio/ogg;codecs=opus")
             .to_string();
         let bytes = resp.bytes().await?.to_vec();
+        let duration_ms = estimate_duration_ms_from_text(text);
 
-        Ok(SynthesizedAudio {
-            bytes,
-            content_type,
-            duration_ms: estimate_duration_ms_from_text(text),
-        })
+        Ok(normalize_encoded_audio_to_ogg_opus(bytes, content_type, duration_ms).await)
     }
 }
 
@@ -720,12 +711,9 @@ impl TtsProvider for ElevenLabsProvider {
             .unwrap_or("audio/ogg;codecs=opus")
             .to_string();
         let bytes = resp.bytes().await?.to_vec();
+        let duration_ms = estimate_duration_ms_from_text(text);
 
-        Ok(SynthesizedAudio {
-            bytes,
-            content_type,
-            duration_ms: estimate_duration_ms_from_text(text),
-        })
+        Ok(normalize_encoded_audio_to_ogg_opus(bytes, content_type, duration_ms).await)
     }
 }
 
@@ -1770,11 +1758,13 @@ impl TtsProvider for GoogleChirpProvider {
             ));
         }
 
-        Ok(SynthesizedAudio {
+        let duration_ms = estimate_duration_ms_from_text(text);
+        Ok(normalize_encoded_audio_to_ogg_opus(
             bytes,
-            content_type: "audio/ogg;codecs=opus".to_string(),
-            duration_ms: estimate_duration_ms_from_text(text),
-        })
+            "audio/ogg;codecs=opus".to_string(),
+            duration_ms,
+        )
+        .await)
     }
 }
 

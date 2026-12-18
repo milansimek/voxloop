@@ -1,5 +1,11 @@
 pub mod cloud;
 pub mod kokoro;
+pub mod loudness;
+
+pub use loudness::{
+    LoudnessNormalization, TARGET_SPEECH_RMS, TARGET_SPEECH_RMS_DBFS, measure_active_speech_rms,
+    normalize_encoded_audio_to_ogg_opus, normalize_speech_loudness,
+};
 
 use crate::config::{ServerConfig, TtsProviderKind};
 use async_trait::async_trait;
@@ -391,6 +397,7 @@ pub fn tts_cache_hash(provider: &str, voice_id: &str, lang: &str, text: &str) ->
     hasher.update(lang.as_bytes());
     hasher.update(b"\0");
     hasher.update(text.as_bytes());
+    hasher.update(b"\0loudnorm-v1");
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {

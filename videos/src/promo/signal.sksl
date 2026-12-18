@@ -1,0 +1,91 @@
+uniform float3 iResolution;
+uniform float clock;
+uniform float axis;
+uniform float bend;
+uniform float power;
+uniform float speech;
+uniform float sweep;
+uniform float radius;
+uniform float age;
+uniform float lock;
+
+// Rotate the camera into a fluted acoustic diaphragm's local frame.
+float2 turn(float2 p,float a) {
+    return p*cos(a)+float2(-p.y,p.x)*sin(a);
+}
+float field(float3 p) {
+    float a=atan(p.y,p.x+.00001);
+    float wave=sin(a*5.-clock*4.)+.4*sin(a*9.+clock*3.);
+    float phase=a*64.-clock*6.;
+    float2 q=float2(length(p.xy)-.74,p.z);
+    q.y+=wave*(.05+.095*speech)*(1.-lock);
+    return length(q)-mix(.186,.085,lock)-.011*cos(phase)
+           -(.027+.036*speech)*wave*(1.-lock);
+}
+float3 sculpture(float2 uv,float3 bg) {
+    float r=length(uv);
+    if(r>1.5) return bg;
+    float settle=exp(-3.3*age);
+    float3 eye=float3(0.,0.,3.8);
+    float3 ray=normalize(float3(uv,-3.8));
+    float tilt=.26+.17*sin(clock*1.8)+settle*.9;
+    float yaw=.34*cos(clock*1.55)+settle*.46;
+    eye.yz=turn(eye.yz,tilt); ray.yz=turn(ray.yz,tilt);
+    eye.xz=turn(eye.xz,yaw); ray.xz=turn(ray.xz,yaw);
+    float travel=2.55, nearD=1.;
+    float3 p=eye;
+    for(int j=0;j<68;++j) {
+        p=eye+ray*travel;
+        float d=field(p);
+        nearD=min(nearD,d);
+        if(d<.0014 || travel>5.1) break;
+        travel+=d*.53;
+    }
+    float3 ember=float3(1.,.185,.018);
+    bg+=ember*.32*exp(-nearD*13.);
+    if(nearD>.003) return bg;
+    float2 e=float2(.002,0.);
+    float3 n=normalize(float3(field(p+e.xyy)-field(p-e.xyy),
+        field(p+e.yxy)-field(p-e.yxy),field(p+e.yyx)-field(p-e.yyx)));
+    float3 refl=reflect(ray,n);
+    float rim=pow(1.-clamp(dot(n,-ray),0.,1.),3.);
+    float softbox=exp(-18.*abs(refl.y+.57))+.58*exp(-32.*abs(refl.x-.72));
+    float edge=pow(max(0.,refl.y),5.);
+    float seam=abs(length(p.xy)-.75);
+    float heat=exp(-seam*38.)+1.4*rim+.9*edge;
+    float3 metal=float3(.052,.049,.062)+softbox*float3(.88,.9,1.)
+        +ember*(heat+.26*abs(n.y)) + float3(1.,.67,.33)*exp(-seam*160.);
+    return mix(metal,bg,smoothstep(.0014,.003,nearD));
+}
+
+// Two counter-propagating bundles. Compress the isocurves at a fold and
+// let the specular core travel faster than the bundle itself.
+half4 main(float2 xy) {
+    float2 uv=xy/iResolution.xy;
+    float x=uv.x*2.-1., t=clock*1.35;
+    float y=uv.y-axis;
+    float3 c=float3(.035,.035,.043)+float3(.047,.046,.054)*max(0.,.9-length(float2(x,y*2.)));
+    float3 fire=float3(1.,.205,.032);
+    for (int i=0;i<2;++i) {
+        float s=i==0?1.:-1.;
+        float phase=5.*x+s*t*.87+float(i)*1.8;
+        float env=(.38+.62*abs(x))*(1.+speech*.21);
+        float spine=bend*env*(sin(phase)+.32*sin(phase*1.93-t*.23));
+        float width=.009+bend*(.23+.18*sin(phase*1.28+t*.6));
+        float d=(y-spine)/width;
+        float z=d*1.42+.5*sin(d*1.8+phase);
+        float thread=pow(.5+.5*cos(z*29.+t*s),7.);
+        float focus=.5+.5*cos(phase*1.7-t*s);
+        float3 hue=mix(fire,float3(1.,.60,.14),focus*focus);
+        float fall=exp(-d*d*.68);
+        float a=abs(y-spine-width*.63);
+        float hot=.19+.81*pow(.5+.5*sin(x*5.-t*s*2.1),3.);
+        c+=power*(hue*fall*(.11+thread*.78)+fire*.21*exp(-abs(y-spine)*8.)
+            +hot*(fire*.6*exp(-a*86.)+float3(1.,.83,.56)*exp(-a*660.)));
+    }
+    float beam=abs(y+.16*x+.9-sweep*1.85);
+    c+=sweep*(fire*1.5*exp(-beam*7.)+float3(1.,.84,.49)*exp(-beam*55.));
+    c+=.014*(fract(52.982*fract(dot(xy,float2(.06711,.005837))))-.5);
+    if(radius>0.) c=sculpture((xy-iResolution.xy*float2(.5,axis))/radius,c);
+    return half4(half3(c),1.);
+}

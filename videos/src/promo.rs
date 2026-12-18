@@ -1,173 +1,243 @@
-//! 63.5-second Director's Cut Commercial Launch Promo Video for VoxLoop.
-
-mod scenes_a;
-mod scenes_b;
-mod shaders;
-mod timing;
-mod ui;
-
+//! Signal / Return — Director's Cut
+mod plane;
+mod shots;
+use crate::{FPS, HEIGHT, WIDTH};
 use fframes::{
-    AudioMap, AudioTimestamp::*, AudioTrack, Color, Ducking, Duration, FFramesContext, Frame,
-    Scene, Scenes, Svgr, Video,
-    captions::{CaptionClock, CaptionMode, CaptionRect, Captions},
+    AudioMap, AudioTimestamp::*, AudioTrack, Ducking, Duration, FFramesContext, Frame, Scenes,
+    Shader, ShaderUniforms, Svgr, Video, svgr,
 };
 
-use crate::{FONT_SANS, FPS, HEIGHT, StudioMedia, WIDTH};
-
-use scenes_a::{HookScene, PttRoutingScene, TrayScene};
-use scenes_b::{CtaScene, PlatformsScene, SessionsScene, VoicesScene};
-use timing::TOTAL_DUR;
-use ui::{OBSIDIAN_PURE, global_defs};
-
-pub struct PromoVideo<'a> {
-    pub media: &'a StudioMedia,
-    hook: HookScene,
-    tray: TrayScene,
-    ptt_routing: PttRoutingScene,
-    voices: VoicesScene,
-    sessions: SessionsScene,
-    platforms: PlatformsScene,
-    cta: CtaScene,
-    captions: Captions,
+const TITLE: f32 = 4.3;
+const DRUM: f32 = 6.6;
+const ROUTE: f32 = 11.1;
+const LIVE: f32 = 14.8;
+const SPEED: f32 = 16.2;
+const TUNNEL: f32 = 44.63;
+const DROP: f32 = 1393. / FPS as f32;
+const INSTALL: f32 = 49.5;
+const END: f32 = 57.5;
+#[derive(Clone, Copy, PartialEq)]
+enum Shot {
+    Incoming,
+    Agent,
+    Key,
+    Title,
+    Drum,
+    Route,
+    Live,
+    Speed,
+    Queue,
+    Pill,
+    Android,
+    Dark,
+    Files,
+    Share,
+    Disk,
+    Lock,
+    Voices,
+    Engines,
+    Dictionary,
+    Tunnel,
+    Rust,
+    Platforms,
+    Terminal,
+    Logo,
 }
-
-impl<'a> PromoVideo<'a> {
-    pub fn new(media: &'a StudioMedia) -> Self {
-        // Crisp burned-in captions positioned cleanly inside our auto-fitted frosted dark pill
-        let captions = Captions::from_media(
-            "promo_captions.vtt",
-            CaptionRect::new(160.0, 906.0, 1600.0, 118.0),
-        )
-        .font(FONT_SANS, 32)
-        .font_weight(600)
-        .line_height(1.24)
-        .clock(CaptionClock::Global)
-        .mode(CaptionMode::Highlight)
-        .spoken_fill("#F8FAFC")
-        .active_fill("#F8FAFC")
-        .upcoming_fill("#F8FAFC");
-
+use Shot::*;
+const CUTS: &[(f32, Shot)] = &[
+    (0., Incoming),
+    (1.5, Agent),
+    (3.1, Key),
+    (TITLE, Title),
+    (DRUM, Drum),
+    (ROUTE, Route),
+    (LIVE, Live),
+    (SPEED, Speed),
+    (18.5, Queue),
+    (20., Pill),
+    (22.3, Android),
+    (25.8, Dark),
+    (29.3, Files),
+    (32., Share),
+    (34.8, Disk),
+    (37., Lock),
+    (39.3, Voices),
+    (41.8, Engines),
+    (43.1, Dictionary),
+    (TUNNEL, Tunnel),
+    (DROP, Rust),
+    (48.1, Platforms),
+    (INSTALL, Terminal),
+    (53.75, Logo),
+];
+const VO: &[(f32, &str)] = &[
+    (0.02, "incoming.wav"),
+    (1.51, "ready.wav"),
+    (3.42, "ship.wav"),
+    (TITLE + 0.17, "brand.wav"),
+    (DRUM + 0.05, "queue.wav"),
+    (ROUTE + 0.04, "route.wav"),
+    (LIVE, "codex.wav"),
+    (SPEED + 0.02, "speed.wav"),
+    (20.28, "pill.wav"),
+    (22.35, "drag.wav"),
+    (25.86, "screen.wav"),
+    (27.71, "pause.wav"),
+    (29.53, "attach.wav"),
+    (32.19, "share.wav"),
+    (37.01, "lock.wav"),
+    (39.51, "voices.wav"),
+    (43.12, "dict.wav"),
+    (DROP + 0.04, "rust.wav"),
+    (INSTALL + 0.31, "install.wav"),
+    (54.13, "end.wav"),
+];
+#[derive(Debug)]
+pub struct PromoVideo {
+    signal: Shader,
+    tunnel: Shader,
+}
+impl PromoVideo {
+    pub fn new() -> Self {
         Self {
-            media,
-            hook: HookScene,
-            tray: TrayScene,
-            ptt_routing: PttRoutingScene::new(),
-            voices: VoicesScene::new(),
-            sessions: SessionsScene::new(),
-            platforms: PlatformsScene::new(),
-            cta: CtaScene::new(),
-            captions,
+            signal: Shader::sksl(include_str!("promo/signal.sksl")),
+            tunnel: Shader::sksl(include_str!("promo/tunnel.sksl")),
         }
     }
 }
-
-impl std::fmt::Debug for PromoVideo<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PromoVideo").finish()
-    }
-}
-
-impl Video for PromoVideo<'_> {
+impl Video for PromoVideo {
     const FPS: usize = FPS;
     const WIDTH: usize = WIDTH;
     const HEIGHT: usize = HEIGHT;
-    const BACKGROUND_COLOR: Color = Color::hex(OBSIDIAN_PURE);
-
     fn duration(&self) -> Duration<'_> {
-        Duration::Auto
+        Duration::Seconds(END)
     }
-
-    fn audio(&self) -> AudioMap<'_> {
-        // 5-act commercial launch score (120 BPM, built-in fade-in, 125ms vacuum breath,
-        // +26.7 dB climax drop, and warm Ebmaj9 resolve tail) with smooth vocal ducking
-        AudioMap::from([
-            AudioTrack::new("music_v3.wav", Second(0.0)..Second(TOTAL_DUR))
-                .gain_db(-7.0)
-                .duck(Ducking {
-                    depth_db: -4.5,
-                    ..Default::default()
-                }),
-        ])
-    }
-
     fn define_scenes(&self) -> Scenes<'_> {
-        Scenes::from(vec![
-            &self.hook as &dyn Scene,
-            &self.tray,
-            &self.ptt_routing,
-            &self.voices,
-            &self.sessions,
-            &self.platforms,
-            &self.cta,
-        ])
+        Scenes::from(vec![])
     }
-
-    fn render_frame<'a>(&'a self, mut frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
-        let global_t = frame.global_index as f64 / (FPS as f64);
-
-        // Compute exact bounding box of active caption words so our frosted dark pill hugs
-        // the caption with rock-solid contrast on BOTH light Porcelain and dark scenes!
-        let caption_pill = self
-            .captions
-            .words_at(global_t, &mut frame, ctx)
-            .ok()
-            .and_then(|words| {
-                if words.is_empty() {
-                    return None;
-                }
-                let mut min_x = f64::INFINITY;
-                let mut min_y = f64::INFINITY;
-                let mut max_x = f64::NEG_INFINITY;
-                let mut max_y = f64::NEG_INFINITY;
-                for w in &words {
-                    min_x = min_x.min(w.rect.x);
-                    min_y = min_y.min(w.rect.y);
-                    max_x = max_x.max(w.rect.x + w.rect.width);
-                    max_y = max_y.max(w.rect.y + w.rect.height);
-                }
-                let pad_x = 34.0;
-                let pad_y = 14.0;
-                let bx = (min_x - pad_x).clamp(64.0, 1856.0);
-                let by = (min_y - pad_y).clamp(880.0, 1020.0);
-                let bw = ((max_x - min_x) + pad_x * 2.0).clamp(120.0, 1792.0);
-                let bh = ((max_y - min_y) + pad_y * 2.0).clamp(48.0, 148.0);
-                let rx = (bh * 0.42).min(28.0);
-                Some(fframes::svgr!(
-                    <g>
-                        <rect
-                            x={bx as f32}
-                            y={(by + 6.0) as f32}
-                            width={bw as f32}
-                            height={bh as f32}
-                            rx={rx as f32}
-                            fill="#02040A"
-                            opacity="0.32"
-                        />
-                        <rect
-                            x={bx as f32}
-                            y={by as f32}
-                            width={bw as f32}
-                            height={bh as f32}
-                            rx={rx as f32}
-                            fill="#090D16"
-                            fill-opacity="0.88"
-                            stroke="#FFFFFF"
-                            stroke-opacity="0.18"
-                            stroke-width="1.3"
-                        />
-                    </g>
-                ))
+    fn audio(&self) -> AudioMap<'_> {
+        let mut tracks = Vec::new();
+        // Remove two and four bars from the demo, reprise two bars of resolve.
+        // Silence the score's residual tail during the riser's 100 ms vacuum.
+        for (start, end, offset) in [
+            (2., 10.32, 0.),
+            (10.28, 31.82, 12.28),
+            (31.78, DROP - 0.10, 41.78),
+            (DROP, 51.12, DROP + 10.),
+            (51.08, END, 57.08),
+        ] {
+            tracks.push(
+                AudioTrack::new("music_v3.wav", Second(start)..Second(end))
+                    .offset(offset)
+                    .gain_db(-3.5)
+                    .fade_in(if start == DROP { 0. } else { 0.04 })
+                    .fade_out(0.04)
+                    .duck(Ducking {
+                        depth_db: -4.5,
+                        ..Default::default()
+                    }),
+            );
+        }
+        for &(start, file) in VO {
+            tracks.push(
+                AudioTrack::new(file, Second(start)..Eof)
+                    .voice()
+                    .normalize_lufs(-15.),
+            );
+        }
+        for (at, file, gain) in [
+            (0., "vl_route_ping.wav", -14.),
+            (3.23, "vl_key_thock_down.wav", -5.),
+            (4.03, "vl_key_thock_up.wav", -6.),
+            (TITLE, "vl_impact_warm.wav", -9.),
+            (ROUTE + 1.88, "vl_route_ping.wav", -14.),
+            (LIVE - 0.11, "vl_route_ping.wav", -15.),
+            (SPEED, "vl_impact_warm.wav", -12.),
+            (24.05, "vl_bubble_tap.wav", -10.),
+            (25.8, "vl_bubble_tap.wav", -12.),
+            (29.3, "vl_shutter_soft.wav", -5.),
+            (35.69, "vl_impact_warm.wav", -9.),
+            (38.14, "vl_lock_verify.wav", -10.),
+            // The final 100 ms of the 2.20 s riser are the pre-drop vacuum.
+            (DROP - 2.20, "vl_tension_riser.wav", -6.),
+            (DROP, "vl_impact_warm.wav", -6.),
+            (INSTALL, "vl_key_thock_down.wav", -7.),
+            (53.75, "vl_impact_warm.wav", -9.),
+        ] {
+            tracks.push(AudioTrack::new(file, Second(at)..Eof).gain_db(gain));
+        }
+        AudioMap::from(tracks)
+    }
+    fn render_frame<'a>(&'a self, frame: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
+        let clock = frame.global_index as f32 / FPS as f32;
+        let i = CUTS.partition_point(|&(start, _)| start <= clock) - 1;
+        let (start, shot) = CUTS[i];
+        let t = clock - start;
+        let left = CUTS.get(i + 1).map_or(END, |c| c.0) - clock;
+        let level = VO
+            .iter()
+            .rev()
+            .find(|c| c.0 <= clock)
+            .and_then(|&(at, name)| {
+                let a = ctx.get_audio(name)?;
+                let begin = ((clock - at - 0.045).max(0.) * a.sample_rate() as f32) as usize;
+                a.get_range(begin..begin + a.sample_rate() as usize / 10)
+            })
+            .filter(|s| !s.is_empty())
+            .map_or(0., |s| {
+                ((s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt() * 5.).min(1.)
             });
-
-        let caption_svg = self.captions.render(&mut frame, ctx);
-
-        fframes::svgr!(
-            <svg xmlns="http://www.w3.org/2000/svg" width={WIDTH} height={HEIGHT} viewBox="0 0 1920 1080">
-                {global_defs()}
-                {ctx.render_scenes(&frame)}
-                {caption_pill}
-                {caption_svg}
-            </svg>
-        )
+        let (axis, bend, power) = match shot {
+            Title | Logo => (0.286, 0.19, 0.64),
+            Lock => (0.46, 0.18, 0.17),
+            Incoming | Agent | Speed | Live => (0.69, 0.105, 1.),
+            Rust | Platforms => (0.5, 0.36, 0.7),
+            Drum => (0.5, 0.16, 0.12),
+            Terminal | Dictionary => (0.86, 0.14, 0.38),
+            _ => (0.5, 0.31, 0.22),
+        };
+        let sweep = if matches!(shot, Key | Dark | Disk | Terminal) {
+            (1. - left / 0.38).max(0.)
+        } else {
+            0.
+        };
+        let bg = if shot == Tunnel {
+            self.tunnel.draw(
+                &frame,
+                ShaderUniforms::new()
+                    .float("uTime", t)
+                    .float("uCharge", t / (DROP - TUNNEL))
+                    .float(
+                        "uFlood",
+                        ((0.4 - left) / (0.4 - 1. / FPS as f32)).clamp(0., 1.),
+                    ),
+            )
+        } else {
+            self.signal.draw(
+                &frame,
+                ShaderUniforms::new()
+                    .float("clock", clock)
+                    .float("axis", axis)
+                    .float("bend", bend)
+                    .float("power", power)
+                    .float("speech", level)
+                    .float(
+                        "radius",
+                        match shot {
+                            Title | Logo => 264. + 85. * (1. - shots::ease(t, 0., 0.46)),
+                            Lock => 434.,
+                            Drum => 195.,
+                            _ => 0.,
+                        },
+                    )
+                    .float("age", t)
+                    .float("lock", if shot == Lock { 1. } else { 0. })
+                    .float("sweep", sweep),
+            )
+        };
+        let body = shots::draw(&frame, ctx, shot, t, left, level);
+        svgr!(<svg xmlns="http://www.w3.org/2000/svg" width={WIDTH} height={HEIGHT}>
+            <image width="1920" height="1080" href={bg.href()}/>{body}
+        </svg>)
     }
 }

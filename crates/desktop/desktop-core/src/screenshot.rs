@@ -608,6 +608,33 @@ fn spectacle_flag_sequence(mode: ScreenshotMode) -> &'static [&'static str] {
     }
 }
 
+/// Detect when KDE `spectacle -a` accidentally captured the full multi-monitor `plasmashell`
+/// desktop canvas (e.g., `8160×4229` when the tray panel or desktop had focus) instead of a
+/// single application window. When `-a` exceeds single-display bounds and `-m` produces a
+/// strictly smaller capture, prefer `-m` (active monitor).
+#[cfg(any(target_os = "linux", test))]
+fn is_suspicious_multimonitor_active_capture(width: Option<u32>, height: Option<u32>) -> bool {
+    match (width, height) {
+        (Some(w), Some(h)) => w > 4096 || h > 2560,
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_prefer_single_monitor_over_active(
+    active_dims: Option<(u32, u32)>,
+    monitor_dims: Option<(u32, u32)>,
+) -> bool {
+    match (active_dims, monitor_dims) {
+        (Some((aw, ah)), Some((mw, mh))) => {
+            let active_area = u64::from(aw) * u64::from(ah);
+            let monitor_area = u64::from(mw) * u64::from(mh);
+            monitor_area > 0 && monitor_area < active_area
+        }
+        _ => false,
+    }
+}
+
 /// Parse an X11 window ID from `xprop -root _NET_ACTIVE_WINDOW` output.
 #[cfg(any(target_os = "linux", test))]
 fn parse_xprop_active_window_id(stdout: &str) -> Option<String> {
@@ -804,9 +831,11 @@ mod platform {
     use super::temp_file::TempPngFile;
     use super::{
         CapturedScreenshot, LinuxScreenshotTool, ScreenshotMode, build_captured_screenshot,
-        decode_file_uri, is_png, linux_capture_tool_order, parse_gdbus_area_tuple,
-        parse_hyprctl_activewindow_geometry, parse_hyprctl_focused_monitor,
-        parse_sway_focused_window_geometry, parse_xprop_active_window_id, spectacle_flag_sequence,
+        decode_file_uri, is_png, is_suspicious_multimonitor_active_capture,
+        linux_capture_tool_order, parse_gdbus_area_tuple, parse_hyprctl_activewindow_geometry,
+        parse_hyprctl_focused_monitor, parse_sway_focused_window_geometry,
+        parse_xprop_active_window_id, should_prefer_single_monitor_over_active,
+        spectacle_flag_sequence,
     };
     use std::io::ErrorKind;
     use std::process::{Command, Output, Stdio};
@@ -964,7 +993,35 @@ mod platform {
                 }
                 ToolRun::Ran(out) => {
                     match finalize_temp_capture("spectacle", &tmp, &out, mode, true) {
-                        ToolAttempt::Captured(shot) => return ToolAttempt::Captured(shot),
+                        ToolAttempt::Captured(shot) => {
+                            if mode == ScreenshotMode::ActiveWindow
+                                && flag == "-a"
+                                && is_suspicious_multimonitor_active_capture(
+                                    shot.width,
+                                    shot.height,
+                                )
+                            {
+                                let mon_tmp = TempPngFile::new();
+                                if let Some(mon_path) = mon_tmp.path().to_str()
+                                    && let ToolRun::Ran(mon_out) =
+                                        run_command("spectacle", &["-b", "-n", "-m", "-o", mon_path])
+                                    && let ToolAttempt::Captured(mon_shot) = finalize_temp_capture(
+                                        "spectacle",
+                                        &mon_tmp,
+                                        &mon_out,
+                                        ScreenshotMode::CurrentMonitor,
+                                        false,
+                                    )
+                                    && should_prefer_single_monitor_over_active(
+                                        shot.width.zip(shot.height),
+                                        mon_shot.width.zip(mon_shot.height),
+                                    )
+                                {
+                                    return ToolAttempt::Captured(mon_shot);
+                                }
+                            }
+                            return ToolAttempt::Captured(shot);
+                        }
                         ToolAttempt::Cancelled => return ToolAttempt::Cancelled,
                         ToolAttempt::Unavailable => return ToolAttempt::Unavailable,
                         ToolAttempt::Failed(err) => {
@@ -2393,5 +2450,23 @@ mod tests {
         );
         assert_eq!(spectacle_flag_sequence(ScreenshotMode::Region), &["-r"]);
         assert!(spectacle_flag_sequence(ScreenshotMode::Clipboard).is_empty());
+    }
+
+    #[test]
+    fn spectacle_multimonitor_active_guard_prefers_single_monitor_when_smaller() {
+        // 4-monitor KDE plasmashell canvas vs 1 active monitor
+        assert!(is_suspicious_multimonitor_active_capture(Some(8160), Some(4229)));
+        assert!(should_prefer_single_monitor_over_active(
+            Some((8160, 4229)),
+            Some((2560, 1600))
+        ));
+        // Genuine single 5K window matches monitor area -> keep active capture
+        assert!(!should_prefer_single_monitor_over_active(
+            Some((5120, 2880)),
+            Some((5120, 2880))
+        ));
+        // Normal window on 1440p/4K display does not trigger the multi-monitor check
+        assert!(!is_suspicious_multimonitor_active_capture(Some(1920), Some(1080)));
+        assert!(!is_suspicious_multimonitor_active_capture(Some(3840), Some(2160)));
     }
 }

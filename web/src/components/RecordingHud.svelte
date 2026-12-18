@@ -23,6 +23,7 @@
   let inputFocused = $state(false);
   let wavePhase = $state(0);
   let captionBodyEl = $state<HTMLDivElement | null>(null);
+  let userScrolledCaption = $state(false);
 
   function applyHudTheme(theme: ThemeMode): void {
     if (typeof document === 'undefined') return;
@@ -192,9 +193,43 @@
 
   $effect(() => {
     void hud.agentMessageId;
+    userScrolledCaption = false;
     if (captionBodyEl) {
       captionBodyEl.scrollTop = 0;
     }
+  });
+
+  $effect(() => {
+    if (hud.phase !== 'speaking') {
+      userScrolledCaption = false;
+      return;
+    }
+    let rafId = 0;
+    let lastTs = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+      const el = captionBodyEl;
+      if (el && !userScrolledCaption) {
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (maxScroll > 1) {
+          const p = Math.max(0, Math.min(1, hud.playbackProgress ?? 0));
+          const ratio = p <= 0.12 ? 0 : p >= 0.88 ? 1 : (p - 0.12) / 0.76;
+          const target = maxScroll * ratio;
+          const diff = target - el.scrollTop;
+          if (Math.abs(diff) < 0.5) {
+            el.scrollTop = target;
+          } else {
+            el.scrollTop += diff * Math.min(1, dt * 8);
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+    rafId = window.requestAnimationFrame(step);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
   });
 
   $effect(() => {
@@ -386,6 +421,12 @@
         title="Click to open in VoxLoop"
         onclick={openSpeechMessage}
         onkeydown={handleSpeechBodyKeydown}
+        onwheel={() => {
+          userScrolledCaption = true;
+        }}
+        ontouchmove={() => {
+          userScrolledCaption = true;
+        }}
       >
         <p class="vi-hud-caption-text">{hud.transcript}</p>
       </div>

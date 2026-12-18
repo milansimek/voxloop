@@ -337,6 +337,14 @@
     }
   });
 
+  // Auto-dismiss a pending reply preview if the target message is answered or resolved
+  // elsewhere (e.g. from Android), avoiding a stuck "Auto-send paused" banner and keeping VAD active.
+  $effect(() => {
+    if (ptt.phase === 'preview' && ptt.previewMode === 'reply' && !store.canReplyToActive) {
+      ptt.cancelPreview();
+    }
+  });
+
   // Trigger brief "Sent ✓" HUD flash when a Hands-Free utterance finishes sending
   $effect(() => {
     const sent = store.lastHandsFreeSent;

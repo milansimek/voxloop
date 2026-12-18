@@ -600,6 +600,7 @@ export interface DesktopConfig {
 
 export type RecordingHudPhase =
   | 'idle'
+  | 'speaking'
   | 'recording'
   | 'transcribing'
   | 'preview'
@@ -619,13 +620,16 @@ export interface RecordingHudState {
   countdownTotalSec: number;
   errorText: string | null;
   statusLabel?: string | null;
+  playbackProgress?: number;
+  agentMessageId?: string | null;
 }
 
 export type RecordingHudAction =
   | { type: 'stop' }
   | { type: 'cancel' }
   | { type: 'send' }
-  | { type: 'expand' }
+  | { type: 'expand'; messageId?: string | null }
+  | { type: 'dismiss-caption'; messageId?: string | null }
   | { type: 'edit'; text: string };
 
 export interface MonitorInfo {
@@ -650,6 +654,7 @@ export interface AppSettings {
   pttKey: PttKey;
   windowMode: WindowMode;
   recordingIndicator: RecordingIndicatorMode;
+  speechCaptionBalloon: boolean;
   allowRemoteOpen: boolean;
   handsFreeSilenceMs: HandsFreeSilenceMs;
   handsFreeSensitivity: HandsFreeSensitivity;

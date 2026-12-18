@@ -35,11 +35,13 @@
     type RecordingHudPhase,
     type RecordingHudState,
     type RoutableSession,
+    type VoiceMessage,
   } from './lib/types';
 
   const HUD_MIC_THROTTLE_MS = 40;
   const HUD_SENT_HIDE_MS = 900;
   const HUD_ERROR_HIDE_MS = 2400;
+  const HUD_SPEECH_LINGER_MS = 2200;
 
   const store = new VoxLoopStore();
 
@@ -86,6 +88,9 @@
   let hudStatusLabelFlash = $state<string | null>(null);
   let lastHudTranscript = $state('');
   let lastHudTargetLabel = $state<string | null>(null);
+  let speechCaptionMessageId = $state<string | null>(null);
+  let speechCaptionLingering = $state(false);
+  let dismissedSpeechCaptionId = $state<string | null>(null);
   let lastHandledHfSentSeq = 0;
   let lastHandledHfNotice: { text: string; tone: string } | null = null;
   let uiZoom = $state<number>(DEFAULT_UI_ZOOM);
@@ -116,6 +121,7 @@
 
   let hudHideTimer: number | null = null;
   let hudThrottleTimer: number | null = null;
+  let speechLingerTimer: number | null = null;
   let pendingHudPayload: RecordingHudState | null = null;
   let lastHudPushAt = 0;
   let lastStructuralKey = '';
@@ -135,9 +141,23 @@
     pendingHudPayload = null;
   }
 
+  function clearSpeechLingerTimer(): void {
+    if (speechLingerTimer !== null) {
+      window.clearTimeout(speechLingerTimer);
+      speechLingerTimer = null;
+    }
+  }
+
+  function clearSpeechCaptionState(): void {
+    clearSpeechLingerTimer();
+    speechCaptionMessageId = null;
+    speechCaptionLingering = false;
+  }
+
   function hideHudNow(): void {
     clearHudHideTimer();
     clearHudThrottleTimer();
+    clearSpeechCaptionState();
     lastStructuralKey = '';
     hudSessionActive = false;
     hudSending = false;
@@ -157,8 +177,19 @@
         countdownTotalSec: 0,
         errorText: null,
         statusLabel: null,
+        playbackProgress: 0,
+        agentMessageId: null,
       });
     }
+  }
+
+  function formatMessageSenderLabel(msg: VoiceMessage): string {
+    return (
+      msg.sender_nickname?.trim() ||
+      store.getSessionNickname(msg.agent_peer) ||
+      msg.session_title?.trim() ||
+      msg.agent_peer
+    );
   }
 
   function formatSessionShortLabel(session: RoutableSession): string {
@@ -181,12 +212,7 @@
       }
       const msg = store.activeMessage;
       if (msg) {
-        return (
-          msg.sender_nickname?.trim() ||
-          store.getSessionNickname(msg.agent_peer) ||
-          msg.session_title?.trim() ||
-          msg.agent_peer
-        );
+        return formatMessageSenderLabel(msg);
       }
       return null;
     }
@@ -198,12 +224,7 @@
       if (msg.mode === 'notify' && activeSticky) {
         return activeSticky.label;
       }
-      return (
-        msg.sender_nickname?.trim() ||
-        store.getSessionNickname(msg.agent_peer) ||
-        msg.session_title?.trim() ||
-        msg.agent_peer
-      );
+      return formatMessageSenderLabel(msg);
     }
 
     if (store.pinnedDispatchTarget) {
@@ -354,6 +375,7 @@
     if (ptt.isStartingRecording || ptt.phase !== 'idle') return;
     lastHudTranscript = sent.text;
     lastHudTargetLabel = sent.targetLabel;
+    clearSpeechCaptionState();
     hudErrorFlash = null;
     hudStatusLabelFlash = null;
     hudSentFlash = true;
@@ -374,6 +396,7 @@
     if (!store.desktopRuntime || hudExpandedForSession) return;
     if (ptt.isStartingRecording || ptt.phase !== 'idle') return;
     if (notice.tone !== 'warn' && notice.tone !== 'error') return;
+    clearSpeechCaptionState();
     hudSentFlash = false;
     hudErrorFlash = notice.text;
     hudStatusLabelFlash = notice.text.startsWith('Ignored')
@@ -407,12 +430,13 @@
 
     if (isActivePtt) {
       if (!pttOverlayEnabled) {
-        if (hudSessionActive) {
+        if (hudSessionActive || speechCaptionMessageId !== null || speechCaptionLingering) {
           hideHudNow();
         }
         hudExpandedForSession = false;
         return;
       }
+      clearSpeechCaptionState();
       if (ptt.isRecording) {
         hudExpandedForSession = false;
       }
@@ -428,6 +452,7 @@
     }
 
     if (isActiveHandsFree) {
+      clearSpeechCaptionState();
       if (vad.phase === 'speaking') {
         hudExpandedForSession = false;
       }
@@ -471,106 +496,7 @@
     }
   });
 
-  // Push live RecordingHudState snapshots to the secondary "recording-hud" window
-  $effect(() => {
-    if (!store.desktopRuntime) return;
-    if (!hudSessionActive || hudExpandedForSession) return;
-    const indicator = store.settings.recordingIndicator;
-    if (hudSource === 'ptt' && indicator === 'full') return;
-
-    const mode: 'compact' | 'pill' = indicator === 'compact' ? 'compact' : 'pill';
-    const resolvedTarget = resolveHudTargetLabel();
-
-    let hudPhase: RecordingHudPhase = 'idle';
-    let statusLabel: string | null = null;
-
-    if (hudSentFlash) {
-      hudPhase = 'sent';
-    } else if (hudErrorFlash) {
-      hudPhase = 'error';
-      statusLabel = hudStatusLabelFlash;
-    } else if (hudSource === 'hands-free') {
-      if (vad.phase === 'speaking') {
-        hudPhase = 'recording';
-        statusLabel =
-          mode === 'pill' && resolvedTarget && resolvedTarget !== 'Auto-route'
-            ? `→ ${resolvedTarget}`
-            : 'Hearing you…';
-      } else if (store.handsFreePhase === 'transcribing') {
-        hudPhase = 'transcribing';
-      } else if (store.handsFreePhase === 'sending') {
-        hudPhase = 'sending';
-      }
-    } else if (hudSending || ptt.submitting) {
-      hudPhase = 'sending';
-    } else if (ptt.isRecording) {
-      hudPhase = 'recording';
-    } else if (ptt.phase === 'transcribing' || ptt.phase === 'matching') {
-      hudPhase = 'transcribing';
-    } else if (ptt.phase === 'preview') {
-      hudPhase = 'preview';
-    }
-
-    if (hudPhase === 'idle') return;
-
-    const micLevel =
-      hudPhase === 'recording'
-        ? hudSource === 'hands-free'
-          ? Math.max(0, Math.min(1, Number(vad.micLevel.toFixed(3))))
-          : computeMicLevel(ptt.vuBars, true)
-        : 0;
-
-    const elapsedMs =
-      hudPhase === 'recording'
-        ? Math.round(hudSource === 'hands-free' ? vad.speakingMs : ptt.recordingMs)
-        : 0;
-
-    const countdownTotalSec =
-      hudSource === 'ptt' && ptt.previewTotalMs > 0
-        ? Math.round(ptt.previewTotalMs / 1000)
-        : 0;
-    const countdownSec =
-      hudSource === 'ptt' &&
-      hudPhase === 'preview' &&
-      ptt.previewTotalMs > 0 &&
-      !ptt.previewPaused
-        ? Math.max(0, Math.round(ptt.previewRemainingMs / 100) / 10)
-        : null;
-
-    const transcript =
-      hudSource === 'hands-free'
-        ? hudPhase === 'sent'
-          ? lastHudTranscript
-          : hudPhase === 'sending'
-            ? store.handsFreePendingTranscript || lastHudTranscript
-            : ''
-        : hudPhase === 'preview'
-          ? ptt.previewText
-          : hudPhase === 'sending' || hudPhase === 'sent'
-            ? lastHudTranscript || ptt.previewText
-            : '';
-
-    const targetLabel =
-      hudPhase === 'sending' || hudPhase === 'sent'
-        ? lastHudTargetLabel ?? resolvedTarget
-        : resolvedTarget;
-
-    const errorText = hudPhase === 'error' ? hudErrorFlash : ptt.error;
-
-    const payload: RecordingHudState = {
-      mode,
-      theme: store.settings.theme,
-      phase: hudPhase,
-      micLevel,
-      elapsedMs,
-      transcript,
-      targetLabel,
-      countdownSec,
-      countdownTotalSec,
-      errorText,
-      statusLabel,
-    };
-
+  function pushHudPayload(payload: RecordingHudState): void {
     const structuralKey = JSON.stringify([
       payload.mode,
       payload.theme,
@@ -580,7 +506,8 @@
       payload.countdownSec,
       payload.countdownTotalSec,
       payload.errorText,
-      payload.statusLabel,
+      payload.statusLabel ?? null,
+      payload.agentMessageId ?? null,
     ]);
 
     const now = performance.now();
@@ -610,6 +537,225 @@
         }, HUD_MIC_THROTTLE_MS - elapsed);
       }
     }
+  }
+
+  // Drive the floating speech caption balloon while an agent speaks in tray mode
+  $effect(() => {
+    if (!store.desktopRuntime || !store.settings.speechCaptionBalloon) {
+      if (speechCaptionMessageId !== null || speechCaptionLingering) {
+        clearSpeechCaptionState();
+        if (!hudSessionActive) {
+          hideHudNow();
+        }
+      }
+      return;
+    }
+
+    const userHudBusy =
+      hudSessionActive ||
+      ptt.isStartingRecording ||
+      ptt.phase !== 'idle' ||
+      vad.phase === 'speaking' ||
+      store.handsFreePhase !== 'idle';
+
+    if (userHudBusy) {
+      if (speechCaptionMessageId !== null || speechCaptionLingering) {
+        clearSpeechCaptionState();
+      }
+      return;
+    }
+
+    const liveMsgId = audio.isPlaying && audio.currentMessageId ? audio.currentMessageId : null;
+    if (liveMsgId) {
+      if (dismissedSpeechCaptionId === liveMsgId) {
+        return;
+      }
+      if (dismissedSpeechCaptionId !== null && dismissedSpeechCaptionId !== liveMsgId) {
+        dismissedSpeechCaptionId = null;
+      }
+      const msg = store.getMessageById(liveMsgId);
+      if (!msg || !msg.spoken_text.trim()) {
+        return;
+      }
+      clearSpeechLingerTimer();
+      if (speechCaptionMessageId !== liveMsgId) {
+        speechCaptionMessageId = liveMsgId;
+      }
+      if (speechCaptionLingering) {
+        speechCaptionLingering = false;
+      }
+      return;
+    }
+
+    // Hold steady without starting linger if intro just finished and body audio is still synthesizing
+    if (
+      audio.currentPhase === 'awaiting_body' &&
+      audio.currentMessageId &&
+      audio.currentMessageId === speechCaptionMessageId
+    ) {
+      clearSpeechLingerTimer();
+      if (speechCaptionLingering) {
+        speechCaptionLingering = false;
+      }
+      return;
+    }
+
+    // Audio ended while caption was visible: linger briefly so user can finish reading
+    if (speechCaptionMessageId !== null && !speechCaptionLingering) {
+      const msg = store.getMessageById(speechCaptionMessageId);
+      if (!msg || !msg.spoken_text.trim()) {
+        clearSpeechCaptionState();
+        if (!hudSessionActive) {
+          hideHudNow();
+        }
+        return;
+      }
+      speechCaptionLingering = true;
+      clearSpeechLingerTimer();
+      speechLingerTimer = window.setTimeout(() => {
+        speechLingerTimer = null;
+        speechCaptionMessageId = null;
+        speechCaptionLingering = false;
+        if (!hudSessionActive) {
+          hideHudNow();
+        }
+      }, HUD_SPEECH_LINGER_MS);
+    }
+  });
+
+  // Push live RecordingHudState snapshots to the secondary "recording-hud" window
+  $effect(() => {
+    if (!store.desktopRuntime) return;
+
+    if (hudSessionActive && !hudExpandedForSession) {
+      const indicator = store.settings.recordingIndicator;
+      if (hudSource === 'ptt' && indicator === 'full') return;
+
+      const mode: 'compact' | 'pill' = indicator === 'compact' ? 'compact' : 'pill';
+      const resolvedTarget = resolveHudTargetLabel();
+
+      let hudPhase: RecordingHudPhase = 'idle';
+      let statusLabel: string | null = null;
+
+      if (hudSentFlash) {
+        hudPhase = 'sent';
+      } else if (hudErrorFlash) {
+        hudPhase = 'error';
+        statusLabel = hudStatusLabelFlash;
+      } else if (hudSource === 'hands-free') {
+        if (vad.phase === 'speaking') {
+          hudPhase = 'recording';
+          statusLabel =
+            mode === 'pill' && resolvedTarget && resolvedTarget !== 'Auto-route'
+              ? `→ ${resolvedTarget}`
+              : 'Hearing you…';
+        } else if (store.handsFreePhase === 'transcribing') {
+          hudPhase = 'transcribing';
+        } else if (store.handsFreePhase === 'sending') {
+          hudPhase = 'sending';
+        }
+      } else if (hudSending || ptt.submitting) {
+        hudPhase = 'sending';
+      } else if (ptt.isRecording) {
+        hudPhase = 'recording';
+      } else if (ptt.phase === 'transcribing' || ptt.phase === 'matching') {
+        hudPhase = 'transcribing';
+      } else if (ptt.phase === 'preview') {
+        hudPhase = 'preview';
+      }
+
+      if (hudPhase === 'idle') return;
+
+      const micLevel =
+        hudPhase === 'recording'
+          ? hudSource === 'hands-free'
+            ? Math.max(0, Math.min(1, Number(vad.micLevel.toFixed(3))))
+            : computeMicLevel(ptt.vuBars, true)
+          : 0;
+
+      const elapsedMs =
+        hudPhase === 'recording'
+          ? Math.round(hudSource === 'hands-free' ? vad.speakingMs : ptt.recordingMs)
+          : 0;
+
+      const countdownTotalSec =
+        hudSource === 'ptt' && ptt.previewTotalMs > 0
+          ? Math.round(ptt.previewTotalMs / 1000)
+          : 0;
+      const countdownSec =
+        hudSource === 'ptt' &&
+        hudPhase === 'preview' &&
+        ptt.previewTotalMs > 0 &&
+        !ptt.previewPaused
+          ? Math.max(0, Math.round(ptt.previewRemainingMs / 100) / 10)
+          : null;
+
+      const transcript =
+        hudSource === 'hands-free'
+          ? hudPhase === 'sent'
+            ? lastHudTranscript
+            : hudPhase === 'sending'
+              ? store.handsFreePendingTranscript || lastHudTranscript
+              : ''
+          : hudPhase === 'preview'
+            ? ptt.previewText
+            : hudPhase === 'sending' || hudPhase === 'sent'
+              ? lastHudTranscript || ptt.previewText
+              : '';
+
+      const targetLabel =
+        hudPhase === 'sending' || hudPhase === 'sent'
+          ? lastHudTargetLabel ?? resolvedTarget
+          : resolvedTarget;
+
+      const errorText = hudPhase === 'error' ? hudErrorFlash : ptt.error;
+
+      pushHudPayload({
+        mode,
+        theme: store.settings.theme,
+        phase: hudPhase,
+        micLevel,
+        elapsedMs,
+        transcript,
+        targetLabel,
+        countdownSec,
+        countdownTotalSec,
+        errorText,
+        statusLabel,
+      });
+      return;
+    }
+
+    if (
+      !hudSessionActive &&
+      speechCaptionMessageId !== null &&
+      store.settings.speechCaptionBalloon
+    ) {
+      const msg = store.getMessageById(speechCaptionMessageId);
+      if (!msg || !msg.spoken_text.trim()) return;
+
+      const playbackProgress = speechCaptionLingering
+        ? 1
+        : audio.currentMessageId === msg.id && audio.currentPhase === 'body'
+          ? Math.max(0, Math.min(1, Number(audio.progress.toFixed(3))))
+          : 0;
+
+      pushHudPayload({
+        mode: 'compact',
+        theme: store.settings.theme,
+        phase: 'speaking',
+        micLevel: 0,
+        elapsedMs: 0,
+        transcript: msg.spoken_text,
+        targetLabel: formatMessageSenderLabel(msg),
+        countdownSec: null,
+        countdownTotalSec: 0,
+        errorText: null,
+        statusLabel: speechCaptionLingering ? 'Done' : null,
+        playbackProgress,
+        agentMessageId: msg.id,
+      });
+    }
   });
 
   function handleRecordingHudAction(action: RecordingHudAction): void {
@@ -634,6 +780,17 @@
         }
         hideHudNow();
         break;
+      case 'dismiss-caption': {
+        const id = action.messageId ?? speechCaptionMessageId ?? audio.currentMessageId;
+        if (id) {
+          dismissedSpeechCaptionId = id;
+        }
+        clearSpeechCaptionState();
+        if (!hudSessionActive) {
+          hideHudNow();
+        }
+        break;
+      }
       case 'send':
         if (ptt.phase === 'preview') {
           void ptt.commitPreview();
@@ -644,20 +801,29 @@
           ptt.updatePreviewText(action.text);
         }
         break;
-      case 'expand':
+      case 'expand': {
+        const expandMsgId = action.messageId ?? (hudSessionActive ? null : speechCaptionMessageId);
+        if (expandMsgId) {
+          store.selectMessage(expandMsgId);
+          dismissedSpeechCaptionId = expandMsgId;
+        }
+        clearSpeechCaptionState();
         if (ptt.phase === 'preview') {
           ptt.pausePreview();
         }
         clearHudHideTimer();
         clearHudThrottleTimer();
         lastStructuralKey = '';
-        hudExpandedForSession = true;
+        if (hudSessionActive) {
+          hudExpandedForSession = true;
+        }
         hudSessionActive = false;
         hudSentFlash = false;
         hudErrorFlash = null;
         hudStatusLabelFlash = null;
         void expandRecordingOverlayToMain();
         break;
+      }
     }
   }
 
@@ -799,6 +965,7 @@
       unmounted = true;
       clearHudHideTimer();
       clearHudThrottleTimer();
+      clearSpeechLingerTimer();
       window.removeEventListener('keydown', onKeydown);
       if (!store.desktopRuntime && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', onSwMessage);

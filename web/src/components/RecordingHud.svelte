@@ -22,6 +22,7 @@
   let draftText = $state('');
   let inputFocused = $state(false);
   let wavePhase = $state(0);
+  let captionBodyEl = $state<HTMLDivElement | null>(null);
 
   function applyHudTheme(theme: ThemeMode): void {
     if (typeof document === 'undefined') return;
@@ -76,6 +77,8 @@
     const custom = hud.statusLabel?.trim();
     if (custom) return custom;
     switch (hud.phase) {
+      case 'speaking':
+        return hud.targetLabel?.trim() || 'Speaking';
       case 'recording':
         return 'Listening';
       case 'transcribing':
@@ -100,6 +103,8 @@
     const custom = hud.statusLabel?.trim();
     if (custom) return custom;
     switch (hud.phase) {
+      case 'speaking':
+        return hud.targetLabel?.trim() || 'Agent';
       case 'recording':
         return 'Listening';
       case 'transcribing':
@@ -122,7 +127,33 @@
     return Math.max(0, Math.min(100, Math.round((hud.countdownSec / hud.countdownTotalSec) * 100)));
   });
 
+  const speechProgressPct = $derived.by(() => {
+    const raw = hud.playbackProgress ?? 0;
+    if (!Number.isFinite(raw)) return 0;
+    return Math.max(0, Math.min(100, Math.round(raw * 1000) / 10));
+  });
+
+  const speechLingering = $derived(hud.phase === 'speaking' && hud.statusLabel === 'Done');
+
   const canSendPreview = $derived(hud.phase === 'preview' && draftText.trim().length > 0);
+
+  function openSpeechMessage(): void {
+    dispatchAction({ type: 'expand', messageId: hud.agentMessageId ?? null });
+  }
+
+  function dismissSpeechCaption(): void {
+    dispatchAction({ type: 'dismiss-caption', messageId: hud.agentMessageId ?? null });
+  }
+
+  function handleSpeechBodyKeydown(ev: KeyboardEvent): void {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      openSpeechMessage();
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      dismissSpeechCaption();
+    }
+  }
 
   function handleTranscriptFocus(): void {
     inputFocused = true;
@@ -158,6 +189,13 @@
       dispatchAction({ type: 'expand' });
     }
   }
+
+  $effect(() => {
+    void hud.agentMessageId;
+    if (captionBodyEl) {
+      captionBodyEl.scrollTop = 0;
+    }
+  });
 
   $effect(() => {
     if (hud.phase !== 'recording') return;
@@ -203,7 +241,11 @@
     const onKeydown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape' && hud.phase !== 'idle' && hud.phase !== 'sent') {
         ev.preventDefault();
-        dispatchAction({ type: 'cancel' });
+        if (hud.phase === 'speaking') {
+          dismissSpeechCaption();
+        } else {
+          dispatchAction({ type: 'cancel' });
+        }
       }
     };
     window.addEventListener('keydown', onKeydown);
@@ -290,6 +332,70 @@
           </button>
         </div>
       {/if}
+    </div>
+  {:else if hud.phase === 'speaking'}
+    <div class="vi-hud-card vi-hud-speaking-card" data-phase="speaking">
+      <div class="vi-hud-top vi-hud-speaking-top">
+        <div class="vi-hud-status vi-hud-speaking-ident">
+          <span
+            class="vi-hud-speaker-badge"
+            data-live={!speechLingering}
+            aria-hidden="true"
+          >
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+            </svg>
+          </span>
+          <span class="vi-hud-speaker-name" title={hud.targetLabel || 'Agent'}>
+            {hud.targetLabel || 'Agent'}
+          </span>
+        </div>
+
+        <div class="vi-hud-top-actions">
+          <button
+            type="button"
+            class="vi-hud-open-btn"
+            aria-label="Open message in VoxLoop"
+            title="Open in VoxLoop"
+            onclick={openSpeechMessage}
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            class="vi-hud-icon-btn"
+            aria-label="Dismiss caption"
+            title="Dismiss caption (Esc)"
+            onclick={dismissSpeechCaption}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div
+        bind:this={captionBodyEl}
+        class="vi-hud-caption-body"
+        role="button"
+        tabindex="0"
+        title="Click to open in VoxLoop"
+        onclick={openSpeechMessage}
+        onkeydown={handleSpeechBodyKeydown}
+      >
+        <p class="vi-hud-caption-text">{hud.transcript}</p>
+      </div>
+
+      <div class="vi-hud-caption-progress" aria-hidden="true">
+        <div
+          class="vi-hud-caption-progress-fill"
+          style="width: {speechProgressPct}%"
+        ></div>
+      </div>
     </div>
   {:else}
     <div class="vi-hud-card" data-phase={hud.phase}>

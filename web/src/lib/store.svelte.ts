@@ -220,6 +220,7 @@ function defaultSettings(platform: PlatformKind): AppSettings {
     pttKey: platform === 'macos' ? 'Ctrl+Shift+Space' : 'RightAlt',
     windowMode: 'popover',
     recordingIndicator: 'full',
+    speechCaptionBalloon: true,
     allowRemoteOpen: true,
     handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
     handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
@@ -294,6 +295,10 @@ function loadSettings(platform: PlatformKind): AppSettings {
       pttKey: validKey,
       windowMode: validWindowMode,
       recordingIndicator: validRecordingIndicator,
+      speechCaptionBalloon:
+        typeof parsed.speechCaptionBalloon === 'boolean'
+          ? parsed.speechCaptionBalloon
+          : defaults.speechCaptionBalloon,
       allowRemoteOpen:
         typeof parsed.allowRemoteOpen === 'boolean'
           ? parsed.allowRemoteOpen
@@ -418,6 +423,7 @@ export class VoxLoopStore {
     pttKey: 'RightAlt',
     windowMode: 'popover',
     recordingIndicator: 'full',
+    speechCaptionBalloon: true,
     allowRemoteOpen: true,
     handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
     handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,

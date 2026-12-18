@@ -1665,6 +1665,29 @@
                 </span>
               </div>
             </div>
+
+            <div class="vi-setting-card vi-setting-card-wide">
+              <div class="vi-setting-label">
+                <strong>Speech caption balloon</strong>
+                <span>Show a floating caption at the bottom-right while agents speak in tray mode.</span>
+              </div>
+              <div class="vi-seg" role="group" aria-label="Speech caption balloon">
+                <button
+                  type="button"
+                  aria-pressed={store.settings.speechCaptionBalloon}
+                  onclick={() => store.updateSettings({ speechCaptionBalloon: true })}
+                >
+                  On
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!store.settings.speechCaptionBalloon}
+                  onclick={() => store.updateSettings({ speechCaptionBalloon: false })}
+                >
+                  Off
+                </button>
+              </div>
+            </div>
           {/if}
         </div>
 

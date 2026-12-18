@@ -1604,6 +1604,7 @@ pub fn show_window(app: &AppHandle) {
 
 /// Show and focus the main window, preferring the clicked monitor when triggered from a tray click.
 pub fn show_window_for_click(app: &AppHandle, click: Option<TrayClickContext>) {
+    hide_recording_overlay(app);
     let clicked_monitor = click.as_ref().and_then(|c| resolve_clicked_monitor(app, c));
 
     let (window_mode, popover_monitor, popover_size, ui_zoom, remap_gen) =
@@ -2071,18 +2072,22 @@ pub fn handle_hud_state_sync(app: &AppHandle, payload: &serde_json::Value) {
         return;
     }
 
-    let requested_mode = payload
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .and_then(|s| RecordingIndicatorMode::from_str(s).ok());
+    let mode = if phase == "speaking" {
+        RecordingIndicatorMode::Compact
+    } else {
+        let requested_mode = payload
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .and_then(|s| RecordingIndicatorMode::from_str(s).ok());
 
-    let mode = requested_mode.unwrap_or_else(|| {
-        app.state::<AppState>()
-            .tray
-            .lock()
-            .map(|t| t.recording_indicator)
-            .unwrap_or(RecordingIndicatorMode::Full)
-    });
+        requested_mode.unwrap_or_else(|| {
+            app.state::<AppState>()
+                .tray
+                .lock()
+                .map(|t| t.recording_indicator)
+                .unwrap_or(RecordingIndicatorMode::Full)
+        })
+    };
 
     let app_main = app.clone();
     let _ = app.run_on_main_thread(move || match mode {

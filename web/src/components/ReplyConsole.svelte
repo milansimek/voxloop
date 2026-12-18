@@ -194,6 +194,10 @@
     return msg.sender_nickname?.trim() || store.getSessionNickname(msg.agent_peer) || msg.agent_peer;
   });
 
+  const lockedReplyLabel = $derived.by(() => {
+    return ptt.lockedCapture?.replyMessage?.label || activeReplyLabel;
+  });
+
   const overrideSourceLabel = $derived.by(() => {
     if (!ptt.overrideSourcePeer) return '';
     return store.getSessionNickname(ptt.overrideSourcePeer) || ptt.overrideSourcePeer;
@@ -411,15 +415,16 @@
     if (!text && !hasAttachments) return;
 
     if (store.composerMode === 'reply') {
-      const activeMsg = store.canReplyToActive ? store.activeMessage : undefined;
-      if (text && activeMsg && activeMsg.mode === 'notify') {
-        const rerouted = await ptt.checkNotifyTextOverride(text, activeMsg);
+      const lockedReply = store.captureVoiceTarget().replyMessage;
+      if (!lockedReply) return;
+      if (text && lockedReply.mode === 'notify') {
+        const rerouted = await ptt.checkNotifyTextOverride(text, lockedReply);
         if (rerouted) {
           draftText = '';
           return;
         }
       }
-      const ok = await store.replyToActive(text, 'text');
+      const ok = await store.replyToLockedMessage(lockedReply, text, 'text');
       if (ok) {
         draftText = '';
       }
@@ -478,7 +483,9 @@
   {#if ptt.phase === 'preview'}
     <div class="vi-preview" role="region" aria-label="Transcript preview">
       <div class="vi-preview-head">
-        <span>{countdownLabel}</span>
+        <span>
+          {countdownLabel}{#if ptt.previewMode === 'reply' && lockedReplyLabel} · → {lockedReplyLabel}{/if}
+        </span>
         {#if ptt.lastInferenceMs !== null}
           <span>
             {ptt.lastInferenceMs} ms{#if ptt.lastDetectedLang} · {ptt.lastDetectedLang}{/if}
@@ -560,7 +567,9 @@
           ? ptt.selectedTarget
             ? `Message for ${sessionLabel(ptt.selectedTarget)}…`
             : 'Edit message to send…'
-          : 'Edit reply…'}
+          : lockedReplyLabel
+            ? `Reply to ${lockedReplyLabel}…`
+            : 'Edit reply…'}
         value={ptt.previewText}
         onfocus={() => ptt.pausePreview()}
         oninput={(ev) => ptt.updatePreviewText(ev.currentTarget.value)}

@@ -978,7 +978,14 @@ mod platform {
         }
 
         let mut last_error: Option<String> = None;
-        for &flag in flags {
+        for (attempt_idx, &flag) in flags.iter().enumerate() {
+            if attempt_idx > 0 {
+                // Spectacle is a single-instance KDE D-Bus app; wait briefly for the prior
+                // background invocation to release `org.kde.Spectacle` before trying fallback
+                // flags (`-a` -> `-m` -> `-f`), otherwise `-m` can transiently fail and drop
+                // through to `-f` (full multi-monitor canvas).
+                std::thread::sleep(std::time::Duration::from_millis(160));
+            }
             let tmp = TempPngFile::new();
             let Some(path_str) = tmp.path().to_str() else {
                 return ToolAttempt::Failed(
@@ -1001,23 +1008,31 @@ mod platform {
                                     shot.height,
                                 )
                             {
-                                let mon_tmp = TempPngFile::new();
-                                if let Some(mon_path) = mon_tmp.path().to_str()
-                                    && let ToolRun::Ran(mon_out) =
+                                // Wait briefly for `spectacle -a`'s D-Bus teardown, then try
+                                // `-m` (current monitor under cursor) up to twice so KDE
+                                // `plasmashell` focus never leaks a full 4-monitor canvas.
+                                for settle_ms in [160u64, 280u64] {
+                                    std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+                                    let mon_tmp = TempPngFile::new();
+                                    let Some(mon_path) = mon_tmp.path().to_str() else {
+                                        break;
+                                    };
+                                    if let ToolRun::Ran(mon_out) =
                                         run_command("spectacle", &["-b", "-n", "-m", "-o", mon_path])
-                                    && let ToolAttempt::Captured(mon_shot) = finalize_temp_capture(
-                                        "spectacle",
-                                        &mon_tmp,
-                                        &mon_out,
-                                        ScreenshotMode::CurrentMonitor,
-                                        false,
-                                    )
-                                    && should_prefer_single_monitor_over_active(
-                                        shot.width.zip(shot.height),
-                                        mon_shot.width.zip(mon_shot.height),
-                                    )
-                                {
-                                    return ToolAttempt::Captured(mon_shot);
+                                        && let ToolAttempt::Captured(mon_shot) = finalize_temp_capture(
+                                            "spectacle",
+                                            &mon_tmp,
+                                            &mon_out,
+                                            ScreenshotMode::CurrentMonitor,
+                                            false,
+                                        )
+                                        && should_prefer_single_monitor_over_active(
+                                            shot.width.zip(shot.height),
+                                            mon_shot.width.zip(mon_shot.height),
+                                        )
+                                    {
+                                        return ToolAttempt::Captured(mon_shot);
+                                    }
                                 }
                             }
                             return ToolAttempt::Captured(shot);

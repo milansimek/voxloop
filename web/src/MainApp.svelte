@@ -31,10 +31,12 @@
     DEFAULT_UI_ZOOM,
     UI_ZOOM_STEP,
     formatAttachmentBytes,
+    shouldStickyOverrideNotify,
     type RecordingHudAction,
     type RecordingHudPhase,
     type RecordingHudState,
     type RoutableSession,
+    type VoiceCaptureSnapshot,
     type VoiceMessage,
   } from './lib/types';
 
@@ -58,7 +60,7 @@
       store.handsFreePhase === 'sending' ||
       ptt.isRecording,
     onAutoFocusMessage: (id) => {
-      if (!store.settingsOpen) {
+      if (!store.settingsOpen && !store.isVoiceCaptureLocked()) {
         store.selectedDispatchId = null;
         store.selectedMessageId = id;
       }
@@ -202,6 +204,22 @@
     return session.peer;
   }
 
+  function formatLockedSnapshotTargetLabel(snapshot: VoiceCaptureSnapshot): string | null {
+    if (snapshot.composerMode === 'reply' && snapshot.replyMessage) {
+      if (shouldStickyOverrideNotify(snapshot.stickyTarget, snapshot.replyMessage) && snapshot.stickyTarget) {
+        return snapshot.stickyTarget.label;
+      }
+      return snapshot.replyMessage.label;
+    }
+    if (snapshot.pinnedDispatchTarget) {
+      return formatSessionShortLabel(snapshot.pinnedDispatchTarget);
+    }
+    if (snapshot.stickyTarget) {
+      return snapshot.stickyTarget.label;
+    }
+    return 'Auto-route';
+  }
+
   function resolveHudTargetLabel(): string | null {
     if (ptt.phase === 'preview') {
       if (ptt.previewMode === 'dispatch') {
@@ -210,6 +228,9 @@
         }
         return 'Auto-route';
       }
+      if (ptt.lockedCapture?.replyMessage) {
+        return ptt.lockedCapture.replyMessage.label;
+      }
       const msg = store.activeMessage;
       if (msg) {
         return formatMessageSenderLabel(msg);
@@ -217,11 +238,19 @@
       return null;
     }
 
+    if (ptt.lockedCapture) {
+      return formatLockedSnapshotTargetLabel(ptt.lockedCapture);
+    }
+
+    if (store.handsFreeLockedCapture) {
+      return formatLockedSnapshotTargetLabel(store.handsFreeLockedCapture);
+    }
+
     const activeSticky = store.getActiveStickyTarget();
 
     if (store.composerMode === 'reply' && store.canReplyToActive && store.activeMessage) {
       const msg = store.activeMessage;
-      if (msg.mode === 'notify' && activeSticky) {
+      if (shouldStickyOverrideNotify(activeSticky, msg) && activeSticky) {
         return activeSticky.label;
       }
       return formatMessageSenderLabel(msg);
@@ -279,6 +308,13 @@
     getSilenceMs: () => store.settings.handsFreeSilenceMs,
     getSensitivity: () => store.settings.handsFreeSensitivity,
     isAgentSpeaking: (): boolean => audio.isOutputActive,
+    onSpeechStart: () => {
+      if (store.nativeAndroidRuntime) return;
+      store.beginHandsFreeSpeech();
+    },
+    onSpeechCancel: () => {
+      store.cancelHandsFreeSpeech();
+    },
     onUtterance: (wavBlob) => {
       if (store.nativeAndroidRuntime) return;
       store.enqueueHandsFreeUtterance(wavBlob);
@@ -291,10 +327,8 @@
     getStripFillers: () => store.settings.stripFillers,
     getVerifySpeaker: () =>
       Boolean(store.speakerStatus?.enabled && store.speakerStatus?.apply_to_ptt),
-    getComposerMode: () => store.composerMode,
-    getActiveReplyMessage: () => (store.canReplyToActive ? store.activeMessage : undefined),
-    getPinnedDispatchTarget: () => store.pinnedDispatchTarget,
-    getActiveStickyTarget: () => store.getActiveStickySession(),
+    captureVoiceTarget: () => store.captureVoiceTarget(),
+    canCommitReply: (target) => store.canCommitLockedReply(target),
     getSessions: () => store.sessions,
     refreshSessions: () => store.refreshSessions(),
     canRecord: () => store.canCompose,
@@ -302,13 +336,15 @@
       vad.setExternalPause(true);
       audio.setRecordingHold(true);
     },
-    onCommitReply: async (text, via) => {
-      const targetLabel = resolveHudTargetLabel();
+    onCommitReply: async (text, via, lockedTarget) => {
+      const targetLabel = lockedTarget?.label ?? resolveHudTargetLabel();
       lastHudTranscript = text;
       lastHudTargetLabel = targetLabel;
       hudSending = true;
       try {
-        const ok = await store.replyToActive(text, via);
+        const ok = lockedTarget
+          ? await store.replyToLockedMessage(lockedTarget, text, via)
+          : await store.replyToActive(text, via);
         if (ok) {
           triggerHudSent(text, targetLabel);
         }
@@ -334,6 +370,8 @@
     },
   });
 
+  store.setExternalVoiceCaptureProvider(() => ptt.lockedCapture);
+
   $effect(() => {
     audio.setRecordingHold(ptt.isRecording);
   });
@@ -358,10 +396,15 @@
     }
   });
 
-  // Auto-dismiss a pending reply preview if the target message is answered or resolved
+  // Auto-dismiss a pending reply preview if the LOCKED target message is answered or resolved
   // elsewhere (e.g. from Android), avoiding a stuck "Auto-send paused" banner and keeping VAD active.
+  // Arriving messages from other sessions do NOT cancel the preview.
   $effect(() => {
-    if (ptt.phase === 'preview' && ptt.previewMode === 'reply' && !store.canReplyToActive) {
+    if (
+      ptt.phase === 'preview' &&
+      ptt.previewMode === 'reply' &&
+      !store.canCommitLockedReply(ptt.lockedCapture?.replyMessage)
+    ) {
       ptt.cancelPreview();
     }
   });

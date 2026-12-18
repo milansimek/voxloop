@@ -210,7 +210,42 @@ export interface StickyTarget {
   peer: string;
   source: SessionSource;
   label: string;
+  setAt: number;
   expiresAt: number;
+}
+
+export interface LockedReplyMessageSnapshot {
+  id: string;
+  mode: MessageMode;
+  agent_peer: string;
+  label: string;
+  source: SessionSource;
+  created_at: string;
+}
+
+export interface VoiceCaptureSnapshot {
+  composerMode: ComposerMode;
+  replyMessage: LockedReplyMessageSnapshot | null;
+  pinnedDispatchTarget: RoutableSession | null;
+  stickyTarget: StickyTarget | null;
+  stickySession: RoutableSession | null;
+  capturedAt: number;
+}
+
+/**
+ * A 60s sticky conversation lock may only override an OLDER stale `notify` card
+ * (`created_at <= sticky.setAt`). A brand-new `notify` card that arrived AFTER
+ * the sticky lock was set just spoke to the user and MUST win over the older lock.
+ */
+export function shouldStickyOverrideNotify(
+  sticky: StickyTarget | null | undefined,
+  notify: { mode: MessageMode; agent_peer: string; created_at: string } | null | undefined,
+): boolean {
+  if (!sticky || !notify || notify.mode !== 'notify') return false;
+  if (sticky.peer === notify.agent_peer) return false;
+  const notifyCreatedMs = Date.parse(notify.created_at);
+  if (Number.isNaN(notifyCreatedMs)) return false;
+  return notifyCreatedMs <= sticky.setAt;
 }
 
 export interface MessageLink {

@@ -79,6 +79,7 @@ import {
   VOICE_PROVIDER_PREFERENCES,
   VOICE_SPEED_STEPS,
   isImageAttachment,
+  shouldStickyOverrideNotify,
   type AppSettings,
   type AttachmentRef,
   type BluetoothWakeMs,
@@ -93,6 +94,7 @@ import {
   type HandsFreeSensitivity,
   type HandsFreeSilenceMs,
   type LinuxHotkeyBackend,
+  type LockedReplyMessageSnapshot,
   type MonitorInfo,
   type OpenUrlEvent,
   type PausePreset,
@@ -117,6 +119,7 @@ import {
   type UpdateDictionaryRequest,
   type UpdateSpeakerSettingsRequest,
   type UpdateVoiceConfigRequest,
+  type VoiceCaptureSnapshot,
   type VoiceMessage,
   type VoicePreset,
   type VoiceProviderPreference,
@@ -494,6 +497,7 @@ export class VoxLoopStore {
 
   handsFreePhase = $state<'idle' | 'transcribing' | 'sending'>('idle');
   handsFreePendingTranscript = $state('');
+  handsFreeLockedCapture = $state<VoiceCaptureSnapshot | null>(null);
   lastHandsFreeSent = $state<{
     seq: number;
     text: string;
@@ -521,9 +525,11 @@ export class VoxLoopStore {
   private toastTimer: number | null = null;
   private stickyTargetTimer: number | null = null;
   private handsFreeNoticeTimer: number | null = null;
-  private handsFreeQueue: Blob[] = [];
+  private handsFreeSpeakingSnapshot: VoiceCaptureSnapshot | null = null;
+  private handsFreeQueue: Array<{ wavBlob: Blob; snapshot: VoiceCaptureSnapshot }> = [];
   private handsFreeDraining = false;
   private handsFreeSentSeq = 0;
+  private externalVoiceCaptureProvider: (() => VoiceCaptureSnapshot | null) | null = null;
   private pttPollTimers: number[] = [];
   private recentOpenUrls = new Map<string, number>();
   private pendingDeepLinkId: string | null = null;
@@ -759,6 +765,74 @@ export class VoxLoopStore {
     this.messageAudioReadyListener = listeners.onMessageAudioReady ?? null;
   }
 
+  setExternalVoiceCaptureProvider(provider: (() => VoiceCaptureSnapshot | null) | null): void {
+    this.externalVoiceCaptureProvider = provider;
+  }
+
+  isVoiceCaptureLocked(): boolean {
+    return Boolean(
+      this.externalVoiceCaptureProvider?.() ||
+        this.handsFreeSpeakingSnapshot ||
+        this.handsFreeLockedCapture ||
+        this.handsFreeQueue.length > 0 ||
+        this.handsFreeDraining,
+    );
+  }
+
+  getLockedReplyMessageIds(): Set<string> {
+    const ids = new Set<string>();
+    const add = (snap: VoiceCaptureSnapshot | null | undefined) => {
+      if (snap?.replyMessage?.id) {
+        ids.add(snap.replyMessage.id);
+      }
+    };
+    add(this.externalVoiceCaptureProvider?.());
+    add(this.handsFreeSpeakingSnapshot);
+    add(this.handsFreeLockedCapture);
+    for (const item of this.handsFreeQueue) {
+      add(item.snapshot);
+    }
+    return ids;
+  }
+
+  captureVoiceTarget(): VoiceCaptureSnapshot {
+    const activeMsg = this.canReplyToActive ? this.activeMessage : undefined;
+    const composerMode: ComposerMode = activeMsg ? this.composerMode : 'dispatch';
+    const replyMessage: LockedReplyMessageSnapshot | null =
+      composerMode === 'reply' && activeMsg
+        ? {
+            id: activeMsg.id,
+            mode: activeMsg.mode,
+            agent_peer: activeMsg.agent_peer,
+            label: this.formatMessageTargetLabel(activeMsg),
+            source: this.resolveSessionSourceForPeer(activeMsg.agent_peer),
+            created_at: activeMsg.created_at,
+          }
+        : null;
+    const stickyTarget = this.getActiveStickyTarget();
+    const stickySession = stickyTarget ? this.resolveStickySession(stickyTarget) : null;
+    return {
+      composerMode,
+      replyMessage,
+      pinnedDispatchTarget: this.pinnedDispatchTarget ? { ...this.pinnedDispatchTarget } : null,
+      stickyTarget: stickyTarget ? { ...stickyTarget } : null,
+      stickySession: stickySession ? { ...stickySession } : null,
+      capturedAt: Date.now(),
+    };
+  }
+
+  canCommitLockedReply(locked: LockedReplyMessageSnapshot | null | undefined): boolean {
+    if (!locked) return false;
+    const live = this.getMessageById(locked.id);
+    if (live) {
+      if (live.status === 'waiting') return true;
+      // A notify card auto-dismissed mid-recording (e.g. when a newer notify arrived
+      // on another active-speaker device) still routes cleanly as a dispatch to locked.agent_peer.
+      return locked.mode === 'notify' && live.status === 'dismissed';
+    }
+    return locked.mode === 'notify';
+  }
+
   start(): void {
     this.disposed = false;
     if (typeof window !== 'undefined' && !this.sharedAttachmentBound) {
@@ -803,6 +877,8 @@ export class VoxLoopStore {
       window.clearTimeout(this.handsFreeNoticeTimer);
       this.handsFreeNoticeTimer = null;
     }
+    this.handsFreeSpeakingSnapshot = null;
+    this.handsFreeLockedCapture = null;
     this.handsFreeQueue = [];
     for (const timer of this.pttPollTimers) {
       window.clearTimeout(timer);
@@ -851,7 +927,12 @@ export class VoxLoopStore {
     this.pinnedDispatchTarget = session;
   }
 
-  setStickyTarget(peer: string, source: SessionSource, label?: string | null): void {
+  setStickyTarget(
+    peer: string,
+    source: SessionSource,
+    label?: string | null,
+    setAtMs?: number,
+  ): void {
     const cleanPeer = peer.trim();
     if (!cleanPeer) return;
     if (this.stickyTargetTimer !== null) {
@@ -859,20 +940,23 @@ export class VoxLoopStore {
       this.stickyTargetTimer = null;
     }
     const resolvedLabel = this.resolveDisplayLabelForPeer(cleanPeer, label);
-    const expiresAt = Date.now() + STICKY_TARGET_TTL_MS;
+    const setAt = typeof setAtMs === 'number' && Number.isFinite(setAtMs) ? setAtMs : Date.now();
+    const expiresAt = setAt + STICKY_TARGET_TTL_MS;
     this.stickyTarget = {
       peer: cleanPeer,
       source,
       label: resolvedLabel,
+      setAt,
       expiresAt,
     };
     if (typeof window !== 'undefined' && !this.disposed) {
+      const remainingMs = Math.max(0, expiresAt - Date.now());
       this.stickyTargetTimer = window.setTimeout(() => {
         this.stickyTargetTimer = null;
         if (this.stickyTarget && Date.now() >= this.stickyTarget.expiresAt) {
           this.stickyTarget = null;
         }
-      }, STICKY_TARGET_TTL_MS);
+      }, remainingMs);
     }
   }
 
@@ -901,18 +985,29 @@ export class VoxLoopStore {
   }
 
   private resolveStickySession(sticky: StickyTarget): RoutableSession {
+    return this.resolveSessionForPeer(sticky.peer, sticky.source, sticky.label);
+  }
+
+  private resolveSessionForPeer(
+    peer: string,
+    preferredSource?: SessionSource,
+    preferredLabel?: string,
+  ): RoutableSession {
     const live =
-      this.sessions.find((s) => s.peer === sticky.peer && s.source === sticky.source) ??
-      this.sessions.find((s) => s.peer === sticky.peer);
+      (preferredSource
+        ? this.sessions.find((s) => s.peer === peer && s.source === preferredSource)
+        : undefined) ?? this.sessions.find((s) => s.peer === peer);
     if (live) return live;
+    const source = preferredSource ?? 'voxloop';
+    const label = preferredLabel?.trim();
     return {
-      id: `${sticky.source}:${sticky.peer}`,
-      peer: sticky.peer,
+      id: `${source}:${peer}`,
+      peer,
       harness: 'other',
       host: '',
       project: '',
-      title: sticky.label !== sticky.peer ? sticky.label : undefined,
-      source: sticky.source,
+      title: label && label !== peer ? label : undefined,
+      source,
       listening: true,
       last_seen_at: new Date().toISOString(),
     };
@@ -1041,7 +1136,6 @@ export class VoxLoopStore {
       window.clearTimeout(this.handsFreeNoticeTimer);
       this.handsFreeNoticeTimer = null;
     }
-    this.handsFreeQueue = [];
     this.toastTimer = window.setTimeout(() => {
       this.toast = null;
     }, 3600);
@@ -1526,6 +1620,41 @@ export class VoxLoopStore {
   ): Promise<boolean> {
     const target = this.activeMessage;
     if (!target || target.status !== 'waiting') return false;
+    return this.replyToMessage(target.id, text, via, opts);
+  }
+
+  async replyToLockedMessage(
+    locked: LockedReplyMessageSnapshot,
+    text: string,
+    via: ReplyVia,
+    opts?: { silentToast?: boolean },
+  ): Promise<boolean> {
+    const live = this.getMessageById(locked.id);
+    if (live && live.status === 'waiting') {
+      return this.replyToMessage(locked.id, text, via, opts);
+    }
+    if (locked.mode === 'notify' && (!live || live.status === 'dismissed')) {
+      const targetSession = this.resolveSessionForPeer(
+        locked.agent_peer,
+        locked.source,
+        locked.label,
+      );
+      return this.dispatchToSession(targetSession, text, {
+        silentToast: opts?.silentToast,
+        preserveSelection: this.waitingMessages.length > 0,
+      });
+    }
+    return false;
+  }
+
+  async replyToMessage(
+    messageId: string,
+    text: string,
+    via: ReplyVia,
+    opts?: { silentToast?: boolean },
+  ): Promise<boolean> {
+    const target = this.getMessageById(messageId);
+    if (!target || target.status !== 'waiting') return false;
     const trimmed = text.trim();
     if (!trimmed && this.pendingAttachments.length === 0) return false;
 
@@ -1580,7 +1709,7 @@ export class VoxLoopStore {
   async dispatchToSession(
     target: RoutableSession,
     text: string,
-    opts?: { routingNote?: string; silentToast?: boolean },
+    opts?: { routingNote?: string; silentToast?: boolean; preserveSelection?: boolean },
   ): Promise<boolean> {
     const trimmed = text.trim();
     if (!trimmed && this.pendingAttachments.length === 0) return false;
@@ -1622,7 +1751,7 @@ export class VoxLoopStore {
         target.source,
         this.formatHandsFreeSessionLabel(target),
       );
-      if (this.waitingMessages.length === 0 || wasDispatchMode) {
+      if (!opts?.preserveSelection && (this.waitingMessages.length === 0 || wasDispatchMode)) {
         this.selectDispatch(resp.id);
       } else {
         void this.refreshSessions();
@@ -1680,9 +1809,32 @@ export class VoxLoopStore {
     this.handsFreeNotice = null;
   }
 
-  enqueueHandsFreeUtterance(wavBlob: Blob): void {
-    if (this.disposed || !this.canCompose) return;
-    this.handsFreeQueue.push(wavBlob);
+  beginHandsFreeSpeech(): VoiceCaptureSnapshot {
+    const snapshot = this.captureVoiceTarget();
+    this.handsFreeSpeakingSnapshot = snapshot;
+    if (!this.handsFreeDraining) {
+      this.handsFreeLockedCapture = snapshot;
+    }
+    return snapshot;
+  }
+
+  cancelHandsFreeSpeech(): void {
+    this.handsFreeSpeakingSnapshot = null;
+    if (!this.handsFreeDraining) {
+      this.handsFreeLockedCapture = null;
+    }
+  }
+
+  enqueueHandsFreeUtterance(wavBlob: Blob, snapshot?: VoiceCaptureSnapshot): void {
+    const captured = snapshot ?? this.handsFreeSpeakingSnapshot ?? this.captureVoiceTarget();
+    this.handsFreeSpeakingSnapshot = null;
+    if (this.disposed || !this.canCompose) {
+      if (!this.handsFreeDraining) {
+        this.handsFreeLockedCapture = null;
+      }
+      return;
+    }
+    this.handsFreeQueue.push({ wavBlob, snapshot: captured });
     if (!this.handsFreeDraining) {
       void this.drainHandsFreeQueue();
     }
@@ -1692,17 +1844,22 @@ export class VoxLoopStore {
     this.handsFreeDraining = true;
     try {
       while (this.handsFreeQueue.length > 0 && !this.disposed) {
-        const nextBlob = this.handsFreeQueue.shift();
-        if (!nextBlob) continue;
-        await this.processHandsFreeUtterance(nextBlob);
+        const nextItem = this.handsFreeQueue.shift();
+        if (!nextItem) continue;
+        this.handsFreeLockedCapture = nextItem.snapshot;
+        await this.processHandsFreeUtterance(nextItem.wavBlob, nextItem.snapshot);
       }
     } finally {
       this.handsFreeDraining = false;
       this.handsFreePhase = 'idle';
+      this.handsFreeLockedCapture = this.handsFreeSpeakingSnapshot;
     }
   }
 
-  private async processHandsFreeUtterance(wavBlob: Blob): Promise<void> {
+  private async processHandsFreeUtterance(
+    wavBlob: Blob,
+    snapshot: VoiceCaptureSnapshot,
+  ): Promise<void> {
     this.handsFreePhase = 'transcribing';
     try {
       const res = await transcribeAudio(
@@ -1728,7 +1885,7 @@ export class VoxLoopStore {
 
       this.handsFreePhase = 'sending';
       this.handsFreePendingTranscript = trimmed;
-      const sent = await this.routeAndSendHandsFreeText(trimmed);
+      const sent = await this.routeAndSendHandsFreeText(trimmed, snapshot);
       if (sent) {
         this.handsFreeSentSeq += 1;
         this.lastHandsFreeSent = {
@@ -1763,15 +1920,16 @@ export class VoxLoopStore {
 
   private async routeAndSendHandsFreeText(
     trimmed: string,
+    snapshot: VoiceCaptureSnapshot,
   ): Promise<{ text: string; targetLabel: string | null } | null> {
-    const activeMsg = this.canReplyToActive ? this.activeMessage : undefined;
-    const isReplyMode = this.composerMode === 'reply' && Boolean(activeMsg);
-    const isWaitingAsk = Boolean(isReplyMode && activeMsg && activeMsg.mode === 'ask');
-    const isWaitingNotify = Boolean(isReplyMode && activeMsg && activeMsg.mode === 'notify');
+    const lockedReply = snapshot.replyMessage;
+    const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
+    const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
+    const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
 
-    if (!isReplyMode && this.pinnedDispatchTarget) {
-      const targetLabel = this.formatHandsFreeSessionLabel(this.pinnedDispatchTarget);
-      const ok = await this.dispatchToSession(this.pinnedDispatchTarget, trimmed, {
+    if (!isReplyMode && snapshot.pinnedDispatchTarget) {
+      const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
+      const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
         silentToast: true,
       });
       return ok ? { text: trimmed, targetLabel } : null;
@@ -1783,16 +1941,16 @@ export class VoxLoopStore {
     let match: DispatchMatchResponse | null = null;
     try {
       const matchOpts =
-        isWaitingNotify && activeMsg
+        isWaitingNotify && lockedReply
           ? {
-              activeNotifyPeer: activeMsg.agent_peer,
-              activeNotifyAgeSecs: computeMessageAgeSecs(activeMsg.created_at),
+              activeNotifyPeer: lockedReply.agent_peer,
+              activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at),
             }
           : undefined;
       match = await matchDispatchTarget(this.baseUrl, trimmed, matchOpts);
     } catch (err) {
-      // Matcher error should never block replying to an active card or active sticky lock
-      if (!isReplyMode && !this.getActiveStickyTarget()) {
+      // Matcher error should never block replying to a locked card or locked sticky target
+      if (!isReplyMode && !snapshot.stickyTarget) {
         const msg = err instanceof Error ? err.message : 'Could not route spoken message.';
         this.setHandsFreeNotice(msg, 'error', 3500);
         return null;
@@ -1806,10 +1964,11 @@ export class VoxLoopStore {
     // 1. Explicit agent address at start of sentence ALWAYS wins
     if (match?.explicit_address && match.matched) {
       const body = (match.cleaned_body ?? '').trim() || trimmed;
-      if (isReplyMode && activeMsg && match.matched.session.peer === activeMsg.agent_peer) {
-        const targetLabel = this.formatMessageTargetLabel(activeMsg);
-        const ok = await this.replyToActive(body, 'voice', { silentToast: true });
-        return ok ? { text: body, targetLabel } : null;
+      if (isReplyMode && lockedReply && match.matched.session.peer === lockedReply.agent_peer) {
+        const ok = await this.replyToLockedMessage(lockedReply, body, 'voice', {
+          silentToast: true,
+        });
+        return ok ? { text: body, targetLabel: lockedReply.label } : null;
       }
       const ok = await this.dispatchToSession(match.matched.session, body, {
         silentToast: true,
@@ -1822,38 +1981,61 @@ export class VoxLoopStore {
         : null;
     }
 
-    // 2a. Unaddressed speech while a waiting `ask` card is active replies to that `ask` card
-    if (isWaitingAsk && activeMsg) {
-      const targetLabel = this.formatMessageTargetLabel(activeMsg);
-      const ok = await this.replyToActive(trimmed, 'voice', { silentToast: true });
-      return ok ? { text: trimmed, targetLabel } : null;
+    // 2a. Unaddressed speech while a locked `ask` card was active replies to that `ask` card
+    if (isWaitingAsk && lockedReply) {
+      if (!this.canCommitLockedReply(lockedReply)) {
+        this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
+        return null;
+      }
+      const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
+        silentToast: true,
+      });
+      return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
 
-    // 2b. Unaddressed follow-up while 60s sticky conversation lock is active
-    const sticky = this.getActiveStickyTarget();
-    if (sticky) {
-      if (isWaitingNotify && activeMsg && activeMsg.agent_peer === sticky.peer) {
-        const targetLabel = this.formatMessageTargetLabel(activeMsg);
-        const ok = await this.replyToActive(trimmed, 'voice', { silentToast: true });
-        return ok ? { text: trimmed, targetLabel } : null;
+    // 2b. Unaddressed follow-up while 60s sticky conversation lock was active at speech onset.
+    // A brand-new `notify` card created AFTER sticky.setAt wins over the older sticky lock.
+    const sticky = snapshot.stickyTarget;
+    const newerNotifyBeatsSticky = Boolean(
+      isWaitingNotify &&
+        lockedReply &&
+        sticky &&
+        lockedReply.agent_peer !== sticky.peer &&
+        !shouldStickyOverrideNotify(sticky, lockedReply),
+    );
+    if (sticky && !newerNotifyBeatsSticky) {
+      if (isWaitingNotify && lockedReply && lockedReply.agent_peer === sticky.peer) {
+        if (!this.canCommitLockedReply(lockedReply)) {
+          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
+          return null;
+        }
+        const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
+          silentToast: true,
+        });
+        return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
       }
       if (!this.sessions.some((s) => s.peer === sticky.peer)) {
         await sessionsPromise;
       }
-      const refreshedSticky = this.getActiveStickyTarget() ?? sticky;
-      const targetSession = this.resolveStickySession(refreshedSticky);
-      const targetLabel = this.formatHandsFreeSessionLabel(targetSession) || refreshedSticky.label;
+      const targetSession = this.resolveStickySession(sticky);
+      const targetLabel = this.formatHandsFreeSessionLabel(targetSession) || sticky.label;
       const ok = await this.dispatchToSession(targetSession, trimmed, {
         silentToast: true,
       });
       return ok ? { text: trimmed, targetLabel } : null;
     }
 
-    // 2c. Fall back to active waiting notify card or normal matchDispatch result
-    if (isWaitingNotify && activeMsg) {
-      const targetLabel = this.formatMessageTargetLabel(activeMsg);
-      const ok = await this.replyToActive(trimmed, 'voice', { silentToast: true });
-      return ok ? { text: trimmed, targetLabel } : null;
+    // 2c. Fall back to locked notify card (replied directly if still waiting, or dispatched
+    // to locked agent_peer if auto-dismissed remotely mid-speech)
+    if (isWaitingNotify && lockedReply) {
+      if (!this.canCommitLockedReply(lockedReply)) {
+        this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
+        return null;
+      }
+      const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
+        silentToast: true,
+      });
+      return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
 
     if (match?.matched) {
@@ -2821,6 +3003,8 @@ export class VoxLoopStore {
 
       case 'message_created': {
         const alreadyKnown = this.messages.some((m) => m.id === event.message.id);
+        const voiceCaptureLocked = this.isVoiceCaptureLocked();
+        const prevActiveMessageId = !this.activeDispatch ? (this.activeMessage?.id ?? null) : null;
         const viewingWaitingAsk = Boolean(
           !this.activeDispatch &&
             this.activeMessage &&
@@ -2830,7 +3014,11 @@ export class VoxLoopStore {
         this.upsertMessage(event.message);
         this.setUnreadCount(event.unread_count);
 
-        if (!alreadyKnown && event.message.status === 'waiting' && !viewingWaitingAsk) {
+        if (voiceCaptureLocked) {
+          if (!this.activeDispatch && !this.selectedMessageId && prevActiveMessageId) {
+            this.selectedMessageId = prevActiveMessageId;
+          }
+        } else if (!alreadyKnown && event.message.status === 'waiting' && !viewingWaitingAsk) {
           this.selectedDispatchId = null;
           this.selectedMessageId = event.message.id;
         } else if (!this.activeDispatch && !viewingWaitingAsk) {
@@ -3042,17 +3230,35 @@ export class VoxLoopStore {
 
   private advanceSelectionAfterResolve(resolvedId: string): void {
     if (this.selectedMessageId !== resolvedId) return;
-    // Only auto-advance to another blocking `ask` question; otherwise keep
-    // the latest conversation visible instead of jumping back to old notifications.
+    // Prefer another blocking `ask` question; otherwise advance only to a waiting message
+    // strictly newer than the resolved card (e.g. one that arrived mid-recording) so we
+    // never jump backwards to old notifications.
     const nextAsk = this.waitingAskMessages[0];
     if (nextAsk) {
       this.selectedMessageId = nextAsk.id;
+      return;
+    }
+    const resolved = this.getMessageById(resolvedId);
+    const resolvedTs = resolved ? Date.parse(resolved.created_at) : Number.NaN;
+    if (!Number.isNaN(resolvedTs)) {
+      const newerWaiting = this.waitingMessages.find((m) => {
+        const ts = Date.parse(m.created_at);
+        return !Number.isNaN(ts) && ts > resolvedTs;
+      });
+      if (newerWaiting) {
+        this.selectedMessageId = newerWaiting.id;
+      }
     }
   }
 
   private autoAcknowledgeOlderNotifications(newestId: string): void {
+    const lockedIds = this.getLockedReplyMessageIds();
     const staleNotifies = this.messages.filter(
-      (m) => m.id !== newestId && m.status === 'waiting' && m.mode === 'notify',
+      (m) =>
+        m.id !== newestId &&
+        m.status === 'waiting' &&
+        m.mode === 'notify' &&
+        !lockedIds.has(m.id),
     );
     for (const msg of staleNotifies) {
       this.markDismissed(msg.id);

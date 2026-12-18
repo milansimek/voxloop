@@ -401,6 +401,8 @@ export interface ContinuousVadHooks {
   getSilenceMs: () => HandsFreeSilenceMs;
   getSensitivity: () => HandsFreeSensitivity;
   isAgentSpeaking: () => boolean;
+  onSpeechStart?: () => void;
+  onSpeechCancel?: () => void;
   onUtterance: (wavBlob: Blob) => void;
 }
 
@@ -486,6 +488,7 @@ export class ContinuousVadEngine {
     }
     this.resetSpeechBuffers();
     this.phase = 'listening';
+    this.hooks.onSpeechCancel?.();
     return true;
   }
 
@@ -612,20 +615,28 @@ export class ContinuousVadEngine {
 
     // Self-playback echo gate + 450 ms cooldown after agent playback ends
     if (this.hooks.isAgentSpeaking()) {
+      const wasSpeaking = this.phase === 'speaking';
       this.echoGateUntil = now + ECHO_COOLDOWN_MS;
       this.resetSpeechBuffers();
       this.micLevel = 0;
       if (this.phase !== 'gated') {
         this.phase = 'gated';
       }
+      if (wasSpeaking) {
+        this.hooks.onSpeechCancel?.();
+      }
       return;
     }
 
     if (now < this.echoGateUntil) {
+      const wasSpeaking = this.phase === 'speaking';
       this.resetSpeechBuffers();
       this.micLevel = 0;
       if (this.phase !== 'gated') {
         this.phase = 'gated';
+      }
+      if (wasSpeaking) {
+        this.hooks.onSpeechCancel?.();
       }
       return;
     }
@@ -663,6 +674,7 @@ export class ContinuousVadEngine {
           this.preRollSamples = 0;
           this.onsetFrames = [];
           this.onsetMs = 0;
+          this.hooks.onSpeechStart?.();
         }
       } else {
         if (this.onsetFrames.length > 0) {
@@ -717,6 +729,7 @@ export class ContinuousVadEngine {
     this.phase = 'listening';
 
     if (capturedFrames.length === 0 || totalSpeechMs < MIN_UTTERANCE_MS) {
+      this.hooks.onSpeechCancel?.();
       return;
     }
 
@@ -763,11 +776,15 @@ export class ContinuousVadEngine {
       if (this.disposed || !this.active || this.externalPaused) return;
       const now = performance.now();
       if (this.hooks.isAgentSpeaking()) {
+        const wasSpeaking = this.phase === 'speaking';
         this.echoGateUntil = now + ECHO_COOLDOWN_MS;
         this.resetSpeechBuffers();
         this.micLevel = 0;
         if (this.phase !== 'gated' && this.phase !== 'starting') {
           this.phase = 'gated';
+        }
+        if (wasSpeaking) {
+          this.hooks.onSpeechCancel?.();
         }
       } else if (this.phase === 'gated' && now >= this.echoGateUntil) {
         this.phase = 'listening';
@@ -790,8 +807,12 @@ export class ContinuousVadEngine {
   }
 
   private teardownAudioPipeline(): void {
+    const wasSpeaking = this.phase === 'speaking';
     this.clearGatePoller();
     this.resetSpeechBuffers();
+    if (wasSpeaking) {
+      this.hooks.onSpeechCancel?.();
+    }
 
     if (this.processorNode) {
       this.processorNode.onaudioprocess = null;

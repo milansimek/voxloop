@@ -9,13 +9,16 @@ import {
 } from './tauri';
 import {
   DEFAULT_PREVIEW_SECS,
+  shouldStickyOverrideNotify,
   type ComposerMode,
   type DispatchCandidate,
   type DispatchMatchResponse,
+  type LockedReplyMessageSnapshot,
   type PreviewSecs,
   type ReplyVia,
   type RoutableSession,
-  type VoiceMessage,
+  type StickyTarget,
+  type VoiceCaptureSnapshot,
 } from './types';
 import { encodeMonoWav16k } from './vad.svelte';
 
@@ -56,15 +59,17 @@ export interface PttControllerHooks {
   getPreviewSecs: () => PreviewSecs;
   getStripFillers: () => boolean;
   getVerifySpeaker?: () => boolean;
-  getComposerMode: () => ComposerMode;
-  getActiveReplyMessage: () => VoiceMessage | undefined;
-  getPinnedDispatchTarget: () => RoutableSession | null;
-  getActiveStickyTarget?: () => RoutableSession | null;
+  captureVoiceTarget: () => VoiceCaptureSnapshot;
+  canCommitReply: (target: LockedReplyMessageSnapshot | null) => boolean;
   getSessions: () => RoutableSession[];
   refreshSessions: () => Promise<RoutableSession[]>;
   canRecord: () => boolean;
   onBeforeRecord: () => void;
-  onCommitReply: (text: string, via: ReplyVia) => Promise<boolean>;
+  onCommitReply: (
+    text: string,
+    via: ReplyVia,
+    target: LockedReplyMessageSnapshot | null,
+  ) => Promise<boolean>;
   onCommitDispatch: (
     target: RoutableSession,
     text: string,
@@ -101,6 +106,7 @@ export class PttController {
   previewPaused = $state(false);
   previewRemainingMs = $state(0);
   previewTotalMs = $state(0);
+  lockedCapture = $state<VoiceCaptureSnapshot | null>(null);
   dispatchMatch = $state<DispatchMatchResponse | null>(null);
   dispatchCandidates = $state<DispatchCandidate[]>([]);
   selectedTarget = $state<RoutableSession | null>(null);
@@ -288,6 +294,7 @@ export class PttController {
       this.startAttemptId += 1;
       this.startingRecording = false;
       this.startingExternal = false;
+      this.lockedCapture = null;
       if (this.nativeAudioSupported) {
         void cancelNativeRecording();
       }
@@ -306,6 +313,7 @@ export class PttController {
       this.startAttemptId += 1;
       this.startingRecording = false;
       this.startingExternal = false;
+      this.lockedCapture = null;
       this.error = null;
       if (this.nativeAudioSupported) {
         void cancelNativeRecording();
@@ -341,7 +349,10 @@ export class PttController {
     this.pausePreview();
   }
 
-  async checkNotifyTextOverride(text: string, activeMsg: VoiceMessage): Promise<boolean> {
+  async checkNotifyTextOverride(
+    text: string,
+    lockedReply: LockedReplyMessageSnapshot,
+  ): Promise<boolean> {
     const trimmed = text.trim();
     if (!trimmed) return false;
     if (this.phase === 'recording' || this.phase === 'transcribing' || this.phase === 'matching') {
@@ -352,8 +363,24 @@ export class PttController {
     }
     this.lastInferenceMs = null;
     this.lastDetectedLang = null;
-    const rerouted = await this.tryReplySmartOverride(trimmed, activeMsg, false, false);
+    this.lockedCapture = {
+      composerMode: 'reply',
+      replyMessage: lockedReply,
+      pinnedDispatchTarget: null,
+      stickyTarget: null,
+      stickySession: null,
+      capturedAt: Date.now(),
+    };
+    const rerouted = await this.tryReplySmartOverride(
+      trimmed,
+      lockedReply,
+      null,
+      null,
+      false,
+      false,
+    );
     if (!rerouted) {
+      this.lockedCapture = null;
       this.phase = 'idle';
       return false;
     }
@@ -371,7 +398,17 @@ export class PttController {
     }
     this.lastInferenceMs = null;
     this.lastDetectedLang = null;
-    await this.resolveDispatchPreview(trimmed, false);
+    const snapshot = this.hooks.captureVoiceTarget();
+    const dispatchSnapshot: VoiceCaptureSnapshot = {
+      ...snapshot,
+      composerMode: 'dispatch',
+      replyMessage: null,
+    };
+    this.lockedCapture = dispatchSnapshot;
+    await this.resolveDispatchPreview(trimmed, false, dispatchSnapshot);
+    if ((this.phase as PttPhase) !== 'preview') {
+      this.lockedCapture = null;
+    }
     return this.phase === 'preview';
   }
 
@@ -381,6 +418,7 @@ export class PttController {
     this.previewPaused = false;
     this.previewRemainingMs = 0;
     this.previewTotalMs = 0;
+    this.lockedCapture = null;
     this.clearDispatchState();
     this.error = null;
     if (this.phase === 'preview') {
@@ -399,6 +437,12 @@ export class PttController {
     if (this.previewMode === 'dispatch' && !this.selectedTarget) {
       this.error = 'Choose a target agent session first.';
       this.pausePreview();
+      return;
+    }
+
+    const lockedReply = this.lockedCapture?.replyMessage ?? null;
+    if (this.previewMode === 'reply' && !this.hooks.canCommitReply(lockedReply)) {
+      this.cancelPreview();
       return;
     }
 
@@ -421,12 +465,13 @@ export class PttController {
               text,
               routingNote ? { routingNote } : undefined,
             )
-          : await this.hooks.onCommitReply(text, 'voice');
+          : await this.hooks.onCommitReply(text, 'voice', lockedReply);
       if (ok) {
         this.previewText = '';
         this.previewPaused = false;
         this.previewRemainingMs = 0;
         this.previewTotalMs = 0;
+        this.lockedCapture = null;
         this.clearDispatchState();
         this.phase = 'idle';
       } else {
@@ -441,6 +486,7 @@ export class PttController {
     this.clearCountdownTimer();
     this.clearRecorderStopTimer();
     this.stopRecording(true);
+    this.lockedCapture = null;
     this.unlistenNativeLevel?.();
     this.unlistenNativeLevel = null;
     this.nativeLevelListenerPromise = null;
@@ -533,7 +579,10 @@ export class PttController {
     this.error = null;
     this.recordingMs = 0;
     this.vuBars = [...IDLE_VU];
-    this.recordingMode = this.hooks.getComposerMode();
+    // Lock the reply/dispatch target synchronously at recording start before any async mic setup.
+    const snapshot = this.hooks.captureVoiceTarget();
+    this.lockedCapture = snapshot;
+    this.recordingMode = snapshot.composerMode;
     this.hooks.onBeforeRecord();
 
     const useNative = await this.ensureNativeAudioSupport();
@@ -545,6 +594,7 @@ export class PttController {
     ) {
       if (attemptId === this.startAttemptId) {
         this.startingRecording = false;
+        this.lockedCapture = null;
       }
       return;
     }
@@ -592,12 +642,16 @@ export class PttController {
           return;
         }
         this.usingNativeCapture = false;
+        this.lockedCapture = null;
         this.phase = 'idle';
         const msg = err instanceof Error ? err.message : String(err || 'Microphone capture failed.');
         this.error = msg || 'Microphone capture failed.';
       } finally {
         if (attemptId === this.startAttemptId) {
           this.startingRecording = false;
+          if (this.phase === 'idle') {
+            this.lockedCapture = null;
+          }
         }
       }
       return;
@@ -605,6 +659,7 @@ export class PttController {
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
       this.startingRecording = false;
+      this.lockedCapture = null;
       this.error = 'Microphone capture is unavailable in this browser context.';
       return;
     }
@@ -675,6 +730,7 @@ export class PttController {
             this.chunks = [];
             this.releaseMediaResources();
             if (this.phase === 'recording') {
+              this.lockedCapture = null;
               this.phase = 'idle';
               this.error = 'Microphone recording failed. Try again.';
             }
@@ -690,10 +746,12 @@ export class PttController {
             this.releaseMediaResources();
 
             if (shouldDiscard) {
+              this.lockedCapture = null;
               this.phase = 'idle';
               return;
             }
             if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+              this.lockedCapture = null;
               this.phase = 'idle';
               this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
               return;
@@ -724,6 +782,7 @@ export class PttController {
         return;
       }
       this.releaseMediaResources();
+      this.lockedCapture = null;
       this.phase = 'idle';
       const msg = err instanceof Error ? err.message : 'Microphone permission denied.';
       this.error = msg.includes('Permission') || msg.includes('NotAllowed')
@@ -732,6 +791,9 @@ export class PttController {
     } finally {
       if (attemptId === this.startAttemptId) {
         this.startingRecording = false;
+        if (this.phase === 'idle') {
+          this.lockedCapture = null;
+        }
       }
     }
   }
@@ -753,17 +815,20 @@ export class PttController {
     try {
       const wavBuf = await stopOnly;
       if (this.discardRecording || this.pendingCancel) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         return;
       }
       const blob = new Blob([wavBuf], { type: 'audio/wav' });
       if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
         return;
       }
       await this.transcribeBlob(blob);
     } catch (err) {
+      this.lockedCapture = null;
       this.phase = 'idle';
       this.error =
         err instanceof Error && err.message
@@ -786,6 +851,7 @@ export class PttController {
         this.wakeLock = null;
       }
       if (discard) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         const cancelPromise = cancelNativeRecording().finally(() => {
           this.lastStopAt = performance.now();
@@ -808,6 +874,7 @@ export class PttController {
           if (this.phase === 'recording') {
             this.chunks = [];
             this.releaseMediaResources();
+            this.lockedCapture = null;
             this.phase = 'idle';
             this.error = 'Recording did not finalize cleanly. Try again.';
           }
@@ -816,6 +883,7 @@ export class PttController {
       } catch {
         this.clearRecorderStopTimer();
         this.releaseMediaResources();
+        this.lockedCapture = null;
         this.phase = 'idle';
       }
       return;
@@ -830,11 +898,13 @@ export class PttController {
       this.releaseMediaResources();
 
       if (discard) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         return;
       }
       const blob = encodeMonoWav16k(chunks, sampleRate);
       if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
         return;
@@ -845,6 +915,7 @@ export class PttController {
 
     this.releaseMediaResources();
     if (this.phase === 'recording') {
+      this.lockedCapture = null;
       this.phase = 'idle';
     }
   }
@@ -861,6 +932,7 @@ export class PttController {
         this.hooks.getVerifySpeaker?.() ?? false,
       );
       if (resp.speaker_rejected) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         const scorePart =
           typeof resp.speaker_score === 'number' ? ` (${resp.speaker_score.toFixed(2)})` : '';
@@ -872,27 +944,39 @@ export class PttController {
       this.lastDetectedLang = resp.language ?? null;
 
       if (!trimmed) {
+        this.lockedCapture = null;
         this.phase = 'idle';
         this.error = 'No speech detected. Speak closer to the microphone and try again.';
         return;
       }
 
-      if (this.recordingMode === 'dispatch') {
-        await this.resolveDispatchPreview(trimmed, true);
+      const locked = this.lockedCapture;
+      const recordingMode = locked?.composerMode ?? this.recordingMode;
+      if (recordingMode === 'dispatch') {
+        await this.resolveDispatchPreview(trimmed, true, locked);
         return;
       }
 
-      const activeMsg = this.hooks.getActiveReplyMessage();
-      if (activeMsg) {
+      const lockedReply = locked?.replyMessage ?? null;
+      if (lockedReply) {
         const rerouted = await this.tryReplySmartOverride(
           trimmed,
-          activeMsg,
+          lockedReply,
+          locked?.stickyTarget ?? null,
+          locked?.stickySession ?? null,
           true,
-          activeMsg.mode === 'notify',
+          lockedReply.mode === 'notify',
         );
         if (rerouted) {
           return;
         }
+      }
+
+      if (!this.hooks.canCommitReply(lockedReply)) {
+        this.clearDispatchState();
+        this.lockedCapture = null;
+        this.phase = 'idle';
+        return;
       }
 
       this.previewMode = 'reply';
@@ -900,8 +984,9 @@ export class PttController {
 
       const previewSecs = this.hooks.getPreviewSecs();
       if (previewSecs === 0) {
-        const ok = await this.hooks.onCommitReply(trimmed, 'voice');
+        const ok = await this.hooks.onCommitReply(trimmed, 'voice', lockedReply);
         if (ok) {
+          this.lockedCapture = null;
           this.phase = 'idle';
           return;
         }
@@ -912,6 +997,7 @@ export class PttController {
 
       this.enterPreview(trimmed, previewSecs);
     } catch (err) {
+      this.lockedCapture = null;
       this.phase = 'idle';
       if (err instanceof Error && err.message) {
         this.error = /transcri/i.test(err.message)
@@ -925,7 +1011,9 @@ export class PttController {
 
   private async tryReplySmartOverride(
     transcript: string,
-    activeMsg: VoiceMessage,
+    lockedReply: LockedReplyMessageSnapshot,
+    lockedSticky: StickyTarget | null,
+    lockedStickySession: RoutableSession | null,
     allowAutoSendZero: boolean,
     allowStickyOverride: boolean,
   ): Promise<boolean> {
@@ -938,10 +1026,10 @@ export class PttController {
       const res = await matchDispatchTarget(
         this.hooks.getBaseUrl(),
         transcript,
-        activeMsg.mode === 'notify'
+        lockedReply.mode === 'notify'
           ? {
-              activeNotifyPeer: activeMsg.agent_peer,
-              activeNotifyAgeSecs: computeMessageAgeSecs(activeMsg.created_at),
+              activeNotifyPeer: lockedReply.agent_peer,
+              activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at),
             }
           : undefined,
       );
@@ -950,16 +1038,22 @@ export class PttController {
       let body = '';
       let isSticky = false;
 
-      if (res.explicit_address && res.matched && res.matched.session.peer !== activeMsg.agent_peer) {
+      if (
+        res.explicit_address &&
+        res.matched &&
+        res.matched.session.peer !== lockedReply.agent_peer
+      ) {
         targetSession = res.matched.session;
         body = (res.cleaned_body ?? '').trim();
-      } else if (!res.explicit_address && allowStickyOverride) {
-        const sticky = this.hooks.getActiveStickyTarget?.() ?? null;
-        if (sticky && sticky.peer !== activeMsg.agent_peer) {
-          targetSession = sticky;
-          body = transcript;
-          isSticky = true;
-        }
+      } else if (
+        !res.explicit_address &&
+        allowStickyOverride &&
+        shouldStickyOverrideNotify(lockedSticky, lockedReply) &&
+        lockedStickySession
+      ) {
+        targetSession = lockedStickySession;
+        body = transcript;
+        isSticky = true;
       }
 
       if (!targetSession) {
@@ -968,8 +1062,11 @@ export class PttController {
 
       if (!hadSessions) {
         await sessionsPromise;
-        if (isSticky) {
-          targetSession = this.hooks.getActiveStickyTarget?.() ?? targetSession;
+        if (isSticky && lockedSticky) {
+          const refreshed = this.hooks.getSessions().find((s) => s.peer === lockedSticky.peer);
+          if (refreshed) {
+            targetSession = refreshed;
+          }
         }
       }
 
@@ -980,7 +1077,7 @@ export class PttController {
       this.selectedTarget = targetSession;
       this.autoRoutedFromNotify = true;
       this.routedBySticky = isSticky;
-      this.overrideSourcePeer = activeMsg.agent_peer;
+      this.overrideSourcePeer = lockedReply.agent_peer;
       this.originalTranscript = transcript;
 
       const previewSecs = this.hooks.getPreviewSecs();
@@ -993,6 +1090,7 @@ export class PttController {
           routingNote,
         });
         if (ok) {
+          this.lockedCapture = null;
           this.clearDispatchState();
           this.phase = 'idle';
           return true;
@@ -1010,7 +1108,7 @@ export class PttController {
       }
       return true;
     } catch {
-      // Matcher error should never break replying to an active card
+      // Matcher error should never break replying to a locked card
       return false;
     }
   }
@@ -1018,6 +1116,7 @@ export class PttController {
   private async resolveDispatchPreview(
     transcript: string,
     allowAutoSendZero: boolean,
+    lockedSnapshot: VoiceCaptureSnapshot | null,
   ): Promise<void> {
     this.phase = 'matching';
     this.error = null;
@@ -1028,7 +1127,7 @@ export class PttController {
     this.originalTranscript = '';
 
     const previewSecs = this.hooks.getPreviewSecs();
-    const pinned = this.hooks.getPinnedDispatchTarget();
+    const pinned = lockedSnapshot?.pinnedDispatchTarget ?? null;
 
     if (pinned) {
       this.dispatchMatch = null;
@@ -1041,6 +1140,7 @@ export class PttController {
       if (allowAutoSendZero && previewSecs === 0) {
         const ok = await this.hooks.onCommitDispatch(pinned, transcript);
         if (ok) {
+          this.lockedCapture = null;
           this.clearDispatchState();
           this.phase = 'idle';
           return;
@@ -1066,7 +1166,14 @@ export class PttController {
       this.dispatchCandidates = res.candidates ?? [];
 
       let body: string;
-      const sticky = !res.explicit_address ? (this.hooks.getActiveStickyTarget?.() ?? null) : null;
+      const lockedSticky = lockedSnapshot?.stickyTarget ?? null;
+      let sticky = !res.explicit_address ? (lockedSnapshot?.stickySession ?? null) : null;
+      if (sticky && lockedSticky && !hadSessions) {
+        const refreshed = this.hooks.getSessions().find((s) => s.peer === lockedSticky.peer);
+        if (refreshed) {
+          sticky = refreshed;
+        }
+      }
 
       if (res.explicit_address && res.matched) {
         this.addressPhrase = res.address_phrase ?? null;
@@ -1097,6 +1204,7 @@ export class PttController {
           this.routedBySticky ? { routingNote: '60s lock' } : undefined,
         );
         if (ok) {
+          this.lockedCapture = null;
           this.clearDispatchState();
           this.phase = 'idle';
           return;

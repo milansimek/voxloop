@@ -1,0 +1,1163 @@
+import assert from 'node:assert/strict';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import { createServer } from 'vite';
+
+// Minimal browser globals so store.svelte.ts, ptt.svelte.ts, and vad.svelte.ts run natively in Node.
+const memoryStorage = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (memoryStorage.has(k) ? memoryStorage.get(k) : null),
+  setItem: (k, v) => {
+    memoryStorage.set(k, String(v));
+  },
+  removeItem: (k) => {
+    memoryStorage.delete(k);
+  },
+  clear: () => {
+    memoryStorage.clear();
+  },
+};
+
+globalThis.document = {
+  title: '',
+  documentElement: { dataset: {} },
+};
+
+globalThis.window = globalThis;
+globalThis.location = { search: '', origin: 'http://127.0.0.1:8787', href: 'http://127.0.0.1:8787/' };
+
+class FakeMediaRecorder {
+  static isTypeSupported() {
+    return true;
+  }
+  constructor(stream, opts = {}) {
+    this.stream = stream;
+    this.mimeType = opts.mimeType || 'audio/webm;codecs=opus';
+    this.state = 'inactive';
+    this.ondataavailable = null;
+    this.onerror = null;
+    this.onstop = null;
+    FakeMediaRecorder.lastInstance = this;
+  }
+  start() {
+    this.state = 'recording';
+  }
+  stop() {
+    this.state = 'inactive';
+    const payload = new Uint8Array(1024).fill(1);
+    this.ondataavailable?.({ data: new Blob([payload], { type: this.mimeType }) });
+    this.onstop?.();
+  }
+}
+FakeMediaRecorder.lastInstance = null;
+globalThis.MediaRecorder = FakeMediaRecorder;
+
+class FakeScriptProcessorNode {
+  constructor() {
+    this.onaudioprocess = null;
+    FakeAudioContext.lastProcessor = this;
+  }
+  connect() {}
+  disconnect() {}
+}
+
+class FakeAudioContext {
+  constructor(opts = {}) {
+    this.sampleRate = opts.sampleRate || 16000;
+    this.state = 'running';
+    FakeAudioContext.lastInstance = this;
+  }
+  resume() {
+    return Promise.resolve();
+  }
+  close() {
+    return Promise.resolve();
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+  createAnalyser() {
+    return {
+      fftSize: 64,
+      smoothingTimeConstant: 0.68,
+      frequencyBinCount: 32,
+      connect() {},
+      disconnect() {},
+      getByteFrequencyData(arr) {
+        arr.fill(40);
+      },
+    };
+  }
+  createScriptProcessor() {
+    return new FakeScriptProcessorNode();
+  }
+  createGain() {
+    return { gain: { value: 0 }, connect() {}, disconnect() {} };
+  }
+  get destination() {
+    return {};
+  }
+}
+FakeAudioContext.lastInstance = null;
+FakeAudioContext.lastProcessor = null;
+globalThis.AudioContext = FakeAudioContext;
+
+function makeFakeStream() {
+  const track = {
+    stop() {},
+    addEventListener() {},
+  };
+  return {
+    getTracks: () => [track],
+    getAudioTracks: () => [track],
+  };
+}
+
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: {
+    onLine: true,
+    userAgent: 'Linux x86_64',
+    mediaDevices: {
+      getUserMedia: async () => makeFakeStream(),
+    },
+  },
+});
+
+let viteServer;
+let VoxLoopStore;
+let PttController;
+let ContinuousVadEngine;
+let shouldStickyOverrideNotify;
+
+let fetchLog = [];
+let mockHandlers = {};
+
+function installMockFetch() {
+  fetchLog = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    let parsedBody = null;
+    if (typeof init.body === 'string') {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {
+        parsedBody = init.body;
+      }
+    }
+    fetchLog.push({ method, url: urlStr, body: parsedBody });
+
+    const jsonResp = (data, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (urlStr.includes('/transcribe')) {
+      const payload =
+        typeof mockHandlers.transcribe === 'function'
+          ? await mockHandlers.transcribe({ url: urlStr, init })
+          : { text: 'Yes, go ahead', inference_ms: 42, duration_ms: 1200, language: 'en' };
+      return jsonResp(payload);
+    }
+
+    if (urlStr.includes('/dispatch/match')) {
+      const payload =
+        typeof mockHandlers.matchDispatch === 'function'
+          ? await mockHandlers.matchDispatch(parsedBody)
+          : { matched: null, candidates: [], cleaned_body: parsedBody?.transcript ?? '', explicit_address: false };
+      return jsonResp(payload);
+    }
+
+    if (urlStr.includes('/dispatch/config')) {
+      return jsonResp({ default_target: null, friendly_names_enabled: false, session_nicknames: {} });
+    }
+
+    if (urlStr.endsWith('/sessions')) {
+      const sessions =
+        typeof mockHandlers.sessions === 'function' ? await mockHandlers.sessions() : [];
+      return jsonResp(sessions);
+    }
+
+    const replyMatch = urlStr.match(/\/messages\/([^/]+)\/reply$/);
+    if (replyMatch) {
+      const msgId = decodeURIComponent(replyMatch[1]);
+      if (typeof mockHandlers.reply === 'function') {
+        return jsonResp(await mockHandlers.reply(msgId, parsedBody));
+      }
+      return jsonResp({
+        message: {
+          id: msgId,
+          mode: 'ask',
+          status: 'replied',
+          agent_peer: 'session-a',
+          harness: 'claude',
+          host: 'dev-box',
+          project: 'proj-a',
+          spoken_text: 'Question?',
+          lang: 'en',
+          voice_id: 'us_warm_female',
+          choices: [],
+          reply_text: parsedBody?.text ?? '',
+          reply_via: parsedBody?.via ?? 'voice',
+          created_at: '2026-12-18T22:26:21.000Z',
+          replied_at: new Date().toISOString(),
+        },
+      });
+    }
+
+    const dismissMatch = urlStr.match(/\/messages\/([^/]+)\/dismiss$/);
+    if (dismissMatch) {
+      return jsonResp({ ok: true });
+    }
+
+    if (urlStr.endsWith('/dispatch/send')) {
+      const payload =
+        typeof mockHandlers.dispatch === 'function'
+          ? await mockHandlers.dispatch(parsedBody)
+          : {
+              id: `disp-${fetchLog.length}`,
+              peer: parsedBody?.peer ?? '',
+              source: parsedBody?.source ?? 'voxloop',
+              recipient_listening: true,
+            };
+      return jsonResp(payload);
+    }
+
+    return jsonResp({});
+  };
+}
+
+function makeMessage(overrides = {}) {
+  return {
+    id: 'msg-a',
+    mode: 'ask',
+    status: 'waiting',
+    agent_peer: 'session-a',
+    harness: 'claude',
+    host: 'dev-box',
+    project: 'proj-a',
+    session_title: 'Session A',
+    spoken_text: 'Ready to deploy?',
+    lang: 'en',
+    voice_id: 'us_warm_female',
+    choices: [],
+    created_at: '2026-12-18T22:26:21.000Z',
+    ...overrides,
+  };
+}
+
+function makeSession(peer, overrides = {}) {
+  return {
+    id: `voxloop:${peer}`,
+    peer,
+    harness: 'claude',
+    host: 'dev-box',
+    project: peer,
+    title: peer,
+    source: 'voxloop',
+    listening: true,
+    last_seen_at: '2026-12-18T22:26:00.000Z',
+    ...overrides,
+  };
+}
+
+let activeCleanups = [];
+
+function trackCleanup(fn) {
+  activeCleanups.push(fn);
+}
+
+function wireStoreAndPtt(previewSecs = 0) {
+  const store = new VoxLoopStore();
+  store.updateSettings({ previewSecs });
+
+  const ptt = new PttController({
+    getBaseUrl: () => store.baseUrl,
+    getPreviewSecs: () => store.settings.previewSecs,
+    getStripFillers: () => store.settings.stripFillers,
+    getVerifySpeaker: () => false,
+    captureVoiceTarget: () => store.captureVoiceTarget(),
+    canCommitReply: (target) => store.canCommitLockedReply(target),
+    getSessions: () => store.sessions,
+    refreshSessions: () => store.refreshSessions(),
+    canRecord: () => store.canCompose,
+    onBeforeRecord: () => {},
+    onCommitReply: async (text, via, lockedTarget) =>
+      lockedTarget
+        ? store.replyToLockedMessage(lockedTarget, text, via)
+        : store.replyToActive(text, via),
+    onCommitDispatch: async (target, text, opts) => store.dispatchToSession(target, text, opts),
+  });
+
+  store.setExternalVoiceCaptureProvider(() => ptt.lockedCapture);
+  trackCleanup(() => {
+    ptt.destroy();
+    store.destroy();
+  });
+  return { store, ptt };
+}
+
+async function waitUntil(predicate, timeoutMs = 1500) {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error('Timed out waiting for condition');
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function makeSpeechFrame(len = 1024, sampleRate = 16000, amp = 0.25) {
+  const frame = new Float32Array(len);
+  for (let i = 0; i < len; i += 1) {
+    // 260 Hz fundamental + 520 Hz harmonic: steady sub-frames, low crest factor, speech-band ZCR (~0.032)
+    frame[i] =
+      amp * Math.sin((2 * Math.PI * 260 * i) / sampleRate) +
+      amp * 0.4 * Math.sin((2 * Math.PI * 520 * i) / sampleRate);
+  }
+  return frame;
+}
+
+function makeSilenceFrame(len = 1024) {
+  return new Float32Array(len);
+}
+
+before(async () => {
+  viteServer = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    server: { middlewareMode: true },
+    appType: 'custom',
+    logLevel: 'silent',
+  });
+  const typesMod = await viteServer.ssrLoadModule('/src/lib/types.ts');
+  const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
+  const pttMod = await viteServer.ssrLoadModule('/src/lib/ptt.svelte.ts');
+  const vadMod = await viteServer.ssrLoadModule('/src/lib/vad.svelte.ts');
+  shouldStickyOverrideNotify = typesMod.shouldStickyOverrideNotify;
+  VoxLoopStore = storeMod.VoxLoopStore;
+  PttController = pttMod.PttController;
+  ContinuousVadEngine = vadMod.ContinuousVadEngine;
+});
+
+after(async () => {
+  await viteServer?.close();
+});
+
+beforeEach(() => {
+  memoryStorage.clear();
+  mockHandlers = {};
+  installMockFetch();
+});
+
+afterEach(() => {
+  while (activeCleanups.length > 0) {
+    const fn = activeCleanups.pop();
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+});
+
+describe('Recording-start reply target locking', () => {
+  it('locks PTT reply to Message A when Message B arrives mid-recording', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const msgA = makeMessage({
+      id: 'msg-a',
+      mode: 'ask',
+      agent_peer: 'session-a',
+      session_title: 'Session A',
+      created_at: '2026-12-18T22:26:21.000Z',
+    });
+    const msgB = makeMessage({
+      id: 'msg-b',
+      mode: 'ask',
+      agent_peer: 'session-b',
+      session_title: 'Session B',
+      spoken_text: 'Different question',
+      created_at: '2026-12-18T22:26:33.000Z',
+    });
+
+    store.messages = [msgA];
+    store.selectedMessageId = null; // implicit activeMessage = msgA
+    store.sessions = [makeSession('session-a'), makeSession('session-b')];
+
+    mockHandlers.transcribe = () => ({
+      text: 'Yes, deploy it now',
+      inference_ms: 35,
+      duration_ms: 900,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'Yes, deploy it now',
+      explicit_address: false,
+    });
+    mockHandlers.sessions = () => store.sessions;
+
+    await ptt.startExternal();
+    assert.equal(ptt.phase, 'recording');
+    assert.equal(ptt.lockedCapture?.replyMessage?.id, 'msg-a');
+
+    // Message B arrives from another session mid-recording
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: msgB,
+      unread_count: 2,
+    });
+
+    // Selection must NOT jump to msg-b while recording is locked
+    assert.equal(store.activeMessage?.id, 'msg-a');
+
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 1);
+    assert.match(replyCalls[0].url, /\/messages\/msg-a\/reply$/);
+    assert.equal(replyCalls[0].body.text, 'Yes, deploy it now');
+    assert.equal(dispatchCalls.length, 0);
+
+    ptt.destroy();
+    store.destroy();
+  });
+
+  it('prevents the 22:26 notify-auto-dismiss + older-sticky hijack (active speaker)', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    store.activeSpeakerDeviceId = store.deviceId; // this client is the active speaker
+
+    const claudeSession = makeSession('claude-main-ws', { title: 'Claude Main' });
+    const agySession = makeSession('agy-scratch-8d03', { title: 'Agy Scratch' });
+    store.sessions = [claudeSession, agySession];
+
+    // 22:26:05Z: earlier dispatch to agy-scratch-8d03 set 60s sticky lock
+    const stickySetAt = Date.parse('2026-12-18T22:26:05.011Z');
+    store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', stickySetAt);
+    // Keep sticky unexpired for test wall clock while preserving setAt < notify.created_at
+    store.stickyTarget = {
+      ...store.stickyTarget,
+      setAt: stickySetAt,
+      expiresAt: Date.now() + 60_000,
+    };
+
+    // 22:26:21Z: claude-main-ws sends a BRAND-NEW notify card (newer than sticky.setAt!)
+    const msgClaude = makeMessage({
+      id: 'msg-01MA5M6VMV898TA26FQ093FNMS',
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      session_title: 'Claude Main',
+      spoken_text: 'The Growth session confirmed you asked for the single bar.',
+      created_at: '2026-12-18T22:26:21.979Z',
+    });
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: msgClaude,
+      unread_count: 1,
+    });
+    assert.equal(store.activeMessage?.id, msgClaude.id);
+
+    mockHandlers.transcribe = () => ({
+      text: 'Yes, I asked for this replacement. The single bar is working fine now.',
+      inference_ms: 48,
+      duration_ms: 2100,
+      language: 'en',
+    });
+    let capturedMatchBody = null;
+    mockHandlers.matchDispatch = (body) => {
+      capturedMatchBody = body;
+      return {
+        matched: { session: claudeSession, score: 0.7, reason: 'active_notify' },
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      };
+    };
+    mockHandlers.sessions = () => store.sessions;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...msgClaude, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    // 22:26:26Z: Milan starts recording his reply to claude-main-ws
+    await ptt.startExternal();
+    assert.equal(ptt.lockedCapture?.replyMessage?.id, msgClaude.id);
+
+    // 22:26:33Z (mid-recording): agy-scratch-8d03 sends a new notify card
+    const msgAgy = makeMessage({
+      id: 'msg-01MA5M76ESS6PZBPEYGJNSVMPS',
+      mode: 'notify',
+      agent_peer: 'agy-scratch-8d03',
+      session_title: 'Agy Scratch',
+      spoken_text: 'Finished checking logs.',
+      created_at: '2026-12-18T22:26:33.049Z',
+    });
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: msgAgy,
+      unread_count: 2,
+    });
+
+    // claude-main-ws notify card MUST NOT have been auto-dismissed while locked!
+    assert.equal(store.getMessageById(msgClaude.id)?.status, 'waiting');
+    assert.equal(fetchLog.filter((c) => c.url.includes('/dismiss')).length, 0);
+
+    // 22:26:34Z: recording finishes
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    // Matcher received LOCKED claude-main-ws peer, NOT agy-scratch-8d03!
+    assert.equal(capturedMatchBody?.active_notify_peer, 'claude-main-ws');
+
+    // Reply went to claude-main-ws's message, NEVER dispatched to agy-scratch-8d03!
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 1);
+    assert.match(replyCalls[0].url, new RegExp(`/messages/${msgClaude.id}/reply$`));
+    assert.equal(dispatchCalls.length, 0);
+    assert.equal(store.getMessageById(msgAgy.id)?.status, 'waiting');
+
+    ptt.destroy();
+    store.destroy();
+  });
+
+  it('falls back cleanly to dispatch to locked peer if another device auto-dismissed locked notify mid-recording', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const claudeSession = makeSession('claude-main-ws', { title: 'Claude Main' });
+    const agySession = makeSession('agy-scratch-8d03', { title: 'Agy Scratch' });
+    store.sessions = [claudeSession, agySession];
+
+    const msgClaude = makeMessage({
+      id: 'msg-claude-remote-dismiss',
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      session_title: 'Claude Main',
+      created_at: '2026-12-18T22:26:21.979Z',
+    });
+    store.messages = [msgClaude];
+    store.selectedMessageId = msgClaude.id;
+
+    mockHandlers.transcribe = () => ({
+      text: 'Yes, I asked for this replacement.',
+      inference_ms: 40,
+      duration_ms: 1500,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = (body) => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: body.transcript,
+      explicit_address: false,
+    });
+    mockHandlers.sessions = () => store.sessions;
+
+    await ptt.startExternal();
+    assert.equal(ptt.lockedCapture?.replyMessage?.id, msgClaude.id);
+
+    // Another device received agy-scratch-8d03 notify and auto-dismissed msgClaude on the server
+    const msgAgy = makeMessage({
+      id: 'msg-agy-new',
+      mode: 'notify',
+      agent_peer: 'agy-scratch-8d03',
+      session_title: 'Agy Scratch',
+      created_at: '2026-12-18T22:26:33.049Z',
+    });
+    store.applyStreamEvent({ type: 'message_created', message: msgAgy, unread_count: 2 });
+    store.applyStreamEvent({
+      type: 'message_dismissed',
+      id: msgClaude.id,
+      unread_count: 1,
+    });
+    assert.equal(store.getMessageById(msgClaude.id)?.status, 'dismissed');
+
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    // Must dispatch cleanly to locked claude-main-ws peer, NEVER hijack to msgAgy / agy-scratch-8d03!
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 0);
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'claude-main-ws');
+    assert.equal(dispatchCalls[0].body.text, 'Yes, I asked for this replacement.');
+    assert.equal(store.getMessageById(msgAgy.id)?.status, 'waiting');
+
+    ptt.destroy();
+    store.destroy();
+  });
+
+  it('allows explicit fuzzy routing to override locked target even when Message B arrives mid-recording', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const sessionA = makeSession('session-a', { title: 'Session A' });
+    const sessionB = makeSession('session-b', { title: 'Session B' });
+    const sessionC = makeSession('session-c', { title: 'Session C' });
+    store.sessions = [sessionA, sessionB, sessionC];
+
+    const msgA = makeMessage({ id: 'msg-a', mode: 'ask', agent_peer: 'session-a' });
+    const msgB = makeMessage({
+      id: 'msg-b',
+      mode: 'notify',
+      agent_peer: 'session-b',
+      created_at: '2026-12-18T22:26:33.000Z',
+    });
+    store.messages = [msgA];
+    store.selectedMessageId = msgA.id;
+
+    mockHandlers.transcribe = () => ({
+      text: 'Session C, check the build',
+      inference_ms: 30,
+      duration_ms: 1100,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: { session: sessionC, score: 0.96, reason: 'explicit_address' },
+      candidates: [],
+      address_phrase: 'Session C',
+      cleaned_body: 'check the build',
+      explicit_address: true,
+    });
+    mockHandlers.sessions = () => store.sessions;
+
+    await ptt.startExternal();
+    store.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 2 });
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 0);
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'session-c');
+    assert.equal(dispatchCalls[0].body.text, 'check the build');
+
+    ptt.destroy();
+    store.destroy();
+  });
+
+  it('locks Hands-Free VAD target at speech onset before Message B arrives mid-utterance', async () => {
+    const store = new VoxLoopStore();
+    store.activeSpeakerDeviceId = store.deviceId;
+    store.updateSettings({ handsFreeSilenceMs: 2000, handsFreeSensitivity: 'medium' });
+
+    const claudeSession = makeSession('claude-main-ws', { title: 'Claude Main' });
+    const agySession = makeSession('agy-scratch-8d03', { title: 'Agy Scratch' });
+    store.sessions = [claudeSession, agySession];
+
+    // Earlier sticky lock for agy-scratch-8d03 at 22:26:05Z
+    const stickySetAt = Date.parse('2026-12-18T22:26:05.011Z');
+    store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', stickySetAt);
+    store.stickyTarget = {
+      ...store.stickyTarget,
+      setAt: stickySetAt,
+      expiresAt: Date.now() + 60_000,
+    };
+
+    // Newer notify from claude-main-ws at 22:26:21Z
+    const msgClaude = makeMessage({
+      id: 'msg-vad-claude',
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      session_title: 'Claude Main',
+      created_at: '2026-12-18T22:26:21.979Z',
+    });
+    store.applyStreamEvent({ type: 'message_created', message: msgClaude, unread_count: 1 });
+
+    mockHandlers.transcribe = () => ({
+      text: 'Yes, keep the single bar',
+      inference_ms: 33,
+      duration_ms: 1400,
+      language: 'en',
+    });
+    let capturedMatchBody = null;
+    mockHandlers.matchDispatch = (body) => {
+      capturedMatchBody = body;
+      return {
+        matched: null,
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      };
+    };
+    mockHandlers.sessions = () => store.sessions;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...msgClaude, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    const vad = new ContinuousVadEngine({
+      getSilenceMs: () => store.settings.handsFreeSilenceMs,
+      getSensitivity: () => store.settings.handsFreeSensitivity,
+      isAgentSpeaking: () => false,
+      onSpeechStart: () => {
+        store.beginHandsFreeSpeech();
+      },
+      onSpeechCancel: () => {
+        store.cancelHandsFreeSpeech();
+      },
+      onUtterance: (wavBlob) => {
+        store.enqueueHandsFreeUtterance(wavBlob);
+      },
+    });
+    trackCleanup(() => {
+      vad.destroy();
+      store.destroy();
+    });
+
+    await vad.start();
+    assert.equal(vad.phase, 'listening');
+
+    const processor = FakeAudioContext.lastProcessor;
+    assert.ok(processor?.onaudioprocess, 'expected ScriptProcessorNode onaudioprocess');
+
+    const speechFrame = makeSpeechFrame(1024, 16000, 0.25);
+    const silenceFrame = makeSilenceFrame(1024);
+
+    // 5 frames * 64ms = 320ms >= ONSET_MIN_MS (256ms) -> triggers onSpeechStart!
+    for (let i = 0; i < 5; i += 1) {
+      processor.onaudioprocess({ inputBuffer: { getChannelData: () => speechFrame } });
+    }
+    assert.equal(vad.phase, 'speaking');
+    assert.equal(store.handsFreeLockedCapture?.replyMessage?.id, msgClaude.id);
+
+    // Message B arrives from agy-scratch-8d03 BEFORE speech ends!
+    const msgAgy = makeMessage({
+      id: 'msg-vad-agy',
+      mode: 'notify',
+      agent_peer: 'agy-scratch-8d03',
+      session_title: 'Agy Scratch',
+      created_at: '2026-12-18T22:26:33.049Z',
+    });
+    store.applyStreamEvent({ type: 'message_created', message: msgAgy, unread_count: 2 });
+
+    // Locked notify card must stay waiting & selected
+    assert.equal(store.getMessageById(msgClaude.id)?.status, 'waiting');
+    assert.equal(store.activeMessage?.id, msgClaude.id);
+
+    // Feed silence frames until 2000ms silence triggers finalizeUtterance -> onUtterance
+    for (let i = 0; i < 34; i += 1) {
+      processor.onaudioprocess({ inputBuffer: { getChannelData: () => silenceFrame } });
+    }
+
+    await waitUntil(() => store.lastHandsFreeSent !== null);
+
+    assert.equal(capturedMatchBody?.active_notify_peer, 'claude-main-ws');
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 1);
+    assert.match(replyCalls[0].url, /\/messages\/msg-vad-claude\/reply$/);
+    assert.equal(replyCalls[0].body.text, 'Yes, keep the single bar');
+    assert.equal(dispatchCalls.length, 0);
+
+    vad.destroy();
+    store.destroy();
+  });
+
+  it('keeps preview locked to Message A when Message B arrives, and cancels cleanly if Message A is answered elsewhere', async () => {
+    // Part A: Message B arrives during preview -> does NOT cancel and still sends to Message A
+    {
+      const { store, ptt } = wireStoreAndPtt(5);
+      const msgA = makeMessage({ id: 'msg-prev-a', mode: 'ask', agent_peer: 'session-a' });
+      const msgB = makeMessage({
+        id: 'msg-prev-b',
+        mode: 'ask',
+        agent_peer: 'session-b',
+        created_at: '2026-12-18T22:26:35.000Z',
+      });
+      store.messages = [msgA];
+      store.selectedMessageId = msgA.id;
+      store.sessions = [makeSession('session-a'), makeSession('session-b')];
+
+      mockHandlers.transcribe = () => ({
+        text: 'Ship it',
+        inference_ms: 25,
+        duration_ms: 700,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = () => ({
+        matched: null,
+        candidates: [],
+        cleaned_body: 'Ship it',
+        explicit_address: false,
+      });
+      mockHandlers.sessions = () => store.sessions;
+
+      await ptt.startExternal();
+      ptt.stopExternal();
+      await waitUntil(() => ptt.phase === 'preview');
+      assert.equal(ptt.previewMode, 'reply');
+      assert.equal(ptt.lockedCapture?.replyMessage?.id, 'msg-prev-a');
+
+      // Message B arrives AND user clicks Message B during preview countdown
+      store.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 2 });
+      store.selectMessage('msg-prev-b');
+      assert.equal(store.activeMessage?.id, 'msg-prev-b');
+
+      // Stale-preview guard checks locked message, so it remains committable!
+      assert.equal(store.canCommitLockedReply(ptt.lockedCapture?.replyMessage), true);
+
+      await ptt.commitPreview();
+      assert.equal(ptt.phase, 'idle');
+
+      const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+      assert.equal(replyCalls.length, 1);
+      assert.match(replyCalls[0].url, /\/messages\/msg-prev-a\/reply$/);
+
+      ptt.destroy();
+      store.destroy();
+    }
+
+    // Part B: Message A is answered on Android during preview -> cancels cleanly, never sends to Message B
+    {
+      installMockFetch();
+      const { store, ptt } = wireStoreAndPtt(5);
+      const msgA = makeMessage({ id: 'msg-prev-a2', mode: 'ask', agent_peer: 'session-a' });
+      const msgB = makeMessage({
+        id: 'msg-prev-b2',
+        mode: 'ask',
+        agent_peer: 'session-b',
+        created_at: '2026-12-18T22:26:35.000Z',
+      });
+      store.messages = [msgA];
+      store.selectedMessageId = msgA.id;
+      store.sessions = [makeSession('session-a'), makeSession('session-b')];
+
+      mockHandlers.transcribe = () => ({
+        text: 'Ship it',
+        inference_ms: 25,
+        duration_ms: 700,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = () => ({
+        matched: null,
+        candidates: [],
+        cleaned_body: 'Ship it',
+        explicit_address: false,
+      });
+      mockHandlers.sessions = () => store.sessions;
+
+      await ptt.startExternal();
+      ptt.stopExternal();
+      await waitUntil(() => ptt.phase === 'preview');
+
+      // Message B arrives, and Message A is answered on Android
+      store.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 2 });
+      store.applyStreamEvent({
+        type: 'message_replied',
+        message: { ...msgA, status: 'replied', reply_text: 'Answered on Android' },
+        unread_count: 1,
+      });
+
+      // Stale-preview guard sees locked message A is no longer committable
+      assert.equal(store.canCommitLockedReply(ptt.lockedCapture?.replyMessage), false);
+
+      // Even if commitPreview() races before the reactive effect runs, commitPreview cancels cleanly!
+      await ptt.commitPreview();
+      assert.equal(ptt.phase, 'idle');
+      assert.equal(fetchLog.filter((c) => c.url.includes('/reply')).length, 0);
+      assert.equal(fetchLog.filter((c) => c.url.endsWith('/dispatch/send')).length, 0);
+
+      ptt.destroy();
+      store.destroy();
+    }
+  });
+
+  it('enforces sticky lock timestamp invariant: newer notify wins, older stale notify yields to sticky lock', async () => {
+    const stickySetAt = Date.parse('2026-12-18T22:26:05.000Z');
+    const sticky = {
+      peer: 'agy-scratch-8d03',
+      source: 'voxloop',
+      label: 'Agy Scratch',
+      setAt: stickySetAt,
+      expiresAt: stickySetAt + 60_000,
+    };
+
+    const newerNotify = makeMessage({
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      created_at: '2026-12-18T22:26:21.000Z',
+    });
+    const olderNotify = makeMessage({
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      created_at: '2026-12-18T22:25:50.000Z',
+    });
+
+    assert.equal(shouldStickyOverrideNotify(sticky, newerNotify), false);
+    assert.equal(shouldStickyOverrideNotify(sticky, olderNotify), true);
+
+    // End-to-end check: older stale notify yields to active 60s sticky target
+    const { store, ptt } = wireStoreAndPtt(0);
+    const claudeSession = makeSession('claude-main-ws');
+    const agySession = makeSession('agy-scratch-8d03');
+    store.sessions = [claudeSession, agySession];
+    store.messages = [olderNotify];
+    store.selectedMessageId = olderNotify.id;
+    store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', stickySetAt);
+    store.stickyTarget = { ...store.stickyTarget, setAt: stickySetAt, expiresAt: Date.now() + 60_000 };
+
+    mockHandlers.transcribe = () => ({
+      text: 'Also check the other test',
+      inference_ms: 22,
+      duration_ms: 800,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'Also check the other test',
+      explicit_address: false,
+    });
+    mockHandlers.sessions = () => store.sessions;
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'agy-scratch-8d03');
+
+    ptt.destroy();
+    store.destroy();
+  });
+
+  it('keeps dispatch/sticky target locked when a new notify arrives mid-recording', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const sessionA = makeSession('session-a', { title: 'Session A' });
+    const sessionB = makeSession('session-b', { title: 'Session B' });
+    store.sessions = [sessionA, sessionB];
+    store.messages = []; // dispatch mode (no waiting card)
+    store.setStickyTarget('session-a', 'voxloop', 'Session A');
+
+    mockHandlers.transcribe = () => ({
+      text: 'Check the logs',
+      inference_ms: 28,
+      duration_ms: 900,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'Check the logs',
+      explicit_address: false,
+    });
+    mockHandlers.sessions = () => store.sessions;
+
+    await ptt.startExternal();
+    assert.equal(ptt.lockedCapture?.composerMode, 'dispatch');
+    assert.equal(ptt.lockedCapture?.stickyTarget?.peer, 'session-a');
+
+    // Session B sends a waiting notify mid-recording
+    const msgB = makeMessage({
+      id: 'msg-b-mid-dispatch',
+      mode: 'notify',
+      agent_peer: 'session-b',
+      created_at: new Date().toISOString(),
+    });
+    store.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 1 });
+
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 0);
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'session-a');
+    assert.equal(dispatchCalls[0].body.text, 'Check the logs');
+
+    ptt.destroy();
+    store.destroy();
+  });
+
+  it('locks click-to-record mic toggle target at pointerdown before Message B arrives', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const msgA = makeMessage({
+      id: 'msg-click-a',
+      mode: 'ask',
+      agent_peer: 'session-a',
+      session_title: 'Session A',
+    });
+    const msgB = makeMessage({
+      id: 'msg-click-b',
+      mode: 'notify',
+      agent_peer: 'session-b',
+      session_title: 'Session B',
+      created_at: '2026-12-18T22:26:35.000Z',
+    });
+    store.messages = [msgA];
+    store.selectedMessageId = msgA.id;
+    store.sessions = [makeSession('session-a'), makeSession('session-b')];
+
+    mockHandlers.transcribe = () => ({
+      text: 'Looks good to me',
+      inference_ms: 20,
+      duration_ms: 850,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'Looks good to me',
+      explicit_address: false,
+    });
+    mockHandlers.sessions = () => store.sessions;
+
+    const fakePointerEvent = { button: 0, pointerType: 'mouse', pointerId: 1, currentTarget: null };
+    await ptt.onPointerDown(fakePointerEvent);
+    ptt.onPointerUp(); // quick tap enters toggle-locked recording
+    assert.equal(ptt.phase, 'recording');
+    assert.equal(ptt.toggleLocked, true);
+    assert.equal(ptt.lockedCapture?.replyMessage?.id, 'msg-click-a');
+
+    // Message B arrives mid-recording
+    store.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 2 });
+
+    // Second tap stops recording
+    await ptt.onPointerDown(fakePointerEvent);
+    await waitUntil(() => ptt.phase === 'idle');
+
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    assert.equal(replyCalls.length, 1);
+    assert.match(replyCalls[0].url, /\/messages\/msg-click-a\/reply$/);
+    assert.equal(fetchLog.filter((c) => c.url.endsWith('/dispatch/send')).length, 0);
+  });
+
+  it('hands-free VAD falls back to locked peer dispatch on remote notify dismiss and honors explicit override', async () => {
+    // Part A: remote auto-dismiss of locked notify mid-utterance dispatches to locked peer
+    {
+      const store = new VoxLoopStore();
+      store.updateSettings({ handsFreeSilenceMs: 2000, handsFreeSensitivity: 'medium' });
+      const claudeSession = makeSession('claude-main-ws', { title: 'Claude Main' });
+      const agySession = makeSession('agy-scratch-8d03', { title: 'Agy Scratch' });
+      store.sessions = [claudeSession, agySession];
+
+      const msgClaude = makeMessage({
+        id: 'msg-vad-remote-claude',
+        mode: 'notify',
+        agent_peer: 'claude-main-ws',
+        session_title: 'Claude Main',
+        created_at: '2026-12-18T22:26:21.979Z',
+      });
+      store.messages = [msgClaude];
+      store.selectedMessageId = msgClaude.id;
+
+      mockHandlers.transcribe = () => ({
+        text: 'Confirmed, looks great',
+        inference_ms: 25,
+        duration_ms: 1000,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = () => ({
+        matched: null,
+        candidates: [],
+        cleaned_body: 'Confirmed, looks great',
+        explicit_address: false,
+      });
+      mockHandlers.sessions = () => store.sessions;
+
+      const vad = new ContinuousVadEngine({
+        getSilenceMs: () => store.settings.handsFreeSilenceMs,
+        getSensitivity: () => store.settings.handsFreeSensitivity,
+        isAgentSpeaking: () => false,
+        onSpeechStart: () => store.beginHandsFreeSpeech(),
+        onSpeechCancel: () => store.cancelHandsFreeSpeech(),
+        onUtterance: (wavBlob) => store.enqueueHandsFreeUtterance(wavBlob),
+      });
+      trackCleanup(() => {
+        vad.destroy();
+        store.destroy();
+      });
+
+      await vad.start();
+      const processor = FakeAudioContext.lastProcessor;
+      const speechFrame = makeSpeechFrame(1024, 16000, 0.25);
+      const silenceFrame = makeSilenceFrame(1024);
+
+      for (let i = 0; i < 5; i += 1) {
+        processor.onaudioprocess({ inputBuffer: { getChannelData: () => speechFrame } });
+      }
+      assert.equal(vad.phase, 'speaking');
+
+      // Message B arrives and another device dismisses msgClaude remotely
+      const msgAgy = makeMessage({
+        id: 'msg-vad-remote-agy',
+        mode: 'notify',
+        agent_peer: 'agy-scratch-8d03',
+        created_at: '2026-12-18T22:26:33.049Z',
+      });
+      store.applyStreamEvent({ type: 'message_created', message: msgAgy, unread_count: 2 });
+      store.applyStreamEvent({ type: 'message_dismissed', id: msgClaude.id, unread_count: 1 });
+
+      for (let i = 0; i < 34; i += 1) {
+        processor.onaudioprocess({ inputBuffer: { getChannelData: () => silenceFrame } });
+      }
+      await waitUntil(() => store.lastHandsFreeSent !== null);
+
+      const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+      assert.equal(fetchLog.filter((c) => c.url.includes('/reply')).length, 0);
+      assert.equal(dispatchCalls.length, 1);
+      assert.equal(dispatchCalls[0].body.peer, 'claude-main-ws');
+    }
+
+    // Part B: explicit address during Hands-Free VAD still overrides locked target
+    {
+      installMockFetch();
+      const store = new VoxLoopStore();
+      store.updateSettings({ handsFreeSilenceMs: 2000, handsFreeSensitivity: 'medium' });
+      const sessionA = makeSession('session-a');
+      const sessionC = makeSession('session-c', { title: 'Session C' });
+      store.sessions = [sessionA, sessionC];
+      const msgA = makeMessage({ id: 'msg-vad-exp-a', mode: 'ask', agent_peer: 'session-a' });
+      store.messages = [msgA];
+      store.selectedMessageId = msgA.id;
+
+      mockHandlers.transcribe = () => ({
+        text: 'Session C, check the build',
+        inference_ms: 25,
+        duration_ms: 1000,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = () => ({
+        matched: { session: sessionC, score: 0.95, reason: 'explicit_address' },
+        candidates: [],
+        address_phrase: 'Session C',
+        cleaned_body: 'check the build',
+        explicit_address: true,
+      });
+      mockHandlers.sessions = () => store.sessions;
+
+      const vad = new ContinuousVadEngine({
+        getSilenceMs: () => store.settings.handsFreeSilenceMs,
+        getSensitivity: () => store.settings.handsFreeSensitivity,
+        isAgentSpeaking: () => false,
+        onSpeechStart: () => store.beginHandsFreeSpeech(),
+        onSpeechCancel: () => store.cancelHandsFreeSpeech(),
+        onUtterance: (wavBlob) => store.enqueueHandsFreeUtterance(wavBlob),
+      });
+      trackCleanup(() => {
+        vad.destroy();
+        store.destroy();
+      });
+
+      await vad.start();
+      const processor = FakeAudioContext.lastProcessor;
+      const speechFrame = makeSpeechFrame(1024, 16000, 0.25);
+      const silenceFrame = makeSilenceFrame(1024);
+
+      for (let i = 0; i < 5; i += 1) {
+        processor.onaudioprocess({ inputBuffer: { getChannelData: () => speechFrame } });
+      }
+      for (let i = 0; i < 34; i += 1) {
+        processor.onaudioprocess({ inputBuffer: { getChannelData: () => silenceFrame } });
+      }
+      await waitUntil(() => store.lastHandsFreeSent !== null);
+
+      const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+      assert.equal(dispatchCalls.length, 1);
+      assert.equal(dispatchCalls[0].body.peer, 'session-c');
+      assert.equal(dispatchCalls[0].body.text, 'check the build');
+    }
+  });
+});

@@ -7,6 +7,8 @@ description: Ask the user short spoken questions and send concise voice notifica
 
 Use `voxloop` to reach the user by voice on their desktop tray or phone PWA and receive a fast spoken, quick-choice, or text reply.
 
+> **Always stay listening (mandatory for top-level sessions):** Once a top-level interactive session uses VoxLoop, **keep `voxloop listen --timeout 12h --json` armed continuously in the background for the entire lifetime of the session.** Never drop your listener after finishing a task, replying to a card, or going idle. Whenever `voxloop listen` exits — whether on an incoming dispatch (`exit 0`), a 12-hour timeout (`exit 4`), or a transient network error — **re-arm it immediately in the background** so user voice commands and follow-up replies to `voxloop notify` cards never sit queued unread. Skip `voxloop listen` only in subagents.
+
 ## When to Use What
 
 - **`voxloop ask --wait`**: Quick binary or multiple-choice decisions, deploy approvals, or blockers where a short spoken question unblocks your work (e.g. "Staging tests passed. Should I deploy to production now or hold?").
@@ -62,17 +64,21 @@ When asking a question while remaining responsive in chat:
 
 ## Receiving Human-Initiated Voice Instructions (`voxloop listen`)
 
-Any agent session on any host can receive outbound voice commands dispatched by the user (for example, the user speaks *"VoxLoop, add a retry button"* or *"Send this to the billing session: check webhook retries"*), as well as follow-up voice replies sent on any `voxloop notify` card:
+Any agent session on any host can receive outbound voice commands dispatched by the user (for example, the user speaks *"VoxLoop, add a retry button"* or *"Send this to the billing session: check webhook retries"*), as well as follow-up voice replies sent on any `voxloop notify` card. **Replies to `voxloop notify` cards and direct voice dispatches are only delivered while `voxloop listen` is armed — leaving it unarmed causes replies to sit queued for hours.**
 
-1. **Arm on session start (top-level interactive sessions):** Launch a standalone listener as a **background task** at the start of the session (do not poll in a loop; skip in subagents):
+1. **Arm on session start and keep armed continuously (top-level interactive sessions):** Launch a standalone listener as a **background task** (never poll in a loop; skip in subagents):
    ```bash
    voxloop listen --timeout 12h --json
    ```
+   - **Antigravity:** run in background with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 43200`.
+   - **Claude Code:** run via `Bash` with `run_in_background: true`.
    - `voxloop listen` registers your auto-detected identity (`peer`, `harness`, `host`, `project`, `session_title`) with the VoxLoop server and long-polls until a voice dispatch arrives or the timeout elapses.
-   - Exit `0`: stdout contains JSON `{ "peer", "dispatches": [{ "id", "peer", "text", "from_device", "created_at" }], "timed_out": false }` (or plain text lines without `--json`).
-   - Exit `4`: timed out with no dispatches — re-arm if the session is still active.
-2. **Immediately re-arm AND speak first:** Whenever a dispatch arrives:
+   - **Exit `0`:** stdout contains JSON `{ "peer", "dispatches": [{ "id", "peer", "text", "from_device", "created_at" }], "timed_out": false }` (or plain text lines without `--json`). **Re-arm immediately** before doing anything else.
+   - **Exit `4`:** 12-hour timeout elapsed with no dispatches — **re-arm immediately** so the session stays reachable.
+   - **Non-zero error:** inspect briefly (e.g., server restart or transient disconnect) and **re-arm** once the server is reachable.
+2. **Immediately re-arm AND speak first on every wake:** Whenever a dispatch arrives:
    - **Fire `voxloop notify` and re-arm `voxloop listen --timeout 12h --json` as your very first tool calls** — before writing any detailed chat text or starting multi-step work — so TTS synthesis begins immediately and follow-up voice messages are never missed. Keep the confirmation brief and natural (e.g., *"Got it, looking into that now."*, *"On it, updating the config."*, or *"Sounds good, starting the build."*).
+   - **Never end a turn without a live `voxloop listen` task** if your previous listener exited. Do not assume `voxloop ask --wait` replaces `voxloop listen` — keep `voxloop listen` armed alongside normal work.
    - **Update by voice first on completion or blockers:** Fire a concise `voxloop notify` (or `voxloop ask --wait`) first, then write the detailed findings in chat.
 3. Inspect all currently routable sessions (standalone `voxloop` listeners plus any optional local `agent-bus` peers on the server host):
    ```bash

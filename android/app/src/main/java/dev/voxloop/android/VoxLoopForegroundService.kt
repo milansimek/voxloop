@@ -75,6 +75,8 @@ class VoxLoopForegroundService : Service() {
 
     private val openUrlDeduper = RecentUrlDeduper()
     private val waitingMessages = ConcurrentHashMap<String, TrackedWaitingMessage>()
+    private val pendingPopoverLock = Any()
+    private val pendingPopoverMessages = LinkedHashMap<String, BubblePopoverMessage>()
     private val stickyRouter = StickyConversationRouter(STICKY_TARGET_TTL_MS)
     private val alertNotificationId = AtomicInteger(2000)
 
@@ -202,16 +204,25 @@ class VoxLoopForegroundService : Service() {
                 vadRecorder.setTtsPlaying(playing)
                 VoxLoopStateBus.update { it.copy(isPlayingTts = playing) }
                 if (playing && messageId != null) {
-                    mainHandler.post { floatingBubble?.onMessagePlaybackStarted(messageId) }
+                    val pendingPopover = takePendingPopover(messageId)
+                    mainHandler.post {
+                        val bubble = floatingBubble ?: return@post
+                        if (pendingPopover != null &&
+                            prefs.floatingBubbleEnabled &&
+                            prefs.bubbleReplyPopoverEnabled
+                        ) {
+                            bubble.showReplyPopover(pendingPopover, expectAudio = true)
+                        }
+                        bubble.onMessagePlaybackStarted(messageId)
+                    }
                 } else if (!playing && ::externalMediaDetector.isInitialized) {
                     externalMediaDetector.refresh()
                 }
                 maybeUpdateNotification()
             },
-            onMessageFinished = { messageId, cancelled ->
-                if (!cancelled) {
-                    mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId) }
-                }
+            onMessageFinished = { messageId, _ ->
+                removePendingPopover(messageId)
+                mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId) }
             },
         )
 
@@ -320,7 +331,12 @@ class VoxLoopForegroundService : Service() {
         syncExternalMediaGate()
         syncFloatingBubble()
         if (!prefs.autoPlayAudio) {
+            val hadQueuedAudio = ttsPlayer.hasActiveOrQueuedItems()
+            clearPendingPopovers()
             ttsPlayer.clearAll()
+            if (hadQueuedAudio) {
+                mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId = null) }
+            }
         }
         if (intent?.action == ACTION_RECONFIGURE || activeEventSource == null) {
             reconnectAttempt = 0
@@ -364,6 +380,7 @@ class VoxLoopForegroundService : Service() {
     override fun onDestroy() {
         serviceDestroyed = true
         removeAllTempBalOverlays()
+        clearPendingPopovers()
         hideFloatingBubbleImmediate()
         manualRecordingRequested.set(false)
         clearPendingRecordingAttachments()
@@ -1196,6 +1213,7 @@ class VoxLoopForegroundService : Service() {
                 val msgId = if (msgObj != null) optNonNullString(msgObj, "id") else ""
                 if (msgId.isNotEmpty()) {
                     waitingMessages.remove(msgId)
+                    removePendingPopover(msgId)
                     ttsPlayer.cancelMessage(msgId)
                     mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
                 }
@@ -1206,6 +1224,7 @@ class VoxLoopForegroundService : Service() {
                 val msgId = optNonNullString(json, "id")
                 if (msgId.isNotEmpty()) {
                     waitingMessages.remove(msgId)
+                    removePendingPopover(msgId)
                     ttsPlayer.cancelMessage(msgId)
                     mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
                 }
@@ -1220,6 +1239,7 @@ class VoxLoopForegroundService : Service() {
                     it.copy(isActiveSpeaker = isActive)
                 }
                 if (!isActive) {
+                    clearPendingPopovers()
                     ttsPlayer.clearAll()
                     mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
                 }
@@ -1266,6 +1286,7 @@ class VoxLoopForegroundService : Service() {
             )
         }
         if (!isActive) {
+            clearPendingPopovers()
             ttsPlayer.clearAll()
             mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
             if (ActiveSpeakerPolicy.shouldAutoClaimOnEmptySnapshot(prefs.autoPlayAudio, activeSpeakerId)) {
@@ -1335,8 +1356,14 @@ class VoxLoopForegroundService : Service() {
                     links = links,
                     pausedForMedia = pausedForMedia,
                 )
-                mainHandler.post {
-                    floatingBubble?.showReplyPopover(popoverMsg, expectAudio = shouldPlay)
+                val deferUntilPlayback = shouldPlay &&
+                    (ttsPlayer.hasActiveOrQueuedItems() || manualRecordingRequested.get())
+                if (deferUntilPlayback) {
+                    rememberPendingPopover(popoverMsg)
+                } else {
+                    mainHandler.post {
+                        floatingBubble?.showReplyPopover(popoverMsg, expectAudio = shouldPlay)
+                    }
                 }
             }
         }
@@ -1866,6 +1893,7 @@ class VoxLoopForegroundService : Service() {
                     attachmentIds = attachmentIds,
                 )
                 waitingMessages.remove(decision.message.id)
+                removePendingPopover(decision.message.id)
                 ttsPlayer.cancelMessage(decision.message.id)
                 mainHandler.post { floatingBubble?.dismissReplyPopover(decision.message.id) }
                 updateStickyTarget(
@@ -2055,6 +2083,35 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
+    private fun rememberPendingPopover(message: BubblePopoverMessage) {
+        synchronized(pendingPopoverLock) {
+            pendingPopoverMessages.remove(message.messageId)
+            pendingPopoverMessages[message.messageId] = message
+            while (pendingPopoverMessages.size > MAX_PENDING_POPOVER_MESSAGES) {
+                val oldestKey = pendingPopoverMessages.entries.iterator().next().key
+                pendingPopoverMessages.remove(oldestKey)
+            }
+        }
+    }
+
+    private fun takePendingPopover(messageId: String): BubblePopoverMessage? {
+        return synchronized(pendingPopoverLock) {
+            pendingPopoverMessages.remove(messageId)
+        }
+    }
+
+    private fun removePendingPopover(messageId: String) {
+        synchronized(pendingPopoverLock) {
+            pendingPopoverMessages.remove(messageId)
+        }
+    }
+
+    private fun clearPendingPopovers() {
+        synchronized(pendingPopoverLock) {
+            pendingPopoverMessages.clear()
+        }
+    }
+
     private fun parseIsoMillis(iso: String): Long {
         if (iso.isBlank()) return System.currentTimeMillis()
         return try {
@@ -2074,6 +2131,7 @@ class VoxLoopForegroundService : Service() {
         private const val BAL_OVERLAY_LAUNCH_DELAY_MS = 40L
         private const val BAL_OVERLAY_CLEANUP_DELAY_MS = 500L
         private const val ATTACHMENT_UPLOAD_WAIT_MS = 45_000L
+        private const val MAX_PENDING_POPOVER_MESSAGES = 32
         private val VAD_RECOVERY_BACKOFF_MS = longArrayOf(1_500L, 3_000L, 5_000L, 10_000L)
         private const val DEFAULT_DISPATCH_SOURCE = "voxloop"
         const val STICKY_TARGET_TTL_MS = StickyConversationRouter.STICKY_TARGET_TTL_MS

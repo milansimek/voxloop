@@ -96,6 +96,8 @@ class TtsAudioPlayer(
         },
     )
 
+    fun hasActiveOrQueuedItems(): Boolean = playbackQueue.hasActiveOrQueuedItems()
+
     fun setUserSpeaking(speaking: Boolean) {
         playbackQueue.setUserSpeaking(speaking)
     }

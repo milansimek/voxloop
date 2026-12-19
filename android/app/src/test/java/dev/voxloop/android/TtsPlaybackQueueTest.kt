@@ -638,6 +638,91 @@ class TtsPlaybackQueueTest {
         }
     }
 
+    @Test
+    fun firesOnItemFinishedWhenCanPlayItemReturnsFalse() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val played = Collections.synchronizedList(mutableListOf<String>())
+            val finished = CompletableDeferred<Pair<String, Boolean>>()
+
+            val queue = TtsPlaybackQueue(
+                scope = scope,
+                breathDelayMs = 0L,
+                canPlayItem = { false },
+                onItemFinished = { id, cancelled ->
+                    if (!finished.isCompleted) {
+                        finished.complete(id to cancelled)
+                    }
+                },
+                playClip = { url, _, awaitGateOpen ->
+                    awaitGateOpen()
+                    played.add(url)
+                },
+            )
+
+            queue.enqueueMessage("m1", introAudioUrl = null, bodyAudioUrl = "/audio/m1.ogg")
+
+            val result = withTimeout(2_000L) { finished.await() }
+            assertEquals("m1" to false, result)
+            assertTrue("Clip must not play when canPlayItem is false", played.isEmpty())
+            queue.release()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun firesOnItemFinishedForCancelledQueuedItemAndTracksBusyState() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val played = Collections.synchronizedList(mutableListOf<String>())
+            val finished = Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
+            val bothFinished = CompletableDeferred<Unit>()
+            val m2Started = CompletableDeferred<Unit>()
+            val allowM2Finish = CompletableDeferred<Unit>()
+
+            val queue = TtsPlaybackQueue(
+                scope = scope,
+                breathDelayMs = 0L,
+                onItemFinished = { id, cancelled ->
+                    finished.add(id to cancelled)
+                    if (finished.size == 2) bothFinished.complete(Unit)
+                },
+                playClip = { url, _, awaitGateOpen ->
+                    awaitGateOpen()
+                    played.add(url)
+                    if (url == "/audio/m2.ogg") {
+                        m2Started.complete(Unit)
+                        allowM2Finish.await()
+                    }
+                },
+            )
+
+            assertFalse(queue.hasActiveOrQueuedItems())
+            queue.setUserSpeaking(true)
+            queue.enqueueMessage("m1", introAudioUrl = null, bodyAudioUrl = "/audio/m1.ogg")
+            queue.enqueueMessage("m2", introAudioUrl = null, bodyAudioUrl = "/audio/m2.ogg")
+            assertTrue(queue.hasActiveOrQueuedItems())
+
+            queue.cancelMessage("m1")
+            queue.setUserSpeaking(false)
+
+            withTimeout(2_000L) { m2Started.await() }
+            assertTrue(queue.hasActiveOrQueuedItems())
+            allowM2Finish.complete(Unit)
+
+            withTimeout(2_000L) { bothFinished.await() }
+            // Give consumer finally block a moment to remove m2 from itemsById.
+            delay(30L)
+            assertFalse(queue.hasActiveOrQueuedItems())
+            assertEquals(listOf("/audio/m2.ogg"), played)
+            assertEquals(listOf("m1" to true, "m2" to false), finished)
+            queue.release()
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun silenceFrame(): ShortArray = ShortArray(VadStateMachine.FRAME_SAMPLES)
 
     private fun speechFrame(amplitude: Double = 0.25): ShortArray {

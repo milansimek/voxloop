@@ -37,7 +37,7 @@ object BubblePopoverLayout {
     const val RESERVED_HORIZONTAL_DP = 32f
     const val GAP_DP = 10f
     const val MAX_BODY_HEIGHT_DP = 220f
-    const val AUTO_DISMISS_MS = 10_000L
+    const val AUTO_DISMISS_MS = 2_000L
 
     fun computeMaxWidthPx(
         screenWidthPx: Int,
@@ -107,5 +107,182 @@ object BubblePopoverLayout {
             maxWidthPx = maxWidthPx,
             side = side,
         )
+    }
+}
+
+enum class PopoverTimerCommand {
+    NONE,
+    CANCEL,
+    SCHEDULE_AUTO_DISMISS,
+}
+
+data class PopoverLifecycleState(
+    val activeMessageId: String? = null,
+    val isSpeaking: Boolean = false,
+    val pausedForMedia: Boolean = false,
+    val audioFinished: Boolean = false,
+)
+
+data class PopoverTransition(
+    val state: PopoverLifecycleState,
+    val timer: PopoverTimerCommand,
+    val shouldDismissView: Boolean = false,
+    val visualsChanged: Boolean = false,
+)
+
+/**
+ * Pure Kotlin state machine for the floating speech balloon's visibility and 2-second
+ * post-audio auto-dismiss lifecycle. Handles show/finish race conditions cleanly and
+ * prevents indefinite pinning.
+ */
+class BubblePopoverLifecycleController(
+    private val maxRecentlyFinishedIds: Int = DEFAULT_MAX_RECENTLY_FINISHED_IDS,
+) {
+    private var state = PopoverLifecycleState()
+    private var speakingMessageId: String? = null
+    private val recentlyFinishedIds = LinkedHashSet<String>()
+
+    fun currentState(): PopoverLifecycleState = state
+
+    fun activeMessageId(): String? = state.activeMessageId
+
+    fun onShowPopover(
+        messageId: String,
+        expectAudio: Boolean,
+        pausedForMedia: Boolean,
+    ): PopoverTransition {
+        val alreadyFinished = !expectAudio || recentlyFinishedIds.contains(messageId)
+        val alreadySpeaking = !alreadyFinished && speakingMessageId == messageId
+        val nextState = PopoverLifecycleState(
+            activeMessageId = messageId,
+            isSpeaking = alreadySpeaking,
+            pausedForMedia = pausedForMedia && expectAudio && !alreadyFinished && !alreadySpeaking,
+            audioFinished = alreadyFinished,
+        )
+        state = nextState
+        val timer = if (alreadyFinished) {
+            PopoverTimerCommand.SCHEDULE_AUTO_DISMISS
+        } else {
+            PopoverTimerCommand.CANCEL
+        }
+        return PopoverTransition(
+            state = nextState,
+            timer = timer,
+            visualsChanged = true,
+        )
+    }
+
+    fun onPlaybackStarted(messageId: String?): PopoverTransition {
+        if (messageId != null) {
+            speakingMessageId = messageId
+            recentlyFinishedIds.remove(messageId)
+        }
+        val activeId = state.activeMessageId
+            ?: return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        if (messageId != null && activeId != messageId) {
+            return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        }
+        val nextState = state.copy(
+            isSpeaking = true,
+            audioFinished = false,
+            pausedForMedia = false,
+        )
+        state = nextState
+        return PopoverTransition(
+            state = nextState,
+            timer = PopoverTimerCommand.CANCEL,
+            visualsChanged = true,
+        )
+    }
+
+    fun onPlaybackFinished(messageId: String?): PopoverTransition {
+        if (messageId != null) {
+            recordFinished(messageId)
+            if (speakingMessageId == messageId) {
+                speakingMessageId = null
+            }
+        } else {
+            speakingMessageId = null
+        }
+        val activeId = state.activeMessageId
+            ?: return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        if (messageId != null && activeId != messageId) {
+            return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        }
+        val nextState = state.copy(
+            isSpeaking = false,
+            audioFinished = true,
+            pausedForMedia = false,
+        )
+        state = nextState
+        return PopoverTransition(
+            state = nextState,
+            timer = PopoverTimerCommand.SCHEDULE_AUTO_DISMISS,
+            visualsChanged = true,
+        )
+    }
+
+    fun onBodyClicked(): PopoverTransition {
+        // Never pin indefinitely or cancel the auto-dismiss countdown.
+        return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+    }
+
+    fun onLinkClicked(): PopoverTransition {
+        return onDismiss(messageId = null)
+    }
+
+    fun onMediaPausedChanged(pausedForMedia: Boolean): PopoverTransition {
+        if (state.activeMessageId == null || state.isSpeaking || state.audioFinished) {
+            return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        }
+        if (state.pausedForMedia == pausedForMedia) {
+            return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        }
+        val nextState = state.copy(pausedForMedia = pausedForMedia)
+        state = nextState
+        return PopoverTransition(
+            state = nextState,
+            timer = PopoverTimerCommand.NONE,
+            visualsChanged = true,
+        )
+    }
+
+    fun onDismiss(messageId: String? = null): PopoverTransition {
+        if (messageId != null && state.activeMessageId != messageId) {
+            return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        }
+        val hadActive = state.activeMessageId != null
+        state = PopoverLifecycleState()
+        return PopoverTransition(
+            state = state,
+            timer = PopoverTimerCommand.CANCEL,
+            shouldDismissView = hadActive,
+        )
+    }
+
+    fun onAutoDismissTimeout(): PopoverTransition {
+        if (state.activeMessageId == null || !state.audioFinished) {
+            return PopoverTransition(state = state, timer = PopoverTimerCommand.NONE)
+        }
+        state = PopoverLifecycleState()
+        return PopoverTransition(
+            state = state,
+            timer = PopoverTimerCommand.CANCEL,
+            shouldDismissView = true,
+        )
+    }
+
+    private fun recordFinished(messageId: String) {
+        recentlyFinishedIds.remove(messageId)
+        recentlyFinishedIds.add(messageId)
+        val cap = maxRecentlyFinishedIds.coerceAtLeast(1)
+        while (recentlyFinishedIds.size > cap) {
+            val oldest = recentlyFinishedIds.iterator().next()
+            recentlyFinishedIds.remove(oldest)
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_RECENTLY_FINISHED_IDS = 64
     }
 }

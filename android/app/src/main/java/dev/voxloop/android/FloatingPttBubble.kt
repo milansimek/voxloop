@@ -76,11 +76,7 @@ class FloatingPttBubble(
 
     private var popoverView: ReplyPopoverCardView? = null
     private var popoverParams: WindowManager.LayoutParams? = null
-    private var activePopoverMessage: BubblePopoverMessage? = null
-    private var popoverSpeaking: Boolean = false
-    private var popoverAudioFinished: Boolean = false
-    private var popoverPausedForMedia: Boolean = false
-    private var popoverPinnedByUser: Boolean = false
+    private val popoverController = BubblePopoverLifecycleController()
 
     private var cancelButtonView: CancelBubbleButtonView? = null
     private var cancelButtonParams: WindowManager.LayoutParams? = null
@@ -116,7 +112,7 @@ class FloatingPttBubble(
     private var dragStartRawY = 0f
 
     private val popoverAutoDismissRunnable = Runnable {
-        dismissReplyPopover(messageId = null)
+        applyPopoverTransition(popoverController.onAutoDismissTimeout())
     }
 
     val isAttached: Boolean
@@ -224,11 +220,11 @@ class FloatingPttBubble(
         if (message.spokenText.isBlank()) return
 
         mainHandler.removeCallbacks(popoverAutoDismissRunnable)
-        activePopoverMessage = message
-        popoverSpeaking = false
-        popoverAudioFinished = !expectAudio
-        popoverPausedForMedia = message.pausedForMedia && expectAudio
-        popoverPinnedByUser = false
+        val transition = popoverController.onShowPopover(
+            messageId = message.messageId,
+            expectAudio = expectAudio,
+            pausedForMedia = message.pausedForMedia,
+        )
 
         val bounds = currentScreenBounds()
         val maxWidthPx = computePopoverMaxWidthPx(bounds)
@@ -237,21 +233,19 @@ class FloatingPttBubble(
             context = context,
             onDismissClicked = { dismissReplyPopover(messageId = null) },
             onBodyClicked = {
-                popoverPinnedByUser = true
-                mainHandler.removeCallbacks(popoverAutoDismissRunnable)
+                applyPopoverTransition(popoverController.onBodyClicked())
             },
             onLinkClicked = { label, url ->
-                popoverPinnedByUser = true
-                mainHandler.removeCallbacks(popoverAutoDismissRunnable)
                 onOpenPopoverUrl(label, url)
+                applyPopoverTransition(popoverController.onLinkClicked())
             },
         )
         card.bind(
             message = message,
             maxWidthPx = maxWidthPx,
-            isSpeaking = popoverSpeaking,
-            pausedForMedia = popoverPausedForMedia,
-            audioFinished = popoverAudioFinished,
+            isSpeaking = transition.state.isSpeaking,
+            pausedForMedia = transition.state.pausedForMedia,
+            audioFinished = transition.state.audioFinished,
         )
 
         val (measuredW, measuredH) = measurePopover(card, maxWidthPx)
@@ -283,56 +277,41 @@ class FloatingPttBubble(
                 popoverParams = params
             } catch (err: SecurityException) {
                 Log.w(TAG, "Overlay permission revoked while showing reply popover", err)
-                activePopoverMessage = null
+                popoverController.onDismiss(messageId = null)
+                mainHandler.removeCallbacks(popoverAutoDismissRunnable)
                 return
             } catch (err: WindowManager.BadTokenException) {
                 Log.w(TAG, "WindowManager rejected reply popover overlay token", err)
-                activePopoverMessage = null
+                popoverController.onDismiss(messageId = null)
+                mainHandler.removeCallbacks(popoverAutoDismissRunnable)
                 return
             } catch (err: Exception) {
                 Log.w(TAG, "Failed to attach reply popover overlay", err)
-                activePopoverMessage = null
+                popoverController.onDismiss(messageId = null)
+                mainHandler.removeCallbacks(popoverAutoDismissRunnable)
                 return
             }
         }
 
         // Re-align once laid out in case line wrapping changed final height/width.
         card.post { updatePopoverPosition() }
-
-        if (!expectAudio) {
-            schedulePopoverAutoDismiss()
-        }
+        applyPopoverTimer(transition.timer)
     }
 
     fun onMessagePlaybackStarted(messageId: String?) {
-        val current = activePopoverMessage ?: return
-        if (messageId != null && current.messageId != messageId) return
-        mainHandler.removeCallbacks(popoverAutoDismissRunnable)
-        popoverSpeaking = true
-        popoverAudioFinished = false
-        popoverPausedForMedia = false
-        refreshPopoverVisuals()
+        applyPopoverTransition(popoverController.onPlaybackStarted(messageId))
     }
 
     fun onMessagePlaybackFinished(messageId: String?) {
-        val current = activePopoverMessage ?: return
-        if (messageId != null && current.messageId != messageId) return
-        popoverSpeaking = false
-        popoverAudioFinished = true
-        popoverPausedForMedia = false
-        refreshPopoverVisuals()
-        if (!popoverPinnedByUser) {
-            schedulePopoverAutoDismiss()
-        }
+        applyPopoverTransition(popoverController.onPlaybackFinished(messageId))
     }
 
     fun setMediaPausedIndicator(pausedForMedia: Boolean) {
-        if (activePopoverMessage == null) return
-        if (popoverSpeaking || popoverAudioFinished) return
-        if (popoverPausedForMedia == pausedForMedia) return
-        popoverPausedForMedia = pausedForMedia
-        refreshPopoverVisuals()
-        popoverView?.post { updatePopoverPosition() }
+        val transition = popoverController.onMediaPausedChanged(pausedForMedia)
+        applyPopoverTransition(transition)
+        if (transition.visualsChanged) {
+            popoverView?.post { updatePopoverPosition() }
+        }
     }
 
     fun onPopoverPreferenceChanged(enabled: Boolean) {
@@ -342,16 +321,33 @@ class FloatingPttBubble(
     }
 
     fun dismissReplyPopover(messageId: String? = null) {
-        if (messageId != null && activePopoverMessage?.messageId != messageId) {
+        val transition = popoverController.onDismiss(messageId)
+        applyPopoverTimer(transition.timer)
+        if (transition.shouldDismissView || (messageId == null && popoverView != null)) {
+            detachPopoverView()
+        }
+    }
+
+    private fun applyPopoverTransition(transition: PopoverTransition) {
+        applyPopoverTimer(transition.timer)
+        if (transition.shouldDismissView) {
+            detachPopoverView()
             return
         }
-        mainHandler.removeCallbacks(popoverAutoDismissRunnable)
-        activePopoverMessage = null
-        popoverSpeaking = false
-        popoverAudioFinished = false
-        popoverPausedForMedia = false
-        popoverPinnedByUser = false
+        if (transition.visualsChanged) {
+            refreshPopoverVisuals(transition.state)
+        }
+    }
 
+    private fun applyPopoverTimer(command: PopoverTimerCommand) {
+        when (command) {
+            PopoverTimerCommand.NONE -> Unit
+            PopoverTimerCommand.CANCEL -> mainHandler.removeCallbacks(popoverAutoDismissRunnable)
+            PopoverTimerCommand.SCHEDULE_AUTO_DISMISS -> schedulePopoverAutoDismiss()
+        }
+    }
+
+    private fun detachPopoverView() {
         val view = popoverView
         popoverView = null
         popoverParams = null
@@ -371,12 +367,12 @@ class FloatingPttBubble(
         mainHandler.postDelayed(popoverAutoDismissRunnable, BubblePopoverLayout.AUTO_DISMISS_MS)
     }
 
-    private fun refreshPopoverVisuals() {
+    private fun refreshPopoverVisuals(state: PopoverLifecycleState) {
         val card = popoverView ?: return
         card.updateStatus(
-            isSpeaking = popoverSpeaking,
-            pausedForMedia = popoverPausedForMedia,
-            audioFinished = popoverAudioFinished,
+            isSpeaking = state.isSpeaking,
+            pausedForMedia = state.pausedForMedia,
+            audioFinished = state.audioFinished,
         )
     }
 
@@ -1007,7 +1003,7 @@ class FloatingPttBubble(
             VoxLoopStateBus.state.collect { state ->
                 view.updateFromState(state)
                 if (state.manualRecording) {
-                    if (activePopoverMessage != null) {
+                    if (popoverController.activeMessageId() != null) {
                         dismissReplyPopover(messageId = null)
                     }
                     if (cancelButtonView == null || cameraButtonView == null) {

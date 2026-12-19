@@ -6779,6 +6779,250 @@ async fn remote_open_validates_schemes_routes_active_and_platform_and_emits_sse(
     assert!(!offline_resp.delivered_sse);
 }
 
+struct BufferedSseReader {
+    resp: reqwest::Response,
+    buf: String,
+}
+
+impl BufferedSseReader {
+    fn new(resp: reqwest::Response) -> Self {
+        Self {
+            resp,
+            buf: String::new(),
+        }
+    }
+
+    async fn try_next_named_event(
+        &mut self,
+        timeout: Duration,
+    ) -> Option<(Option<String>, StreamEvent)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(pos) = self.buf.find("\n\n") {
+                let block = self.buf[..pos].to_string();
+                self.buf.drain(..pos + 2);
+                let mut event_name: Option<String> = None;
+                let mut data_lines = Vec::new();
+                for line in block.lines() {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        event_name = Some(rest.trim().to_string());
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.trim_start());
+                    }
+                }
+                if !data_lines.is_empty() {
+                    let payload = data_lines.join("\n");
+                    if let Ok(evt) = serde_json::from_str::<StreamEvent>(&payload) {
+                        return Some((event_name, evt));
+                    }
+                }
+                continue;
+            }
+            let chunk = match tokio::time::timeout_at(deadline, self.resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) | Err(_) => return None,
+                Ok(Err(err)) => panic!("SSE read error: {err}"),
+            };
+            self.buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    async fn next_named_event(&mut self) -> (Option<String>, StreamEvent) {
+        self.try_next_named_event(Duration::from_secs(4))
+            .await
+            .expect("timed out waiting for SSE event")
+    }
+}
+
+#[tokio::test]
+async fn open_url_offline_queues_and_replays_once_on_sse_reconnect() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("open-queue-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer open-queue-secret";
+    let device_id = "linux-desk-reconnect";
+
+    // 1. Queue URLs while target device is offline (delivered_sse == false), including a retry of the first URL.
+    let first_resp: OpenUrlResponse = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/first".to_string(),
+            device: Some(device_id.to_string()),
+            label: Some("First".to_string()),
+            from_peer: Some("agent-1".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(first_resp.ok);
+    assert_eq!(first_resp.target_device, device_id);
+    assert!(!first_resp.delivered_sse);
+
+    let second_resp: OpenUrlResponse = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/second".to_string(),
+            device: Some(device_id.to_string()),
+            label: Some("Second".to_string()),
+            from_peer: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!second_resp.delivered_sse);
+
+    let retry_resp: OpenUrlResponse = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/first".to_string(),
+            device: Some(device_id.to_string()),
+            label: Some("First Retry".to_string()),
+            from_peer: Some("agent-2".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!retry_resp.delivered_sse);
+    assert_ne!(retry_resp.id, first_resp.id);
+
+    // 2. Connect SSE stream for that device: expect queue_snapshot followed immediately by queued open_url events.
+    let sse1_resp = client
+        .get(format!("{base}/stream?device_id={device_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse1_resp.status(), StatusCode::OK);
+    let mut sse1 = BufferedSseReader::new(sse1_resp);
+
+    let (_, snap1) = sse1.next_named_event().await;
+    assert!(
+        matches!(snap1, StreamEvent::QueueSnapshot { .. }),
+        "expected QueueSnapshot first, got: {snap1:?}"
+    );
+
+    let (ev1_name, ev1_payload) = sse1.next_named_event().await;
+    assert_eq!(ev1_name.as_deref(), Some("open_url"));
+    match ev1_payload {
+        StreamEvent::OpenUrl(open) => {
+            assert_eq!(open.id, second_resp.id);
+            assert_eq!(open.url, "https://example.com/second");
+            assert_eq!(open.label.as_deref(), Some("Second"));
+            assert_eq!(open.target_device, device_id);
+        }
+        other => panic!("expected queued OpenUrl event 1, got: {other:?}"),
+    }
+
+    let (ev2_name, ev2_payload) = sse1.next_named_event().await;
+    assert_eq!(ev2_name.as_deref(), Some("open_url"));
+    match ev2_payload {
+        StreamEvent::OpenUrl(open) => {
+            assert_eq!(open.id, retry_resp.id);
+            assert_eq!(open.url, "https://example.com/first");
+            assert_eq!(open.label.as_deref(), Some("First Retry"));
+            assert_eq!(open.from_peer.as_deref(), Some("agent-2"));
+            assert_eq!(open.target_device, device_id);
+        }
+        other => panic!("expected queued OpenUrl event 2, got: {other:?}"),
+    }
+
+    assert!(
+        sse1.try_next_named_event(Duration::from_millis(200))
+            .await
+            .is_none(),
+        "did not expect extra replayed events on first connect"
+    );
+
+    // 3. Disconnect and reconnect: already-drained queued URLs must NOT replay again.
+    drop(sse1);
+    let sse2_resp = client
+        .get(format!("{base}/stream?device_id={device_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse2_resp.status(), StatusCode::OK);
+    let mut sse2 = BufferedSseReader::new(sse2_resp);
+
+    let (_, snap2) = sse2.next_named_event().await;
+    assert!(matches!(snap2, StreamEvent::QueueSnapshot { .. }));
+    assert!(
+        sse2.try_next_named_event(Duration::from_millis(200))
+            .await
+            .is_none(),
+        "second reconnect must not replay previously drained open_url events"
+    );
+
+    // 4. Send an online open_url while sse2 is connected (delivered_sse == true).
+    let online_resp: OpenUrlResponse = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/online-live".to_string(),
+            device: Some(device_id.to_string()),
+            label: Some("Live".to_string()),
+            from_peer: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(online_resp.delivered_sse);
+
+    let (live_name, live_payload) = sse2.next_named_event().await;
+    assert_eq!(live_name.as_deref(), Some("open_url"));
+    match live_payload {
+        StreamEvent::OpenUrl(open) => {
+            assert_eq!(open.id, online_resp.id);
+            assert_eq!(open.url, "https://example.com/online-live");
+        }
+        other => panic!("expected live OpenUrl event, got: {other:?}"),
+    }
+
+    // 5. Reconnect again: online delivery must NOT be replayed.
+    drop(sse2);
+    let sse3_resp = client
+        .get(format!("{base}/stream?device_id={device_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse3_resp.status(), StatusCode::OK);
+    let mut sse3 = BufferedSseReader::new(sse3_resp);
+
+    let (_, snap3) = sse3.next_named_event().await;
+    assert!(matches!(snap3, StreamEvent::QueueSnapshot { .. }));
+    assert!(
+        sse3.try_next_named_event(Duration::from_millis(200))
+            .await
+            .is_none(),
+        "online delivery must not be replayed on later reconnect"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Speaker Verification ("Only My Voice") CRUD + Real CAM++ ONNX End-to-End
 // ---------------------------------------------------------------------------

@@ -2790,6 +2790,16 @@ struct StreamQuery {
     device_id: Option<String>,
 }
 
+fn format_sse_event(evt: &StreamEvent) -> Event {
+    let mut builder = Event::default();
+    if matches!(evt, StreamEvent::OpenUrl(_)) {
+        builder = builder.event("open_url");
+    }
+    builder
+        .json_data(evt)
+        .unwrap_or_else(|_| Event::default().data("{}"))
+}
+
 async fn stream_events(
     State(state): State<AppState>,
     Query(query): Query<StreamQuery>,
@@ -2802,26 +2812,33 @@ async fn stream_events(
         .and_then(|id| state.acquire_device_stream(id));
 
     let snapshot = build_queue_snapshot(&state)?;
+    let pending_open_urls = query
+        .device_id
+        .as_deref()
+        .map(|id| state.drain_pending_open_urls(id))
+        .unwrap_or_default();
+    let replayed_open_ids: HashSet<String> =
+        pending_open_urls.iter().map(|ev| ev.id.clone()).collect();
 
-    let initial = stream::once(async move {
-        let ev = Event::default()
-            .json_data(&snapshot)
-            .unwrap_or_else(|_| Event::default().data("{}"));
-        Ok::<Event, Infallible>(ev)
-    });
+    let mut initial_events = Vec::with_capacity(1 + pending_open_urls.len());
+    initial_events.push(Ok::<Event, Infallible>(format_sse_event(&snapshot)));
+    for open_ev in pending_open_urls {
+        initial_events.push(Ok::<Event, Infallible>(format_sse_event(
+            &StreamEvent::OpenUrl(open_ev),
+        )));
+    }
+    let initial = stream::iter(initial_events);
 
     let live = BroadcastStream::new(rx).filter_map(move |item| {
         let _keep_alive = &stream_guard;
         match item {
             Ok(evt) => {
-                let mut builder = Event::default();
-                if matches!(evt, StreamEvent::OpenUrl(_)) {
-                    builder = builder.event("open_url");
+                if let StreamEvent::OpenUrl(ref open_ev) = evt
+                    && replayed_open_ids.contains(&open_ev.id)
+                {
+                    return None;
                 }
-                let ev = builder
-                    .json_data(&evt)
-                    .unwrap_or_else(|_| Event::default().data("{}"));
-                Some(Ok::<Event, Infallible>(ev))
+                Some(Ok::<Event, Infallible>(format_sse_event(&evt)))
             }
             Err(_) => None,
         }
@@ -3632,7 +3649,6 @@ async fn open_url_route(
         .map(str::to_string);
 
     let target_device = resolve_open_target_device(&state, req.device.as_deref())?;
-    let delivered_sse = state.is_device_connected(&target_device);
 
     let event = OpenUrlEvent {
         id: new_open_url_id(),
@@ -3643,6 +3659,10 @@ async fn open_url_route(
         created_at: Utc::now(),
     };
 
+    let delivered_sse = state.is_device_connected(&target_device);
+    if !delivered_sse {
+        state.enqueue_pending_open_url(event.clone());
+    }
     state.broadcast(StreamEvent::OpenUrl(event.clone()));
 
     let push_sent = if !delivered_sse || is_mobile_or_pwa_device(&target_device) {

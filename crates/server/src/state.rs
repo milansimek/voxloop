@@ -10,11 +10,13 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::broadcast;
-use voxloop_core::{DeviceInfo, RoutableSession, StreamEvent};
+use voxloop_core::{DeviceInfo, OpenUrlEvent, RoutableSession, StreamEvent};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const DISPATCH_CHANNEL_CAPACITY: usize = 256;
 const AGENT_BUS_CACHE_TTL: Duration = Duration::from_secs(4);
+pub const PENDING_OPEN_URL_TTL_SECS: i64 = 120;
+pub const MAX_PENDING_OPEN_URLS_PER_DEVICE: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum StateInitError {
@@ -59,6 +61,7 @@ pub struct AppState {
     pub dispatch_tx: broadcast::Sender<String>,
     pub active_session_waiters: Arc<Mutex<HashMap<String, usize>>>,
     pub device_activity: Arc<RwLock<DeviceActivity>>,
+    pub pending_open_urls: Arc<Mutex<HashMap<String, Vec<OpenUrlEvent>>>>,
     pub agent_bus_cache: Arc<tokio::sync::Mutex<Option<(Instant, Vec<RoutableSession>)>>>,
     pub enable_agent_bus: bool,
     pub tts: Option<Arc<dyn TtsProvider>>,
@@ -115,6 +118,7 @@ impl AppState {
             dispatch_tx,
             active_session_waiters: Arc::new(Mutex::new(HashMap::new())),
             device_activity: Arc::new(RwLock::new(DeviceActivity::default())),
+            pending_open_urls: Arc::new(Mutex::new(HashMap::new())),
             agent_bus_cache: Arc::new(tokio::sync::Mutex::new(None)),
             enable_agent_bus: true,
             tts,
@@ -141,6 +145,7 @@ impl AppState {
             dispatch_tx,
             active_session_waiters: Arc::new(Mutex::new(HashMap::new())),
             device_activity: Arc::new(RwLock::new(DeviceActivity::default())),
+            pending_open_urls: Arc::new(Mutex::new(HashMap::new())),
             agent_bus_cache: Arc::new(tokio::sync::Mutex::new(None)),
             enable_agent_bus: true,
             tts,
@@ -338,5 +343,233 @@ impl AppState {
             .ok()
             .map(|guard| guard.device_last_seen.clone())
             .unwrap_or_default()
+    }
+
+    pub fn enqueue_pending_open_url(&self, event: OpenUrlEvent) {
+        self.enqueue_pending_open_url_at(event, Utc::now());
+    }
+
+    pub fn enqueue_pending_open_url_at(&self, event: OpenUrlEvent, now: DateTime<Utc>) {
+        let device_id = event.target_device.trim();
+        if device_id.is_empty() {
+            return;
+        }
+        let cutoff = now - chrono::Duration::seconds(PENDING_OPEN_URL_TTL_SECS);
+        let Ok(mut map) = self.pending_open_urls.lock() else {
+            return;
+        };
+
+        map.retain(|_, list| {
+            list.retain(|existing| existing.created_at >= cutoff);
+            !list.is_empty()
+        });
+
+        if event.created_at < cutoff {
+            return;
+        }
+
+        let queue = map.entry(device_id.to_string()).or_default();
+        queue.retain(|existing| existing.url != event.url);
+        queue.push(event);
+        if queue.len() > MAX_PENDING_OPEN_URLS_PER_DEVICE {
+            let excess = queue.len() - MAX_PENDING_OPEN_URLS_PER_DEVICE;
+            queue.drain(..excess);
+        }
+    }
+
+    pub fn drain_pending_open_urls(&self, device_id: &str) -> Vec<OpenUrlEvent> {
+        self.drain_pending_open_urls_at(device_id, Utc::now())
+    }
+
+    pub fn drain_pending_open_urls_at(
+        &self,
+        device_id: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<OpenUrlEvent> {
+        let trimmed = device_id.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let cutoff = now - chrono::Duration::seconds(PENDING_OPEN_URL_TTL_SECS);
+        let Ok(mut map) = self.pending_open_urls.lock() else {
+            return Vec::new();
+        };
+        let Some(mut events) = map.remove(trimmed) else {
+            return Vec::new();
+        };
+        events.retain(|ev| ev.created_at >= cutoff);
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::TtsProviderKind;
+    use tempfile::TempDir;
+
+    fn test_state(tmp: &TempDir) -> AppState {
+        let config = ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            data_dir: tmp.path().to_path_buf(),
+            web_dir: None,
+            voice_previews_dir: None,
+            token: None,
+            tts_provider: TtsProviderKind::None,
+            default_voice: None,
+            intro_voice: None,
+            lead_in_ms: 0,
+            default_preview_secs: 5,
+            vapid_subject: "mailto:test@example.com".to_string(),
+            dispatch_llm_url: None,
+            dispatch_llm_model: None,
+            dispatch_llm_api_key: None,
+            dispatch_llm_timeout_ms: 1500,
+        };
+        AppState::from_config(config)
+            .unwrap()
+            .with_agent_bus_enabled(false)
+    }
+
+    fn sample_open_event(
+        id: &str,
+        device: &str,
+        url: &str,
+        created_at: DateTime<Utc>,
+    ) -> OpenUrlEvent {
+        OpenUrlEvent {
+            id: id.to_string(),
+            url: url.to_string(),
+            label: Some(format!("Label {id}")),
+            from_peer: Some("agent-test".to_string()),
+            target_device: device.to_string(),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn open_url_pending_queue_prunes_expired_and_drains_fifo() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let t0 = Utc::now();
+
+        let expired = sample_open_event("old", "linux-desk1", "https://example.com/old", t0);
+        let fresh1 = sample_open_event(
+            "fresh1",
+            "linux-desk1",
+            "https://example.com/1",
+            t0 + chrono::Duration::seconds(30),
+        );
+        let fresh2 = sample_open_event(
+            "fresh2",
+            "linux-desk1",
+            "https://example.com/2",
+            t0 + chrono::Duration::seconds(60),
+        );
+        let other_dev = sample_open_event(
+            "other",
+            "windows-laptop1",
+            "https://example.com/other",
+            t0 + chrono::Duration::seconds(60),
+        );
+
+        state.enqueue_pending_open_url_at(expired, t0);
+        state.enqueue_pending_open_url_at(fresh1.clone(), t0 + chrono::Duration::seconds(30));
+        state.enqueue_pending_open_url_at(fresh2.clone(), t0 + chrono::Duration::seconds(60));
+        state.enqueue_pending_open_url_at(other_dev.clone(), t0 + chrono::Duration::seconds(60));
+
+        // At t0 + 125s, `old` is 125s old (> 120s TTL) while fresh1 (95s) and fresh2 (65s) remain.
+        let drain_time = t0 + chrono::Duration::seconds(PENDING_OPEN_URL_TTL_SECS + 5);
+        let drained = state.drain_pending_open_urls_at("linux-desk1", drain_time);
+        assert_eq!(drained, vec![fresh1, fresh2]);
+
+        // Draining removes the device entry from the map, so a second drain is empty and map cleaned up.
+        assert!(
+            state
+                .drain_pending_open_urls_at("linux-desk1", drain_time)
+                .is_empty()
+        );
+        assert!(
+            !state
+                .pending_open_urls
+                .lock()
+                .unwrap()
+                .contains_key("linux-desk1")
+        );
+
+        // Other device's queued event is unaffected.
+        let other_drained = state.drain_pending_open_urls_at("windows-laptop1", drain_time);
+        assert_eq!(other_drained, vec![other_dev]);
+        assert!(state.pending_open_urls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_url_pending_queue_deduplicates_exact_url_per_device() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let t0 = Utc::now();
+
+        let first = sample_open_event("id-1", "linux-desk1", "https://example.com/a", t0);
+        let second = sample_open_event(
+            "id-2",
+            "linux-desk1",
+            "https://example.com/b",
+            t0 + chrono::Duration::seconds(5),
+        );
+        let retry_a = sample_open_event(
+            "id-3",
+            "linux-desk1",
+            "https://example.com/a",
+            t0 + chrono::Duration::seconds(10),
+        );
+        let same_url_other_device = sample_open_event(
+            "id-4",
+            "windows-laptop1",
+            "https://example.com/a",
+            t0 + chrono::Duration::seconds(10),
+        );
+
+        state.enqueue_pending_open_url_at(first, t0);
+        state.enqueue_pending_open_url_at(second.clone(), t0 + chrono::Duration::seconds(5));
+        state.enqueue_pending_open_url_at(retry_a.clone(), t0 + chrono::Duration::seconds(10));
+        state.enqueue_pending_open_url_at(
+            same_url_other_device.clone(),
+            t0 + chrono::Duration::seconds(10),
+        );
+
+        let drained =
+            state.drain_pending_open_urls_at("linux-desk1", t0 + chrono::Duration::seconds(15));
+        assert_eq!(drained, vec![second, retry_a]);
+
+        let other =
+            state.drain_pending_open_urls_at("windows-laptop1", t0 + chrono::Duration::seconds(15));
+        assert_eq!(other, vec![same_url_other_device]);
+    }
+
+    #[test]
+    fn open_url_pending_queue_caps_at_max_per_device_dropping_oldest() {
+        let tmp = TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let t0 = Utc::now();
+
+        for i in 0..(MAX_PENDING_OPEN_URLS_PER_DEVICE + 3) {
+            let ts = t0 + chrono::Duration::seconds(i as i64);
+            let ev = sample_open_event(
+                &format!("id-{i}"),
+                "linux-desk1",
+                &format!("https://example.com/{i}"),
+                ts,
+            );
+            state.enqueue_pending_open_url_at(ev, ts);
+        }
+
+        let drained =
+            state.drain_pending_open_urls_at("linux-desk1", t0 + chrono::Duration::seconds(20));
+        assert_eq!(drained.len(), MAX_PENDING_OPEN_URLS_PER_DEVICE);
+        let urls: Vec<&str> = drained.iter().map(|ev| ev.url.as_str()).collect();
+        let expected: Vec<String> = (3..(MAX_PENDING_OPEN_URLS_PER_DEVICE + 3))
+            .map(|i| format!("https://example.com/{i}"))
+            .collect();
+        assert_eq!(urls, expected.iter().map(String::as_str).collect::<Vec<_>>());
     }
 }

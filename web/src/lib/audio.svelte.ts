@@ -49,6 +49,7 @@ export interface AudioQueueHooks {
   getBluetoothWakeMs?: () => BluetoothWakeMs;
   isUserSpeaking?: () => boolean;
   onAutoFocusMessage: (id: string) => void;
+  onPlaybackFinished?: (id: string) => void;
 }
 
 export class AudioQueue {
@@ -186,9 +187,13 @@ export class AudioQueue {
         return;
       }
 
+      const finishedId = this.currentMessageId;
       this.currentTime = this.duration;
       this.currentPhase = 'idle';
       this.currentResolvedUrl = null;
+      if (finishedId) {
+        this.hooks.onPlaybackFinished?.(finishedId);
+      }
       this.advanceQueueSync();
     });
 
@@ -542,6 +547,21 @@ export class AudioQueue {
 
   clearQueue(): void {
     this.queueIds = [];
+  }
+
+  getPendingPlaybackIds(): Set<string> {
+    const ids = new Set<string>(this.queueIds);
+    if (
+      this.currentMessageId &&
+      (this.isPlaying ||
+        this.isWaking ||
+        this.isStartingPlayback ||
+        this.currentPhase === 'intro' ||
+        this.currentPhase === 'awaiting_body')
+    ) {
+      ids.add(this.currentMessageId);
+    }
+    return ids;
   }
 
   preloadUrl(rawUrl: string | null | undefined): Promise<void> {

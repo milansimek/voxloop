@@ -65,6 +65,9 @@
         store.selectedMessageId = id;
       }
     },
+    onPlaybackFinished: (id) => {
+      store.acknowledgeFinishedNotificationIfSuperseded(id);
+    },
   });
 
   $effect(() => {
@@ -371,6 +374,7 @@
   });
 
   store.setExternalVoiceCaptureProvider(() => ptt.lockedCapture);
+  store.setExternalAudioPlaybackProvider(() => audio.getPendingPlaybackIds());
 
   $effect(() => {
     audio.setRecordingHold(ptt.isRecording);

@@ -530,6 +530,7 @@ export class VoxLoopStore {
   private handsFreeDraining = false;
   private handsFreeSentSeq = 0;
   private externalVoiceCaptureProvider: (() => VoiceCaptureSnapshot | null) | null = null;
+  private externalAudioPlaybackProvider: (() => ReadonlySet<string>) | null = null;
   private pttPollTimers: number[] = [];
   private recentOpenUrls = new Map<string, number>();
   private pendingDeepLinkId: string | null = null;
@@ -767,6 +768,10 @@ export class VoxLoopStore {
 
   setExternalVoiceCaptureProvider(provider: (() => VoiceCaptureSnapshot | null) | null): void {
     this.externalVoiceCaptureProvider = provider;
+  }
+
+  setExternalAudioPlaybackProvider(provider: (() => ReadonlySet<string>) | null): void {
+    this.externalAudioPlaybackProvider = provider;
   }
 
   isVoiceCaptureLocked(): boolean {
@@ -3025,7 +3030,7 @@ export class VoxLoopStore {
           this.selectedMessageId = event.message.id;
         }
         if (!alreadyKnown && event.message.status === 'waiting') {
-          if (this.isActiveSpeaker) {
+          if (this.isActiveSpeaker && !this.nativeAndroidRuntime) {
             this.autoAcknowledgeOlderNotifications(event.message.id);
           }
           this.messageCreatedListener?.(event.message);
@@ -3253,12 +3258,14 @@ export class VoxLoopStore {
 
   private autoAcknowledgeOlderNotifications(newestId: string): void {
     const lockedIds = this.getLockedReplyMessageIds();
+    const pendingAudioIds = this.externalAudioPlaybackProvider?.();
     const staleNotifies = this.messages.filter(
       (m) =>
         m.id !== newestId &&
         m.status === 'waiting' &&
         m.mode === 'notify' &&
-        !lockedIds.has(m.id),
+        !lockedIds.has(m.id) &&
+        !(pendingAudioIds && pendingAudioIds.has(m.id)),
     );
     for (const msg of staleNotifies) {
       this.markDismissed(msg.id);
@@ -3267,6 +3274,26 @@ export class VoxLoopStore {
     if (staleNotifies.length > 0) {
       this.recomputeUnread();
     }
+  }
+
+  acknowledgeFinishedNotificationIfSuperseded(finishedId: string): void {
+    if (!this.isActiveSpeaker || this.nativeAndroidRuntime) return;
+    const finished = this.messages.find((m) => m.id === finishedId);
+    if (!finished || finished.status !== 'waiting' || finished.mode !== 'notify') return;
+    if (this.getLockedReplyMessageIds().has(finishedId)) return;
+
+    const finishedTs = Date.parse(finished.created_at);
+    const hasNewerWaiting = this.messages.some((m) => {
+      if (m.id === finishedId || m.status !== 'waiting') return false;
+      if (Number.isNaN(finishedTs)) return true;
+      const ts = Date.parse(m.created_at);
+      return Number.isNaN(ts) || ts >= finishedTs;
+    });
+    if (!hasNewerWaiting) return;
+
+    this.markDismissed(finishedId);
+    this.recomputeUnread();
+    void dismissMessage(this.baseUrl, finishedId).catch(() => {});
   }
 
   private updateLocalDnd(deviceId: string, enabled: boolean): void {

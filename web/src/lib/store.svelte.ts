@@ -412,7 +412,10 @@ export class VoxLoopStore {
   readonly deviceId: string;
   readonly deviceLabel: string;
   readonly desktopRuntime: boolean;
-  readonly nativeAndroidRuntime: boolean;
+
+  get nativeAndroidRuntime(): boolean {
+    return isNativeAndroidShell();
+  }
 
   settings = $state<AppSettings>({
     previewSecs: DEFAULT_PREVIEW_SECS,
@@ -637,7 +640,6 @@ export class VoxLoopStore {
 
   constructor() {
     this.desktopRuntime = isTauri();
-    this.nativeAndroidRuntime = isNativeAndroidShell();
     this.platform = detectPlatform();
     this.deviceId = loadDeviceId(this.platform);
     this.deviceLabel = defaultDeviceLabel(this.platform);

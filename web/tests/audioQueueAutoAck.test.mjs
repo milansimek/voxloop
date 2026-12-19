@@ -72,6 +72,7 @@ describe('Audio queue auto-acknowledge safety', () => {
     memoryStorage.clear();
     dismissedIds = [];
     delete globalThis.__VOXLOOP_NATIVE_ANDROID__;
+    delete globalThis.VoxLoopAndroid;
     globalThis.fetch = async (url) => {
       const str = String(url);
       const match = str.match(/\/api\/v1\/voice\/messages\/([^/]+)\/dismiss/);
@@ -92,25 +93,38 @@ describe('Audio queue auto-acknowledge safety', () => {
   afterEach(() => {
     globalThis.fetch = originalFetch;
     delete globalThis.__VOXLOOP_NATIVE_ANDROID__;
+    delete globalThis.VoxLoopAndroid;
   });
 
-  it('never auto-dismisses older notifications from Android WebView when native Android owns playback', async () => {
-    globalThis.__VOXLOOP_NATIVE_ANDROID__ = true;
-    const store = new VoxLoopStore();
-    store.activeSpeakerDeviceId = store.deviceId;
-    assert.equal(store.nativeAndroidRuntime, true);
-    assert.equal(store.isActiveSpeaker, true);
+  it('never auto-dismisses older notifications from Android WebView (via VoxLoopAndroid bridge or late onPageFinished flag)', async () => {
+    // Case 1: Only synchronous addJavascriptInterface bridge `VoxLoopAndroid` exists at boot
+    globalThis.VoxLoopAndroid = { getVersion: () => '0.3.18' };
+    const storeBridge = new VoxLoopStore();
+    storeBridge.activeSpeakerDeviceId = storeBridge.deviceId;
+    assert.equal(storeBridge.nativeAndroidRuntime, true);
 
     const msgA = makeNotify('msg-a', 'agent-a', '2026-12-19T18:53:36.735Z');
     const msgB = makeNotify('msg-b', 'agent-b', '2026-12-19T18:53:40.592Z');
+    storeBridge.applyStreamEvent({ type: 'message_created', message: msgA, unread_count: 1 });
+    storeBridge.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 2 });
 
-    store.applyStreamEvent({ type: 'message_created', message: msgA, unread_count: 1 });
-    store.applyStreamEvent({ type: 'message_created', message: msgB, unread_count: 2 });
+    // Case 2: Neither bridge nor flag existed at constructor time; onPageFinished injects flag later
+    delete globalThis.VoxLoopAndroid;
+    const storeLate = new VoxLoopStore();
+    storeLate.activeSpeakerDeviceId = storeLate.deviceId;
+    assert.equal(storeLate.nativeAndroidRuntime, false);
+    globalThis.__VOXLOOP_NATIVE_ANDROID__ = true;
+    assert.equal(storeLate.nativeAndroidRuntime, true);
+
+    const msgC = makeNotify('msg-c', 'agent-a', '2026-12-19T20:18:19.219Z');
+    const msgD = makeNotify('msg-d', 'agent-b', '2026-12-19T20:19:21.981Z');
+    storeLate.applyStreamEvent({ type: 'message_created', message: msgC, unread_count: 1 });
+    storeLate.applyStreamEvent({ type: 'message_created', message: msgD, unread_count: 2 });
 
     await new Promise((r) => setTimeout(r, 10));
-    assert.deepEqual(dismissedIds, [], 'Android WebView must not dismiss msg-a while native TTS plays it');
-    assert.equal(store.getMessageById('msg-a')?.status, 'waiting');
-    assert.equal(store.getMessageById('msg-b')?.status, 'waiting');
+    assert.deepEqual(dismissedIds, [], 'Android WebView must not dismiss older notify while native TTS owns playback');
+    assert.equal(storeBridge.getMessageById('msg-a')?.status, 'waiting');
+    assert.equal(storeLate.getMessageById('msg-c')?.status, 'waiting');
   });
 
   it('does not auto-dismiss notifications that are currently playing or queued on Web/Desktop', async () => {

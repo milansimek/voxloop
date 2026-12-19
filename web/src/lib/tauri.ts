@@ -26,10 +26,9 @@ export function isTauri(): boolean {
 }
 
 export function isNativeAndroidShell(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean((window as unknown as Record<string, unknown>).__VOXLOOP_NATIVE_ANDROID__)
-  );
+  if (typeof window === 'undefined') return false;
+  const win = window as unknown as Record<string, unknown>;
+  return Boolean(win.__VOXLOOP_NATIVE_ANDROID__ || win.VoxLoopAndroid);
 }
 
 export function isRecordingOverlayWindow(): boolean {

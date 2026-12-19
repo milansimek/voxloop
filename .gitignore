@@ -20,5 +20,6 @@
 *.onnx
 *.bin
 *.opus
+!/assets/voice-previews/**/*.opus
 *.log
 .DS_Store

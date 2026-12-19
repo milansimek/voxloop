@@ -32,6 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=rust-builder /src/target/release/voxloop-server /usr/local/bin/voxloop-server
 COPY --from=rust-builder /src/target/release/voxloop /usr/local/bin/voxloop
 COPY --from=web-builder /src/web/dist /srv/voxloop/web/dist
+COPY assets/voice-previews /srv/voxloop/assets/voice-previews
 
 ENV VOXLOOP_BIND=0.0.0.0:8787 \
     VOXLOOP_DATA_DIR=/data \

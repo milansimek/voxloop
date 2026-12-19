@@ -42,6 +42,7 @@ async fn run_server(args: voxloop_server::config::ServeArgs) -> i32 {
         bind = %bind_addr,
         data_dir = %config.data_dir.display(),
         web_dir = ?config.web_dir,
+        voice_previews_dir = ?config.voice_previews_dir,
         tts_provider = config.tts_provider.as_str(),
         auth_enabled = config.token.is_some(),
         "starting voxloop-server"

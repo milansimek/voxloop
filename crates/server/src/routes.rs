@@ -19,8 +19,8 @@ use crate::stt::{
 };
 use crate::tts::{
     SynthesizeOptions, TtsError, TtsProvider, default_kokoro_presets,
-    pause_preset_cache_key_suffix, prepend_silence_to_audio, speed_cache_key_suffix,
-    spoken_sender_name, tts_cache_hash,
+    estimate_duration_ms_from_text, pause_preset_cache_key_suffix, prepend_silence_to_audio,
+    speed_cache_key_suffix, spoken_sender_name, tts_cache_hash,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State};
@@ -140,6 +140,7 @@ pub fn build_router(state: AppState) -> Router {
             post(verify_speaker_sample).layer(DefaultBodyLimit::max(MAX_AUDIO_UPLOAD_BYTES)),
         )
         .route("/audio/{hash}", get(get_audio))
+        .route("/previews/{bucket}/{filename}", get(get_voice_preview))
         .route(
             "/attachments",
             post(upload_attachment_route)
@@ -1000,6 +1001,22 @@ async fn preview_voice_route(
         },
         None => (active_ns.clone(), None),
     };
+
+    if text == DEFAULT_VOICE_PREVIEW_TEXT
+        && (speed - 1.0).abs() < 0.005
+        && effective_pause.is_none_or(|p| p == "off")
+        && let Some(bundled) = resolve_bundled_voice_preview(
+            &state,
+            voice_id,
+            effective_requested_model,
+            &target_ns,
+            text,
+        )
+        .await
+    {
+        return Ok(Json(bundled));
+    }
+
     let hash = tts_cache_hash(&target_ns, &voice_cache_id, "en", text);
     let audio_url = format!("{API_PREFIX}/audio/{hash}.opus");
 
@@ -2335,6 +2352,143 @@ async fn get_audio(
             ),
         ],
         cached.bytes,
+    )
+        .into_response())
+}
+
+fn is_valid_preview_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 128
+        && !segment.starts_with('.')
+        && !segment.ends_with('.')
+        && !segment.contains("..")
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn parse_ogg_opus_duration_ms(bytes: &[u8]) -> Option<u64> {
+    let pre_skip = bytes
+        .windows(8)
+        .position(|w| w == b"OpusHead")
+        .and_then(|pos| {
+            let offset = pos + 10;
+            let slice = bytes.get(offset..offset + 2)?;
+            Some(u16::from_le_bytes([slice[0], slice[1]]) as u64)
+        })
+        .unwrap_or(0);
+
+    // Scan backwards for the last OggS page with a valid non-negative granule position (48 kHz).
+    let mut idx = bytes.len().checked_sub(14)?;
+    loop {
+        if &bytes[idx..idx + 4] == b"OggS" && bytes[idx + 4] == 0 {
+            let granule = u64::from_le_bytes([
+                bytes[idx + 6],
+                bytes[idx + 7],
+                bytes[idx + 8],
+                bytes[idx + 9],
+                bytes[idx + 10],
+                bytes[idx + 11],
+                bytes[idx + 12],
+                bytes[idx + 13],
+            ]);
+            if granule != u64::MAX && granule > 0 {
+                let samples = granule.saturating_sub(pre_skip);
+                let ms = (samples.saturating_mul(1000)) / 48_000;
+                if ms > 0 {
+                    return Some(ms);
+                }
+            }
+        }
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
+    }
+    None
+}
+
+async fn resolve_bundled_voice_preview(
+    state: &AppState,
+    voice_id: &str,
+    effective_requested_model: Option<&str>,
+    target_ns: &str,
+    text: &str,
+) -> Option<VoicePreviewResponse> {
+    let previews_dir = state.config.voice_previews_dir.as_deref()?;
+    let bucket = if is_google_chirp_voice(voice_id) {
+        "chirp3-hd"
+    } else if let Some(model_id) = effective_requested_model {
+        model_id
+    } else {
+        target_ns.split_once(':')?.1
+    };
+
+    if !is_valid_preview_segment(bucket) || !is_valid_preview_segment(voice_id) {
+        return None;
+    }
+
+    let path = previews_dir.join(bucket).join(format!("{voice_id}.opus"));
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let duration_ms =
+        parse_ogg_opus_duration_ms(&bytes).unwrap_or_else(|| estimate_duration_ms_from_text(text));
+
+    Some(VoicePreviewResponse {
+        voice_id: voice_id.to_string(),
+        audio_url: format!("{API_PREFIX}/previews/{bucket}/{voice_id}.opus"),
+        duration_ms,
+        cached: true,
+    })
+}
+
+async fn get_voice_preview(
+    State(state): State<AppState>,
+    Path((bucket, filename)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    if !is_valid_preview_segment(&bucket) {
+        return Err(ApiError::bad_request("invalid preview bucket"));
+    }
+    let Some(stem) = filename.strip_suffix(".opus") else {
+        return Err(ApiError::bad_request("invalid preview filename"));
+    };
+    if !is_valid_preview_segment(stem) {
+        return Err(ApiError::bad_request("invalid preview filename"));
+    }
+
+    let Some(ref previews_dir) = state.config.voice_previews_dir else {
+        return Err(ApiError::not_found("bundled voice preview not found"));
+    };
+
+    let path = previews_dir.join(&bucket).join(format!("{stem}.opus"));
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) if !b.is_empty() => b,
+        Ok(_) => return Err(ApiError::not_found("bundled voice preview not found")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::not_found("bundled voice preview not found"));
+        }
+        Err(err) => {
+            return Err(ApiError::internal(format!(
+                "failed reading bundled voice preview: {err}"
+            )));
+        }
+    };
+
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("audio/ogg; codecs=opus"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            ),
+        ],
+        bytes,
     )
         .into_response())
 }

@@ -75,6 +75,10 @@ pub struct ServeArgs {
     #[arg(long, env = "VOXLOOP_WEB_DIR")]
     pub web_dir: Option<PathBuf>,
 
+    /// Optional directory containing bundled static voice preview clips (<bucket>/<voice_id>.opus)
+    #[arg(long, env = "VOXLOOP_VOICE_PREVIEWS_DIR")]
+    pub voice_previews_dir: Option<PathBuf>,
+
     /// Optional Bearer write token protecting agent CLI endpoints (POST /messages)
     #[arg(long, env = "VOXLOOP_TOKEN")]
     pub token: Option<String>,
@@ -149,6 +153,7 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
+    pub voice_previews_dir: Option<PathBuf>,
     pub token: Option<String>,
     pub tts_provider: TtsProviderKind,
     pub default_voice: Option<String>,
@@ -173,6 +178,15 @@ impl ServerConfig {
                 None
             }
         });
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let voice_previews_dir = resolve_voice_previews_dir(
+            args.voice_previews_dir,
+            web_dir.as_deref(),
+            exe_dir.as_deref(),
+            &data_dir,
+        );
         let token = args.token.and_then(|t| {
             let trimmed = t.trim().to_string();
             if trimmed.is_empty() {
@@ -228,6 +242,7 @@ impl ServerConfig {
             bind: args.bind,
             data_dir,
             web_dir,
+            voice_previews_dir,
             token,
             tts_provider: args.tts_provider,
             default_voice,
@@ -281,6 +296,36 @@ pub fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
     PathBuf::from(".voxloop-data")
 }
 
+pub fn resolve_voice_previews_dir(
+    override_dir: Option<PathBuf>,
+    web_dir: Option<&std::path::Path>,
+    exe_dir: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir);
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(web) = web_dir {
+        if let Some(parent) = web.parent() {
+            candidates.push(parent.join("assets").join("voice-previews"));
+            if let Some(grandparent) = parent.parent() {
+                candidates.push(grandparent.join("assets").join("voice-previews"));
+            }
+        }
+    }
+    if let Some(exe) = exe_dir
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.join("assets").join("voice-previews"));
+    }
+    candidates.push(PathBuf::from("assets").join("voice-previews"));
+    candidates.push(data_dir.join("voice-previews"));
+
+    candidates.into_iter().find(|path| path.is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +346,58 @@ mod tests {
         let override_cli = Cli::try_parse_from(["voxloop-server", "--lead-in-ms", "500"])
             .expect("override args");
         assert_eq!(override_cli.serve.lead_in_ms, 500);
+    }
+
+    #[test]
+    fn resolves_voice_previews_dir_in_priority_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let web_dist = root.join("repo").join("web").join("dist");
+        let repo_previews = root.join("repo").join("assets").join("voice-previews");
+        let data_dir = root.join("data");
+        let data_previews = data_dir.join("voice-previews");
+        std::fs::create_dir_all(&web_dist).unwrap();
+        std::fs::create_dir_all(&repo_previews).unwrap();
+        std::fs::create_dir_all(&data_previews).unwrap();
+
+        // Explicit override wins even before checking other candidates
+        let explicit = root.join("custom-previews");
+        assert_eq!(
+            resolve_voice_previews_dir(
+                Some(explicit.clone()),
+                Some(&web_dist),
+                None,
+                &data_dir
+            ),
+            Some(explicit)
+        );
+
+        // <web_dir>/../../assets/voice-previews (repo layout with web/dist) wins over data_dir
+        assert_eq!(
+            resolve_voice_previews_dir(None, Some(&web_dist), None, &data_dir),
+            Some(repo_previews.clone())
+        );
+
+        // <web_dir>/../assets/voice-previews takes precedence when present
+        let sibling_previews = root
+            .join("repo")
+            .join("web")
+            .join("assets")
+            .join("voice-previews");
+        std::fs::create_dir_all(&sibling_previews).unwrap();
+        assert_eq!(
+            resolve_voice_previews_dir(None, Some(&web_dist), None, &data_dir),
+            Some(sibling_previews)
+        );
+
+        // <exe_dir>/../assets/voice-previews resolves when web_dir is absent
+        let exe_dir = root.join("install").join("bin");
+        let exe_previews = root.join("install").join("assets").join("voice-previews");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&exe_previews).unwrap();
+        assert_eq!(
+            resolve_voice_previews_dir(None, None, Some(&exe_dir), &data_dir),
+            Some(exe_previews)
+        );
     }
 }

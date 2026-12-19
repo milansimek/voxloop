@@ -52,6 +52,7 @@ fn test_config(tmp: &TempDir, token: Option<&str>, tts_provider: TtsProviderKind
         bind: "127.0.0.1:0".parse().unwrap(),
         data_dir: tmp.path().to_path_buf(),
         web_dir: None,
+        voice_previews_dir: None,
         token: token.map(str::to_string),
         tts_provider,
         default_voice: None,
@@ -6105,6 +6106,337 @@ async fn voice_preview_honors_optional_speed_and_isolates_cache() {
             "expected 400 for preview speed {bad_speed}"
         );
     }
+}
+
+#[tokio::test]
+async fn bundled_static_voice_previews_serve_instantly_and_bypass_on_custom_params() {
+    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
+
+    let qwen_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let google_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let qwen_calls_clone = Arc::clone(&qwen_calls);
+    let mock_qwen = Router::new().route(
+        "/v1/audio/speech",
+        post(move |Json(body): Json<Value>| {
+            let log = Arc::clone(&qwen_calls_clone);
+            async move {
+                log.lock().unwrap().push(body);
+                (
+                    [(header::CONTENT_TYPE, "audio/ogg;codecs=opus")],
+                    b"LIVE-QWEN-OPUS".to_vec(),
+                )
+            }
+        }),
+    );
+    let qwen_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qwen_addr = qwen_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(qwen_listener, mock_qwen).await.unwrap();
+    });
+
+    let google_calls_clone = Arc::clone(&google_calls);
+    let mock_google = Router::new().route(
+        "/v1/text:synthesize",
+        post(move |Json(body): Json<Value>| {
+            let log = Arc::clone(&google_calls_clone);
+            async move {
+                log.lock().unwrap().push(body);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(b"LIVE-CHIRP-OPUS");
+                Json(json!({ "audioContent": b64 }))
+            }
+        }),
+    );
+    let google_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let google_addr = google_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(google_listener, mock_google).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let previews_dir = tmp.path().join("voice-previews");
+    std::fs::create_dir_all(previews_dir.join("chirp3-hd")).unwrap();
+    std::fs::create_dir_all(previews_dir.join("qwen3-tts-12hz-0.6b-base")).unwrap();
+    std::fs::create_dir_all(previews_dir.join("qwen3-tts-12hz-1.7b-base")).unwrap();
+
+    // Minimal valid OggS header with 48000*12 granule position => 12,000 ms
+    let mut chirp_bytes = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00OpusHead\x01\x01\x00\x00".to_vec();
+    chirp_bytes.extend_from_slice(b"OggS\x00\x04");
+    chirp_bytes.extend_from_slice(&(48_000_u64 * 12).to_le_bytes());
+    chirp_bytes.extend_from_slice(b"-CHIRP-BUNDLED-OPUS");
+
+    let qwen_06b_bytes = b"BUNDLED-QWEN-0.6B-OPUS".to_vec();
+    let qwen_17b_bytes = b"BUNDLED-QWEN-1.7B-OPUS".to_vec();
+
+    std::fs::write(
+        previews_dir
+            .join("chirp3-hd")
+            .join("en-GB-Chirp3-HD-Charon.opus"),
+        &chirp_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        previews_dir
+            .join("qwen3-tts-12hz-0.6b-base")
+            .join("uk_london_male.opus"),
+        &qwen_06b_bytes,
+    )
+    .unwrap();
+    std::fs::write(
+        previews_dir
+            .join("qwen3-tts-12hz-1.7b-base")
+            .join("uk_london_male.opus"),
+        &qwen_17b_bytes,
+    )
+    .unwrap();
+
+    // Outside file used to verify path traversal never escapes previews_dir
+    std::fs::write(tmp.path().join("secret.opus"), b"TOP-SECRET").unwrap();
+
+    let mut config = test_config(&tmp, None, TtsProviderKind::OpenaiCompat);
+    config.voice_previews_dir = Some(previews_dir);
+    let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
+    let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
+    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    // Active Qwen model is 1.7B-Base
+    let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
+        format!("http://{qwen_addr}"),
+        None,
+        "qwen3-tts-12hz-1.7b-base",
+        Some("uk_london_male".to_string()),
+    ));
+    let secondary: Arc<dyn TtsProvider> = Arc::new(GoogleChirpProvider::new(
+        format!("http://{google_addr}"),
+        GoogleTtsAuth::ApiKey("test-key".to_string()),
+        None,
+        "en-GB-Chirp3-HD-Charon",
+        "en-US",
+    ));
+    let composite: Arc<dyn TtsProvider> = Arc::new(CompositeTtsProvider::new(primary, secondary));
+
+    let state = AppState::with_components(config, store, Some(composite), stt, push)
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+
+    // 1. Chirp bundled static preview hits immediately with zero Google calls
+    let chirp_resp: VoicePreviewResponse = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "en-GB-Chirp3-HD-Charon".to_string(),
+            text: None,
+            model_id: None,
+            pause_preset: None,
+            speed: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(chirp_resp.cached);
+    assert_eq!(
+        chirp_resp.audio_url,
+        format!("{API_PREFIX}/previews/chirp3-hd/en-GB-Chirp3-HD-Charon.opus")
+    );
+    assert_eq!(chirp_resp.duration_ms, 12_000);
+    let chirp_get = client
+        .get(format!("http://{addr}{}", chirp_resp.audio_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chirp_get.status(), StatusCode::OK);
+    assert!(
+        chirp_get
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("audio/ogg")
+    );
+    assert_eq!(
+        chirp_get
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(chirp_get.bytes().await.unwrap().as_ref(), chirp_bytes.as_slice());
+
+    // 2. Active Qwen 1.7B-Base hits bundled clip with zero Qwen calls
+    let qwen_17b_resp: VoicePreviewResponse = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "uk_london_male".to_string(),
+            text: None,
+            model_id: None,
+            pause_preset: None,
+            speed: Some(1.0),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(qwen_17b_resp.cached);
+    assert_eq!(
+        qwen_17b_resp.audio_url,
+        format!("{API_PREFIX}/previews/qwen3-tts-12hz-1.7b-base/uk_london_male.opus")
+    );
+    let got_17b = client
+        .get(format!("http://{addr}{}", qwen_17b_resp.audio_url))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(got_17b.as_ref(), qwen_17b_bytes.as_slice());
+
+    // 3. NON-active Qwen 0.6B-Base via explicit model_id ALSO hits bundled clip immediately (no 409, zero GPU swap!)
+    let qwen_06b_resp: VoicePreviewResponse = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "uk_london_male".to_string(),
+            text: None,
+            model_id: Some("qwen3-tts-12hz-0.6b-base".to_string()),
+            pause_preset: Some("off".to_string()),
+            speed: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(qwen_06b_resp.cached);
+    assert_eq!(
+        qwen_06b_resp.audio_url,
+        format!("{API_PREFIX}/previews/qwen3-tts-12hz-0.6b-base/uk_london_male.opus")
+    );
+    let got_06b = client
+        .get(format!("http://{addr}{}", qwen_06b_resp.audio_url))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(got_06b.as_ref(), qwen_06b_bytes.as_slice());
+
+    assert_eq!(google_calls.lock().unwrap().len(), 0);
+    assert_eq!(qwen_calls.lock().unwrap().len(), 0);
+
+    // 4. Custom text bypasses bundled clip and synthesizes live
+    let custom_text_resp: VoicePreviewResponse = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "uk_london_male".to_string(),
+            text: Some("Custom text must synthesize live.".to_string()),
+            model_id: None,
+            pause_preset: None,
+            speed: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!custom_text_resp.cached);
+    assert!(custom_text_resp.audio_url.starts_with(&format!("{API_PREFIX}/audio/")));
+    assert_eq!(qwen_calls.lock().unwrap().len(), 1);
+
+    // 5. Custom speed bypasses bundled clip and synthesizes live
+    let custom_speed_resp: VoicePreviewResponse = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "en-GB-Chirp3-HD-Charon".to_string(),
+            text: None,
+            model_id: None,
+            pause_preset: None,
+            speed: Some(1.25),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!custom_speed_resp.cached);
+    assert!(custom_speed_resp.audio_url.starts_with(&format!("{API_PREFIX}/audio/")));
+    assert_eq!(google_calls.lock().unwrap().len(), 1);
+
+    // 6. Non-"off" pause preset bypasses bundled clip and synthesizes live
+    let studio_pause_resp: VoicePreviewResponse = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "en-GB-Chirp3-HD-Charon".to_string(),
+            text: None,
+            model_id: None,
+            pause_preset: Some("studio".to_string()),
+            speed: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!studio_pause_resp.cached);
+    assert_eq!(google_calls.lock().unwrap().len(), 2);
+
+    // 7. Path traversal attempts are rejected cleanly
+    for bad_path in [
+        format!("{base}/previews/..%2F/secret.opus"),
+        format!("{base}/previews/chirp3-hd/..%2F..%2Fsecret.opus"),
+        format!("{base}/previews/..%2Fsecret/foo.opus"),
+        format!("{base}/previews/chirp3-hd/en-GB-Chirp3-HD-Charon.wav"),
+        format!("{base}/previews/.hidden/en-GB-Chirp3-HD-Charon.opus"),
+    ] {
+        let resp = client.get(&bad_path).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 Bad Request for traversal/invalid path {bad_path}"
+        );
+    }
+
+    // Traversal in POST voice_id must never serve ../secret.opus from bundled dir
+    let traversal_post = client
+        .post(format!("{base}/voices/preview"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&VoicePreviewRequest {
+            voice_id: "../../secret".to_string(),
+            text: None,
+            model_id: Some("qwen3-tts-12hz-0.6b-base".to_string()),
+            pause_preset: None,
+            speed: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    // Non-active model without valid bundled clip falls through to 409 Conflict (never 200 with secret file!)
+    assert_eq!(traversal_post.status(), StatusCode::CONFLICT);
 }
 
 // ---------------------------------------------------------------------------

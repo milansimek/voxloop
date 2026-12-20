@@ -48,6 +48,8 @@ export interface VoxLoopAndroidBridgeApi {
   requestNativePermission?: (kind: AndroidPermissionKind) => void;
   openNativeSettings?: () => void;
   setWebMicActive?: (active: boolean) => void;
+  getKeepScreenOn?: () => boolean;
+  setKeepScreenOn?: (enabled: boolean) => void;
 }
 
 declare global {

@@ -1364,6 +1364,29 @@
 
           <div class="vi-setting-card">
             <div class="vi-setting-label">
+              <strong>Keep screen on</strong>
+              <span>Prevent the display from sleeping while VoxLoop is open.</span>
+            </div>
+            <div class="vi-seg" role="group" aria-label="Keep screen on">
+              <button
+                type="button"
+                aria-pressed={store.keepScreenOn}
+                onclick={() => store.setKeepScreenOn(true)}
+              >
+                On
+              </button>
+              <button
+                type="button"
+                aria-pressed={!store.keepScreenOn}
+                onclick={() => store.setKeepScreenOn(false)}
+              >
+                Off
+              </button>
+            </div>
+          </div>
+
+          <div class="vi-setting-card">
+            <div class="vi-setting-label">
               <strong>Playback & auto-play</strong>
               <span>Control automatic playback and output volume on this device.</span>
             </div>

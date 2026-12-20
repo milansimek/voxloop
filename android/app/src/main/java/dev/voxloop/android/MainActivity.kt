@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
@@ -174,6 +175,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = VoxLoopPrefs(this)
+        applyKeepScreenOn(prefs.keepScreenOn)
         bindViews()
         applyWindowInsets()
         configureWebView()
@@ -208,6 +210,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         VoxLoopStateBus.isAppInForeground = true
+        applyKeepScreenOn(prefs.keepScreenOn)
         refreshPermissionUi()
         if (prefs.isConfigured() && prefs.backgroundServiceEnabled) {
             VoxLoopForegroundService.startOrUpdate(this, VoxLoopForegroundService.ACTION_START)
@@ -1241,6 +1244,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyKeepScreenOn(enabled: Boolean) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (enabled) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
     private fun releaseWebMicIfActive() {
         val hadLocal = webMicActiveRequested.compareAndSet(true, false)
         if (hadLocal || VoxLoopStateBus.state.value.webMicActive) {
@@ -1312,6 +1326,15 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openNativeSettings() {
             runOnUiThread { openSettingsSheet() }
+        }
+
+        @JavascriptInterface
+        fun getKeepScreenOn(): Boolean = prefs.keepScreenOn
+
+        @JavascriptInterface
+        fun setKeepScreenOn(enabled: Boolean) {
+            prefs.keepScreenOn = enabled
+            applyKeepScreenOn(enabled)
         }
     }
 }

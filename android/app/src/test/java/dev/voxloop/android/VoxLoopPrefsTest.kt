@@ -173,6 +173,26 @@ class VoxLoopPrefsTest {
     }
 
     @Test
+    fun keepScreenOnDefaultsFalseAndPersistsAcrossRestarts() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertFalse(firstSession.keepScreenOn)
+
+        firstSession.keepScreenOn = true
+        assertTrue(firstSession.keepScreenOn)
+
+        val secondSession = VoxLoopPrefs(backing)
+        assertTrue(secondSession.keepScreenOn)
+
+        secondSession.keepScreenOn = false
+        assertFalse(secondSession.keepScreenOn)
+
+        val thirdSession = VoxLoopPrefs(backing)
+        assertFalse(thirdSession.keepScreenOn)
+    }
+
+    @Test
     fun heardNotifyIdsPersistBoundedFifoAndClearOnlyWhenServerUrlChanges() {
         val backing = InMemorySharedPreferences()
         val firstSession = VoxLoopPrefs(backing)

@@ -220,6 +220,12 @@ class VoxLoopPrefs internal constructor(
             prefs.edit().putBoolean(KEY_PAUSE_DURING_MEDIA_PLAYBACK, value).apply()
         }
 
+    var keepScreenOn: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, value).apply()
+        }
+
     var screenshotFolderUri: String
         get() = prefs.getString(KEY_SCREENSHOT_FOLDER_URI, "")?.trim().orEmpty()
         set(value) {
@@ -279,6 +285,7 @@ class VoxLoopPrefs internal constructor(
         private const val KEY_FLOATING_BUBBLE_OPACITY = "floating_bubble_opacity"
         private const val KEY_BUBBLE_REPLY_POPOVER_ENABLED = "bubble_reply_popover_enabled"
         private const val KEY_PAUSE_DURING_MEDIA_PLAYBACK = "pause_during_media_playback"
+        private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_SCREENSHOT_FOLDER_URI = "screenshot_folder_uri"
         private const val KEY_BUBBLE_X = "bubble_x"
         private const val KEY_BUBBLE_Y = "bubble_y"

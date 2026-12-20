@@ -145,6 +145,7 @@ const STORAGE_SETTINGS = 'voxloop.settings';
 const STORAGE_LAST_INTRO_VOICE = 'vi_last_intro_voice';
 const STORAGE_VIEW_MODE = 'voxloop.viewMode';
 const STORAGE_SESSION_ORDER = 'voxloop.sessionOrder';
+const STORAGE_KEEP_SCREEN_ON = 'voxloop.keepScreenOn';
 const DEFAULT_INTRO_VOICE = 'us_warm_female';
 const SPLIT_VIEW_MIN_WIDTH = 580;
 
@@ -258,6 +259,34 @@ function saveSessionOrder(order: readonly string[]): void {
     localStorage.setItem(STORAGE_SESSION_ORDER, JSON.stringify(order));
   } catch {
     // Ignore storage write errors
+  }
+}
+
+function saveKeepScreenOn(enabled: boolean): void {
+  try {
+    localStorage.setItem(STORAGE_KEEP_SCREEN_ON, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function loadKeepScreenOn(): boolean {
+  if (typeof window !== 'undefined') {
+    const bridge = window.VoxLoopAndroid;
+    if (bridge && typeof bridge.getKeepScreenOn === 'function') {
+      try {
+        const nativeEnabled = Boolean(bridge.getKeepScreenOn());
+        saveKeepScreenOn(nativeEnabled);
+        return nativeEnabled;
+      } catch {
+        // Fall through to localStorage
+      }
+    }
+  }
+  try {
+    return localStorage.getItem(STORAGE_KEEP_SCREEN_ON) === 'true';
+  } catch {
+    return false;
   }
 }
 
@@ -520,6 +549,7 @@ export class VoxLoopStore {
   selectedDispatchId = $state<string | null>(null);
   activeThreadPeer = $state<string | null>(null);
   viewMode = $state<ViewMode>('inbox');
+  keepScreenOn = $state(false);
   sessionOrder = $state<string[]>([]);
   connectionState = $state<ConnectionState>('connecting');
   serverConfig = $state<ServerConfigInfo | null>(null);
@@ -620,6 +650,18 @@ export class VoxLoopStore {
   private sharedAttachmentBound = false;
   private threadAutoPinnedPeer: string | null = null;
   private sessionOrderMutationSeq = 0;
+  private wakeLockSentinel: WakeLockSentinel | null = null;
+  private wakeLockRequestSeq = 0;
+  private wakeLockRequesting = false;
+  private keepScreenOnVisibilityBound = false;
+  private keepScreenOnSyncedOnStartup = false;
+
+  private readonly handleKeepScreenOnVisibilityChange = (): void => {
+    if (this.disposed || !this.keepScreenOn) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      this.syncKeepScreenOn();
+    }
+  };
 
   private readonly handleSharedAttachmentEvent = (ev: Event): void => {
     if (this.disposed) return;
@@ -718,7 +760,13 @@ export class VoxLoopStore {
     this.lastIntroVoice = loadLastIntroVoice();
     this.viewMode = loadViewMode();
     this.sessionOrder = loadSessionOrder();
+    this.keepScreenOn = loadKeepScreenOn();
     applyTheme(this.settings.theme);
+
+    if (this.keepScreenOn) {
+      this.syncKeepScreenOn();
+      this.keepScreenOnSyncedOnStartup = true;
+    }
 
     if (typeof window !== 'undefined') {
       const params = new URLSearchParams(window.location.search);
@@ -923,6 +971,10 @@ export class VoxLoopStore {
 
   start(): void {
     this.disposed = false;
+    if (this.keepScreenOn && !this.keepScreenOnSyncedOnStartup) {
+      this.syncKeepScreenOn();
+      this.keepScreenOnSyncedOnStartup = true;
+    }
     if (typeof window !== 'undefined' && !this.sharedAttachmentBound) {
       window.addEventListener('voxloop:shared-attachment', this.handleSharedAttachmentEvent);
       this.sharedAttachmentBound = true;
@@ -952,6 +1004,9 @@ export class VoxLoopStore {
 
   destroy(): void {
     this.disposed = true;
+    this.keepScreenOnSyncedOnStartup = false;
+    this.unbindKeepScreenOnVisibility();
+    this.releaseBrowserWakeLock();
     if (typeof window !== 'undefined' && this.sharedAttachmentBound) {
       window.removeEventListener('voxloop:shared-attachment', this.handleSharedAttachmentEvent);
       this.sharedAttachmentBound = false;
@@ -1041,6 +1096,120 @@ export class VoxLoopStore {
 
   closeSessionThread(): void {
     this.clearThreadViewState();
+  }
+
+  setKeepScreenOn(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.keepScreenOn = next;
+    saveKeepScreenOn(next);
+    this.keepScreenOnSyncedOnStartup = true;
+    this.syncKeepScreenOn();
+  }
+
+  toggleKeepScreenOn(): void {
+    this.setKeepScreenOn(!this.keepScreenOn);
+  }
+
+  private bindKeepScreenOnVisibility(): void {
+    if (this.keepScreenOnVisibilityBound) return;
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.handleKeepScreenOnVisibilityChange);
+      this.keepScreenOnVisibilityBound = true;
+    }
+  }
+
+  private unbindKeepScreenOnVisibility(): void {
+    if (!this.keepScreenOnVisibilityBound) return;
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.handleKeepScreenOnVisibilityChange);
+    }
+    this.keepScreenOnVisibilityBound = false;
+  }
+
+  private releaseBrowserWakeLock(): void {
+    this.wakeLockRequestSeq += 1;
+    this.wakeLockRequesting = false;
+    const sentinel = this.wakeLockSentinel;
+    this.wakeLockSentinel = null;
+    if (sentinel) {
+      try {
+        void Promise.resolve(sentinel.release()).catch(() => {
+          // Ignore release errors
+        });
+      } catch {
+        // Ignore synchronous release errors
+      }
+    }
+  }
+
+  private syncKeepScreenOn(): void {
+    if (this.disposed) return;
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.VoxLoopAndroid?.setKeepScreenOn === 'function'
+    ) {
+      this.unbindKeepScreenOnVisibility();
+      this.releaseBrowserWakeLock();
+      try {
+        window.VoxLoopAndroid.setKeepScreenOn(this.keepScreenOn);
+      } catch {
+        // Ignore bridge errors
+      }
+      return;
+    }
+
+    if (!this.keepScreenOn) {
+      this.unbindKeepScreenOnVisibility();
+      this.releaseBrowserWakeLock();
+      return;
+    }
+
+    this.bindKeepScreenOnVisibility();
+
+    if (
+      typeof document === 'undefined' ||
+      document.visibilityState !== 'visible' ||
+      typeof navigator === 'undefined' ||
+      !navigator.wakeLock ||
+      typeof navigator.wakeLock.request !== 'function'
+    ) {
+      return;
+    }
+
+    if (this.wakeLockRequesting) return;
+    if (this.wakeLockSentinel && !this.wakeLockSentinel.released) return;
+
+    const seq = ++this.wakeLockRequestSeq;
+    this.wakeLockRequesting = true;
+    void navigator.wakeLock
+      .request('screen')
+      .then((sentinel) => {
+        if (seq !== this.wakeLockRequestSeq || this.disposed || !this.keepScreenOn) {
+          try {
+            void Promise.resolve(sentinel.release()).catch(() => {
+              // Ignore release errors
+            });
+          } catch {
+            // Ignore synchronous release errors
+          }
+          return;
+        }
+        this.wakeLockRequesting = false;
+        this.wakeLockSentinel = sentinel;
+        if (typeof sentinel.addEventListener === 'function') {
+          sentinel.addEventListener('release', () => {
+            if (this.wakeLockSentinel === sentinel) {
+              this.wakeLockSentinel = null;
+            }
+          });
+        }
+      })
+      .catch(() => {
+        if (seq === this.wakeLockRequestSeq) {
+          this.wakeLockRequesting = false;
+        }
+      });
   }
 
   setViewMode(mode: ViewMode): void {

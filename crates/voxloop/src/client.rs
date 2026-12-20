@@ -7,7 +7,7 @@ use voxloop_core::{
     API_PREFIX, BrowserActionRequest, BrowserActionResponse, CreateMessageRequest,
     CreateMessageResponse, DeviceInfo, DispatchWaitResponse, MessageStatus, OpenUrlRequest,
     OpenUrlResponse, RegisterSessionRequest, ReplyRequest, ReplyResponse, RoutableSession,
-    VoiceMessage, VoicesCatalogResponse, WaitResponse,
+    VoiceMessage, VoicesCatalogResponse, WaitResponse, WindowActionRequest, WindowActionResponse,
 };
 
 pub const MAX_WAIT_SLICE: Duration = Duration::from_secs(60);
@@ -497,6 +497,34 @@ impl VoiceClient {
         }
 
         resp.json::<BrowserActionResponse>()
+            .await
+            .map_err(|source| ClientError::Decode { url, source })
+    }
+
+    pub async fn window_action(
+        &self,
+        req: &WindowActionRequest,
+    ) -> Result<WindowActionResponse, ClientError> {
+        let url = self.endpoint("/desktop/window");
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .json(req)
+            .send()
+            .await
+            .map_err(|source| ClientError::Network {
+                url: url.clone(),
+                source,
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http { url, status, body });
+        }
+
+        resp.json::<WindowActionResponse>()
             .await
             .map_err(|source| ClientError::Decode { url, source })
     }

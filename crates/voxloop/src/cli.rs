@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 use voxloop_core::{
     AttachmentRef, BROWSER_ACTION_MAX_AMOUNT, BROWSER_ACTION_MAX_ZOOM_PERCENT,
     BROWSER_ACTION_MIN_AMOUNT, BROWSER_ACTION_MIN_ZOOM_PERCENT, BrowserActionRequest,
-    CreateMessageRequest, MAX_MESSAGE_LINKS, MessageLink, MessageMode, MessageStatus,
-    OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia, attachment_ext_for_mime,
-    attachment_local_ext, clamp_link_label, derive_link_label, is_http_scheme,
-    is_valid_attachment_ext, is_valid_attachment_id, parse_duration,
-    sanitized_extension_from_filename, validate_http_url,
+    CreateMessageRequest, DesktopWindowInfo, MAX_MESSAGE_LINKS, MessageLink, MessageMode,
+    MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
+    WindowActionRequest, attachment_ext_for_mime, attachment_local_ext, clamp_link_label,
+    derive_link_label, is_http_scheme, is_valid_attachment_ext, is_valid_attachment_id,
+    parse_duration, sanitized_extension_from_filename, validate_http_url,
+    validate_window_action_request,
 };
 
 pub const EXIT_OK: i32 = 0;
@@ -73,6 +74,8 @@ pub enum Command {
     Open(OpenArgs),
     /// Control a connected VoxLoop TV browser (open URLs, scroll, zoom, click, type, navigate, list TVs)
     Tv(TvArgs),
+    /// Control open windows on a connected desktop (list, minimize/restore, focus, close, launch)
+    Window(WindowArgs),
     /// Download an attachment by ID and print its absolute local file path
     Attachment(AttachmentArgs),
 }
@@ -451,6 +454,60 @@ pub struct TvTypeArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct WindowArgs {
+    /// Target desktop device: linux (default), device name, active, or exact device_id
+    #[arg(long, global = true, value_name = "DEVICE")]
+    pub device: Option<String>,
+
+    /// Override detected agent peer name
+    #[arg(long, global = true)]
+    pub peer: Option<String>,
+
+    /// Output JSON to stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub action: WindowCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WindowCommand {
+    /// List open user windows on the target desktop
+    List,
+    /// Minimize all open windows on the target desktop
+    #[command(name = "minimize-all")]
+    MinimizeAll,
+    /// Restore all minimized windows on the target desktop
+    #[command(name = "restore-all")]
+    RestoreAll,
+    /// Focus/activate a window matching the query
+    Focus(WindowQueryArgs),
+    /// Minimize window(s) matching the query
+    Minimize(WindowQueryArgs),
+    /// Toggle maximize on a window matching the query
+    Maximize(WindowQueryArgs),
+    /// Gracefully close a window matching the query
+    Close(WindowQueryArgs),
+    /// Launch an application on the target desktop
+    Launch(WindowLaunchArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WindowQueryArgs {
+    /// Window title or application query
+    #[arg(required = true, value_name = "QUERY")]
+    pub query: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WindowLaunchArgs {
+    /// Application name to launch
+    #[arg(required = true, value_name = "APP")]
+    pub app: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct AttachmentArgs {
     /// Attachment ID (e.g. att-01...)
     pub id: String,
@@ -487,6 +544,7 @@ async fn run_inner(cli: Cli) -> Result<i32, String> {
         Command::Config(args) => handle_config(args, flag_server, flag_token),
         Command::Open(args) => handle_open(args, flag_server, flag_token).await,
         Command::Tv(args) => handle_tv(args, flag_server, flag_token).await,
+        Command::Window(args) => handle_window(args, flag_server, flag_token).await,
         Command::Attachment(args) => handle_attachment(args, flag_server, flag_token).await,
     }
 }
@@ -1332,6 +1390,122 @@ async fn handle_tv(
     }
 }
 
+fn format_window_state(w: &DesktopWindowInfo) -> String {
+    let mut flags = Vec::new();
+    if w.active {
+        flags.push("active");
+    }
+    if w.minimized {
+        flags.push("min");
+    }
+    if w.maximized {
+        flags.push("max");
+    }
+    if flags.is_empty() {
+        "-".to_string()
+    } else {
+        flags.join(",")
+    }
+}
+
+async fn handle_window(
+    args: WindowArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let target_device = args
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("linux")
+        .to_string();
+
+    let (action, query) = match args.action {
+        WindowCommand::List => ("list", None),
+        WindowCommand::MinimizeAll => ("minimize_all", None),
+        WindowCommand::RestoreAll => ("restore_all", None),
+        WindowCommand::Focus(q) => ("focus", Some(q.query.join(" "))),
+        WindowCommand::Minimize(q) => ("minimize", Some(q.query.join(" "))),
+        WindowCommand::Maximize(q) => ("maximize", Some(q.query.join(" "))),
+        WindowCommand::Close(q) => ("close", Some(q.query.join(" "))),
+        WindowCommand::Launch(a) => ("launch", Some(a.app.join(" "))),
+    };
+
+    let mut req = WindowActionRequest {
+        action: action.to_string(),
+        device: Some(target_device),
+        query,
+        from_peer: None,
+        wait_ms: None,
+    };
+
+    let validated = validate_window_action_request(&req).map_err(|e| e.to_string())?;
+    req.action = validated.action.to_string();
+    req.query = validated.query;
+
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: None,
+        voice: None,
+    });
+    req.from_peer = Some(ctx.agent_peer);
+
+    let resp = client
+        .window_action(&req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if args.json {
+        print_json(&resp)?;
+    } else if resp.ok && resp.action == "list" {
+        let windows = resp.windows.as_deref().unwrap_or(&[]);
+        if windows.is_empty() {
+            println!("No open windows on {}.", resp.target_device);
+        } else {
+            println!("{:<14}  {:<22}  {:<44}  {}", "STATE", "APP", "TITLE", "ID");
+            for w in windows {
+                println!(
+                    "{:<14}  {:<22}  {:<44}  {}",
+                    format_window_state(w),
+                    single_line_preview(&w.app, 22),
+                    single_line_preview(&w.title, 44),
+                    w.id
+                );
+            }
+        }
+    } else if resp.ok {
+        let msg = resp.message.trim();
+        if msg.is_empty() {
+            println!("Executed {} on {}", resp.action, resp.target_device);
+        } else {
+            println!("{msg} ({})", resp.target_device);
+        }
+    } else {
+        let msg = resp.message.trim();
+        if msg.is_empty() {
+            eprintln!(
+                "error: window action {} failed on {}",
+                resp.action, resp.target_device
+            );
+        } else {
+            eprintln!("error: {msg} ({})", resp.target_device);
+        }
+    }
+
+    if resp.ok {
+        Ok(EXIT_OK)
+    } else if resp.timed_out {
+        Ok(EXIT_TIMEOUT)
+    } else {
+        Ok(EXIT_ERROR)
+    }
+}
+
 async fn handle_attachment(
     args: AttachmentArgs,
     flag_server: Option<&str>,
@@ -1985,5 +2159,97 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_window_subcommands_and_global_flags() {
+        for sub in ["list", "minimize-all", "restore-all"] {
+            let parsed = Cli::try_parse_from([
+                "voxloop",
+                "window",
+                sub,
+                "--device",
+                "Workstation",
+                "--peer",
+                "agy-win-1",
+                "--json",
+                "--server",
+                "https://voice.example.ts.net",
+                "--token",
+                "tok-win",
+            ])
+            .unwrap_or_else(|e| panic!("failed parsing window {sub}: {e}"));
+            assert_eq!(
+                parsed.server.as_deref(),
+                Some("https://voice.example.ts.net")
+            );
+            assert_eq!(parsed.token.as_deref(), Some("tok-win"));
+            match parsed.command {
+                Command::Window(win) => {
+                    assert_eq!(win.device.as_deref(), Some("Workstation"));
+                    assert_eq!(win.peer.as_deref(), Some("agy-win-1"));
+                    assert!(win.json);
+                    match (sub, win.action) {
+                        ("list", WindowCommand::List)
+                        | ("minimize-all", WindowCommand::MinimizeAll)
+                        | ("restore-all", WindowCommand::RestoreAll) => {}
+                        (_, other) => panic!("unexpected window action for {sub}: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        for sub in ["focus", "minimize", "maximize", "close"] {
+            let parsed = Cli::try_parse_from([
+                "voxloop",
+                "window",
+                sub,
+                "Visual",
+                "Studio",
+                "Code",
+                "--device",
+                "linux-desk-1",
+            ])
+            .unwrap_or_else(|e| panic!("failed parsing window {sub}: {e}"));
+            match parsed.command {
+                Command::Window(win) => {
+                    assert_eq!(win.device.as_deref(), Some("linux-desk-1"));
+                    let query = match win.action {
+                        WindowCommand::Focus(q)
+                        | WindowCommand::Minimize(q)
+                        | WindowCommand::Maximize(q)
+                        | WindowCommand::Close(q) => q.query,
+                        other => panic!("unexpected window action: {other:?}"),
+                    };
+                    assert_eq!(query, vec!["Visual", "Studio", "Code"]);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+
+            // Missing required query fails clap parsing
+            assert!(Cli::try_parse_from(["voxloop", "window", sub]).is_err());
+        }
+
+        let launch_cli = Cli::try_parse_from([
+            "voxloop",
+            "window",
+            "launch",
+            "firefox",
+            "--json",
+        ])
+        .expect("parsed window launch");
+        match launch_cli.command {
+            Command::Window(win) => {
+                assert_eq!(win.device, None);
+                assert!(win.json);
+                match win.action {
+                    WindowCommand::Launch(a) => assert_eq!(a.app, vec!["firefox"]),
+                    other => panic!("unexpected window action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["voxloop", "window", "launch"]).is_err());
     }
 }

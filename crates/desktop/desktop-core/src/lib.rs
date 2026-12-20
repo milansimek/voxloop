@@ -5,6 +5,7 @@ pub mod hotkey;
 pub mod icon;
 pub mod monitor;
 pub mod screenshot;
+pub mod window_control;
 
 pub use audio::{
     IDLE_VU_LEVEL, NATIVE_CAPTURE_SAMPLE_RATE, compute_vu_bars, encode_mono_wav_16k,
@@ -40,6 +41,18 @@ pub use screenshot::{
     capture_screenshot, crop_rgba, dib_to_rgba, encode_base64, encode_rgba_to_png,
     is_all_black_rgba, is_png, linux_capture_tool_order, parse_png_dimensions,
     trim_png_after_iend,
+};
+pub use window_control::{
+    ALLOWLISTED_LAUNCH_COMMANDS, DesktopEntryMeta, DesktopWindowInfo, KWIN_CALLBACK_INTERFACE,
+    KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH, KwinCallbackPayload, KwinCallbackTarget,
+    KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS, MAX_WINDOW_QUERY_CHARS,
+    WINDOW_ACTION_RESULT_PATH, WINDOW_ACTION_SSE_EVENT, WindowAction, WindowActionEvent,
+    WindowActionKind, WindowActionResult, X11WindowState, build_kwin_script, escape_js_string,
+    is_voxloop_window, match_allowlisted_command, match_desktop_entry, match_windows,
+    normalize_x11_window_id, parse_desktop_entry, parse_kwin_callback_payload,
+    parse_window_action_event, parse_wmctrl_lx_output, parse_xprop_active_window,
+    parse_xprop_wm_state, query_explicitly_targets_voxloop, resolve_launch_plan,
+    sanitize_launch_query, scan_xdg_desktop_entries, select_best_window, select_close_target,
 };
 
 /// Event name emitted to the frontend when Push-to-Talk starts.

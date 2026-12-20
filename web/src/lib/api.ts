@@ -32,6 +32,7 @@ import {
   type VoicePreviewRequest,
   type VoicePreviewResponse,
   type VoicesCatalogResponse,
+  type WindowActionResult,
 } from './types';
 
 const TRANSCRIBE_TIMEOUT_MS = 25_000;
@@ -523,6 +524,17 @@ export async function sendBrowserAction(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+  });
+}
+
+export async function postWindowActionResult(
+  baseUrl: string,
+  result: WindowActionResult,
+): Promise<void> {
+  await requestJson<unknown>(apiUrl(baseUrl, '/desktop/window/result'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(result),
   });
 }
 

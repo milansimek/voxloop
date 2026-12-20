@@ -3933,6 +3933,7 @@ dependencies = [
  "tracing-subscriber",
  "voxloop-desktop-core",
  "webkit2gtk",
+ "zbus 6.6.0",
 ]
 
 [[package]]

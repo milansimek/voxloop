@@ -101,6 +101,7 @@ pub struct TrayState {
     pub popover_size: PopoverSize,
     pub recording_indicator: RecordingIndicatorMode,
     pub ui_zoom: f64,
+    pub remote_window_control: bool,
     pub blur_guard: BlurHideGuard,
     pub remap_generation: u64,
     pub hud_show_generation: u64,
@@ -135,6 +136,7 @@ impl TrayState {
             popover_size: desktop_cfg.popover_size,
             recording_indicator: desktop_cfg.recording_indicator,
             ui_zoom: clamp_ui_zoom(desktop_cfg.ui_zoom),
+            remote_window_control: desktop_cfg.remote_window_control,
             blur_guard: BlurHideGuard::new(),
             remap_generation: 0,
             hud_show_generation: 0,
@@ -150,6 +152,7 @@ impl TrayState {
             popover_size: self.popover_size,
             recording_indicator: self.recording_indicator,
             ui_zoom: self.ui_zoom,
+            remote_window_control: self.remote_window_control,
         }
     }
 

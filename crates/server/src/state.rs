@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::broadcast;
-use voxloop_core::{DeviceInfo, OpenUrlEvent, RoutableSession, StreamEvent};
+use tokio::sync::{broadcast, oneshot};
+use voxloop_core::{DeviceInfo, OpenUrlEvent, RoutableSession, StreamEvent, WindowActionResult};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const DISPATCH_CHANNEL_CAPACITY: usize = 256;
@@ -62,12 +62,26 @@ pub struct AppState {
     pub active_session_waiters: Arc<Mutex<HashMap<String, usize>>>,
     pub device_activity: Arc<RwLock<DeviceActivity>>,
     pub pending_open_urls: Arc<Mutex<HashMap<String, Vec<OpenUrlEvent>>>>,
+    pub pending_window_actions: Arc<Mutex<HashMap<String, oneshot::Sender<WindowActionResult>>>>,
     pub agent_bus_cache: Arc<tokio::sync::Mutex<Option<(Instant, Vec<RoutableSession>)>>>,
     pub enable_agent_bus: bool,
     pub tts: Option<Arc<dyn TtsProvider>>,
     pub stt: Arc<ParakeetOrtEngine>,
     pub speaker: Arc<SpeakerVerifier>,
     pub push: WebPushManager,
+}
+
+pub struct PendingWindowActionGuard {
+    id: String,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<WindowActionResult>>>>,
+}
+
+impl Drop for PendingWindowActionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&self.id);
+        }
+    }
 }
 
 pub struct SessionWaiterGuard {
@@ -119,6 +133,7 @@ impl AppState {
             active_session_waiters: Arc::new(Mutex::new(HashMap::new())),
             device_activity: Arc::new(RwLock::new(DeviceActivity::default())),
             pending_open_urls: Arc::new(Mutex::new(HashMap::new())),
+            pending_window_actions: Arc::new(Mutex::new(HashMap::new())),
             agent_bus_cache: Arc::new(tokio::sync::Mutex::new(None)),
             enable_agent_bus: true,
             tts,
@@ -146,6 +161,7 @@ impl AppState {
             active_session_waiters: Arc::new(Mutex::new(HashMap::new())),
             device_activity: Arc::new(RwLock::new(DeviceActivity::default())),
             pending_open_urls: Arc::new(Mutex::new(HashMap::new())),
+            pending_window_actions: Arc::new(Mutex::new(HashMap::new())),
             agent_bus_cache: Arc::new(tokio::sync::Mutex::new(None)),
             enable_agent_bus: true,
             tts,
@@ -399,6 +415,36 @@ impl AppState {
         };
         events.retain(|ev| ev.created_at >= cutoff);
         events
+    }
+
+    pub fn register_pending_window_action(
+        &self,
+        id: &str,
+    ) -> (oneshot::Receiver<WindowActionResult>, PendingWindowActionGuard) {
+        let (tx, rx) = oneshot::channel();
+        let key = id.to_string();
+        if let Ok(mut map) = self.pending_window_actions.lock() {
+            map.insert(key.clone(), tx);
+        }
+        let guard = PendingWindowActionGuard {
+            id: key,
+            pending: Arc::clone(&self.pending_window_actions),
+        };
+        (rx, guard)
+    }
+
+    pub fn complete_pending_window_action(&self, result: WindowActionResult) -> bool {
+        let sender = self
+            .pending_window_actions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(result.id.trim()));
+        if let Some(tx) = sender {
+            let _ = tx.send(result);
+            true
+        } else {
+            false
+        }
     }
 }
 

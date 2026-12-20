@@ -93,6 +93,47 @@ pub fn normalize_browser_action(raw: &str) -> Option<&'static str> {
         .find(|&action| action == lower)
 }
 
+/// Supported remote desktop window control actions.
+pub const SUPPORTED_WINDOW_ACTIONS: &[&str] = &[
+    "minimize_all",
+    "restore_all",
+    "focus",
+    "minimize",
+    "maximize",
+    "close",
+    "list",
+    "launch",
+];
+
+/// Maximum allowed character length for a window control query or application target.
+pub const MAX_WINDOW_QUERY_CHARS: usize = 256;
+
+/// Default timeout (ms) to wait for a desktop client to reply with a window action result.
+pub const DEFAULT_WINDOW_ACTION_WAIT_MS: u64 = 5_000;
+
+/// Minimum clamped timeout (ms) for waiting on a window action result.
+pub const MIN_WINDOW_ACTION_WAIT_MS: u64 = 500;
+
+/// Maximum clamped timeout (ms) for waiting on a window action result.
+pub const MAX_WINDOW_ACTION_WAIT_MS: u64 = 15_000;
+
+/// Validate and normalize a desktop window action string to its canonical lowercase identifier.
+pub fn normalize_window_action(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    SUPPORTED_WINDOW_ACTIONS
+        .iter()
+        .copied()
+        .find(|&action| action == lower)
+}
+
+/// Returns `true` when the normalized desktop window action requires a non-empty `query`.
+pub fn window_action_requires_query(action: &str) -> bool {
+    matches!(
+        action,
+        "focus" | "minimize" | "maximize" | "close" | "launch"
+    )
+}
+
 /// Valid sentence-pause preset values for TTS synthesis.
 pub const TTS_PAUSE_PRESETS: &[&str] = &["off", "brisk", "balanced", "studio"];
 
@@ -678,6 +719,129 @@ pub fn validate_browser_action_request(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopWindowInfo {
+    pub id: String,
+    pub title: String,
+    pub app: String,
+    pub active: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowActionRequest {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowActionEvent {
+    pub id: String,
+    pub action: String,
+    pub target_device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowActionResult {
+    pub id: String,
+    pub ok: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<DesktopWindowInfo>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowActionResponse {
+    pub ok: bool,
+    pub id: String,
+    pub action: String,
+    pub target_device: String,
+    pub delivered_sse: bool,
+    pub timed_out: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<DesktopWindowInfo>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedWindowAction {
+    pub action: &'static str,
+    pub query: Option<String>,
+    pub from_peer: Option<String>,
+    pub wait_ms: u64,
+}
+
+/// Validate and normalize a [`WindowActionRequest`] against the remote desktop window control contract.
+pub fn validate_window_action_request(
+    req: &WindowActionRequest,
+) -> Result<ValidatedWindowAction, CoreError> {
+    let action = normalize_window_action(&req.action).ok_or_else(|| {
+        CoreError::InvalidValue(format!(
+            "unsupported window action '{}'; expected one of: {}",
+            req.action.trim(),
+            SUPPORTED_WINDOW_ACTIONS.join(", ")
+        ))
+    })?;
+
+    let query = if window_action_requires_query(action) {
+        let q = req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::InvalidValue(format!(
+                    "non-empty query is required when action is '{action}'"
+                ))
+            })?;
+        if q.chars().count() > MAX_WINDOW_QUERY_CHARS {
+            return Err(CoreError::InvalidValue(format!(
+                "window query must not exceed {MAX_WINDOW_QUERY_CHARS} characters"
+            )));
+        }
+        if q.chars().any(|c| c.is_control()) {
+            return Err(CoreError::InvalidValue(
+                "window query must not contain control characters".to_string(),
+            ));
+        }
+        Some(q.to_string())
+    } else {
+        None
+    };
+
+    let from_peer = req
+        .from_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let wait_ms = req
+        .wait_ms
+        .unwrap_or(DEFAULT_WINDOW_ACTION_WAIT_MS)
+        .clamp(MIN_WINDOW_ACTION_WAIT_MS, MAX_WINDOW_ACTION_WAIT_MS);
+
+    Ok(ValidatedWindowAction {
+        action,
+        query,
+        from_peer,
+        wait_ms,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceMessage {
     pub id: String,
     pub mode: MessageMode,
@@ -1159,6 +1323,7 @@ pub enum StreamEvent {
     },
     OpenUrl(OpenUrlEvent),
     BrowserAction(BrowserActionEvent),
+    WindowAction(WindowActionEvent),
 }
 
 #[derive(Debug, Error)]
@@ -1187,6 +1352,11 @@ pub fn new_open_url_id() -> String {
 /// Generate a sortable, collision-free remote browser action ID prefixed with `bact-`.
 pub fn new_browser_action_id() -> String {
     format!("bact-{}", ulid::Ulid::new())
+}
+
+/// Generate a sortable, collision-free remote desktop window action ID prefixed with `wact-`.
+pub fn new_window_action_id() -> String {
+    format!("wact-{}", ulid::Ulid::new())
 }
 
 /// Generate a sortable, collision-free attachment ID prefixed with `att-`.
@@ -2286,5 +2456,156 @@ mod tests {
         .unwrap();
         assert_eq!(typed.text.as_deref(), Some("hello tv"));
         assert_eq!(typed.submit, Some(true));
+    }
+
+    #[test]
+    fn window_action_event_round_trips_and_validates_contract() {
+        let id = new_window_action_id();
+        assert!(id.starts_with("wact-"));
+
+        let evt = StreamEvent::WindowAction(WindowActionEvent {
+            id: "wact-01TEST".to_string(),
+            action: "focus".to_string(),
+            target_device: "linux-desk-1".to_string(),
+            query: Some("firefox".to_string()),
+            from_peer: Some("agy-demo-1234".to_string()),
+            created_at: Utc::now(),
+        });
+        let json = serde_json::to_string(&evt).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["type"], "window_action");
+        assert_eq!(val["id"], "wact-01TEST");
+        assert_eq!(val["action"], "focus");
+        assert_eq!(val["target_device"], "linux-desk-1");
+        assert_eq!(val["query"], "firefox");
+        assert_eq!(val["from_peer"], "agy-demo-1234");
+        assert!(val["created_at"].is_string());
+
+        match serde_json::from_str::<StreamEvent>(&json).unwrap() {
+            StreamEvent::WindowAction(wa) => {
+                assert_eq!(wa.id, "wact-01TEST");
+                assert_eq!(wa.action, "focus");
+                assert_eq!(wa.target_device, "linux-desk-1");
+                assert_eq!(wa.query.as_deref(), Some("firefox"));
+                assert_eq!(wa.from_peer.as_deref(), Some("agy-demo-1234"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Result and response round-trip with windows list
+        let win = DesktopWindowInfo {
+            id: "win-1".to_string(),
+            title: "Firefox".to_string(),
+            app: "firefox".to_string(),
+            active: true,
+            minimized: false,
+            maximized: true,
+        };
+        let res = WindowActionResult {
+            id: "wact-01TEST".to_string(),
+            ok: true,
+            message: "Listed 1 window(s)".to_string(),
+            windows: Some(vec![win.clone()]),
+        };
+        let res_json = serde_json::to_string(&res).unwrap();
+        let decoded_res: WindowActionResult = serde_json::from_str(&res_json).unwrap();
+        assert_eq!(decoded_res, res);
+
+        let resp = WindowActionResponse {
+            ok: true,
+            id: "wact-01TEST".to_string(),
+            action: "list".to_string(),
+            target_device: "linux-desk-1".to_string(),
+            delivered_sse: true,
+            timed_out: false,
+            message: "Listed 1 window(s)".to_string(),
+            windows: Some(vec![win]),
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let decoded_resp: WindowActionResponse = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(decoded_resp, resp);
+
+        // Actions that ignore query
+        for action in ["minimize_all", "restore_all", "list"] {
+            let validated = validate_window_action_request(&WindowActionRequest {
+                action: action.to_uppercase(),
+                device: None,
+                query: Some("ignored".to_string()),
+                from_peer: Some("  peer-1 ".to_string()),
+                wait_ms: Some(100),
+            })
+            .unwrap();
+            assert_eq!(validated.action, action);
+            assert_eq!(validated.query, None);
+            assert_eq!(validated.from_peer.as_deref(), Some("peer-1"));
+            assert_eq!(validated.wait_ms, MIN_WINDOW_ACTION_WAIT_MS);
+        }
+
+        // Actions that require non-empty query
+        for action in ["focus", "minimize", "maximize", "close", "launch"] {
+            assert!(
+                validate_window_action_request(&WindowActionRequest {
+                    action: action.to_string(),
+                    device: None,
+                    query: None,
+                    from_peer: None,
+                    wait_ms: None,
+                })
+                .is_err()
+            );
+            assert!(
+                validate_window_action_request(&WindowActionRequest {
+                    action: action.to_string(),
+                    device: None,
+                    query: Some("   ".to_string()),
+                    from_peer: None,
+                    wait_ms: None,
+                })
+                .is_err()
+            );
+            let ok = validate_window_action_request(&WindowActionRequest {
+                action: action.to_string(),
+                device: Some("linux".to_string()),
+                query: Some("  firefox ".to_string()),
+                from_peer: None,
+                wait_ms: Some(99_999),
+            })
+            .unwrap();
+            assert_eq!(ok.action, action);
+            assert_eq!(ok.query.as_deref(), Some("firefox"));
+            assert_eq!(ok.wait_ms, MAX_WINDOW_ACTION_WAIT_MS);
+        }
+
+        // Reject invalid action, control chars, and overly long query
+        assert!(
+            validate_window_action_request(&WindowActionRequest {
+                action: "explode".to_string(),
+                device: None,
+                query: None,
+                from_peer: None,
+                wait_ms: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_window_action_request(&WindowActionRequest {
+                action: "focus".to_string(),
+                device: None,
+                query: Some("bad\nquery".to_string()),
+                from_peer: None,
+                wait_ms: None,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_window_action_request(&WindowActionRequest {
+                action: "focus".to_string(),
+                device: None,
+                query: Some("a".repeat(MAX_WINDOW_QUERY_CHARS + 1)),
+                from_peer: None,
+                wait_ms: None,
+            })
+            .is_err()
+        );
     }
 }

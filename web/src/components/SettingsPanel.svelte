@@ -639,6 +639,7 @@
     if (store.desktopRuntime) {
       void store.refreshPttStatus();
       void store.refreshMonitors();
+      void store.refreshRemoteWindowControl();
     }
 
     const onWindowRefresh = () => {
@@ -1778,6 +1779,31 @@
                   type="button"
                   aria-pressed={!store.settings.speechCaptionBalloon}
                   onclick={() => store.updateSettings({ speechCaptionBalloon: false })}
+                >
+                  Off
+                </button>
+              </div>
+            </div>
+
+            <div class="vi-setting-card vi-setting-card-wide">
+              <div class="vi-setting-label">
+                <strong>Remote window control</strong>
+                <span>Allow agents to list, focus, minimize, close, or launch desktop windows.</span>
+              </div>
+              <div class="vi-seg" role="group" aria-label="Remote window control">
+                <button
+                  type="button"
+                  aria-pressed={store.remoteWindowControl}
+                  disabled={store.remoteWindowControlSaving}
+                  onclick={() => void store.setRemoteWindowControl(true)}
+                >
+                  On
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!store.remoteWindowControl}
+                  disabled={store.remoteWindowControlSaving}
+                  onclick={() => void store.setRemoteWindowControl(false)}
                 >
                   Off
                 </button>

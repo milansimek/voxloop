@@ -20,7 +20,8 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use voxloop_core::{
     API_PREFIX, ActiveSpeakerRequest, BrowserActionRequest, BrowserActionResponse,
-    ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse, DeviceInfo,
+    ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse, DesktopWindowInfo,
+    DeviceInfo,
     DictionaryEntry, DictionaryResponse, DispatchConfigResponse, DispatchMatchRequest,
     DispatchMatchResponse, DispatchSendRequest, DispatchSendResponse, DispatchWaitResponse,
     DndRequest, FRIENDLY_AGENT_NAMES, HarnessKind, MarkAllReadResponse, MessageLink, MessageMode,
@@ -31,7 +32,8 @@ use voxloop_core::{
     StreamEvent, TranscribeResponse, UpdateDictionaryRequest, UpdateDispatchConfigRequest,
     UpdateSpeakerSettingsRequest, UpdateVoiceConfigRequest, UploadAttachmentResponse, VoiceMessage,
     VoicePreviewRequest, VoicePreviewResponse, VoiceSpeedUpdate, VoicesCatalogResponse,
-    WaitResponse, deterministic_friendly_name_for_peer,
+    WaitResponse, WindowActionRequest, WindowActionResponse, WindowActionResult,
+    deterministic_friendly_name_for_peer,
 };
 use voxloop_server::config::{ServerConfig, TtsProviderKind};
 use voxloop_server::push::{WebPushManager, encrypt_aes128gcm};
@@ -10421,4 +10423,335 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
             "expected 400 for invalid browser action {bad:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn window_action_sse_round_trip_timeout_offline_and_validation() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("win-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer win-secret";
+
+    let base_req = |action: &str| WindowActionRequest {
+        action: action.to_string(),
+        device: None,
+        query: None,
+        from_peer: Some("agy-window-test".to_string()),
+        wait_ms: Some(2000),
+    };
+
+    // 1. Missing bearer token (without trusted UI headers) -> 401
+    let unauth = client
+        .post(format!("{base}/desktop/window"))
+        .json(&base_req("list"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. No Linux desktop device registered -> 404 (even with trusted desktop Origin)
+    let no_linux = client
+        .post(format!("{base}/desktop/window"))
+        .header(header::ORIGIN, "tauri://localhost")
+        .json(&base_req("list"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_linux.status(), StatusCode::NOT_FOUND);
+
+    // 3. Register two Linux desktops: one live SSE-connected, one offline
+    for (id, label) in [
+        ("linux-desk-1", "Main Workstation"),
+        ("linux-desk-offline", "Backup Desktop"),
+    ] {
+        let reg = client
+            .post(format!("{base}/devices/register"))
+            .json(&RegisterDeviceRequest {
+                device_id: id.to_string(),
+                label: label.to_string(),
+                platform: "linux".to_string(),
+                app_version: Some("0.4.0".to_string()),
+                version_code: Some(70),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::OK);
+    }
+
+    let sse_resp = client
+        .get(format!("{base}/stream?device_id=linux-desk-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut desk_sse = BufferedSseReader::new(sse_resp);
+    let (_, snap) = desk_sse.next_named_event().await;
+    assert!(matches!(snap, StreamEvent::QueueSnapshot { .. }));
+
+    // 4. Synchronous round-trip: POST /desktop/window (list, default device="linux") -> SSE event: window_action
+    //    -> desktop WebView posts POST /desktop/window/result -> synchronous WindowActionResponse with windows list
+    let list_client = client.clone();
+    let list_url = format!("{base}/desktop/window");
+    let list_handle = tokio::spawn(async move {
+        list_client
+            .post(&list_url)
+            .header(header::AUTHORIZATION, auth)
+            .json(&base_req("list"))
+            .send()
+            .await
+            .unwrap()
+            .json::<WindowActionResponse>()
+            .await
+            .unwrap()
+    });
+
+    let (ev_name, ev) = desk_sse.next_named_event().await;
+    assert_eq!(ev_name.as_deref(), Some("window_action"));
+    let action_id = match ev {
+        StreamEvent::WindowAction(wa) => {
+            assert!(wa.id.starts_with("wact-"));
+            assert_eq!(wa.action, "list");
+            assert_eq!(wa.target_device, "linux-desk-1");
+            assert_eq!(wa.query, None);
+            assert_eq!(wa.from_peer.as_deref(), Some("agy-window-test"));
+            wa.id
+        }
+        other => panic!("expected WindowAction event, got: {other:?}"),
+    };
+
+    let sample_windows = vec![
+        DesktopWindowInfo {
+            id: "{win-1}".to_string(),
+            title: "Firefox".to_string(),
+            app: "firefox".to_string(),
+            active: true,
+            minimized: false,
+            maximized: true,
+        },
+        DesktopWindowInfo {
+            id: "{win-2}".to_string(),
+            title: "Konsole".to_string(),
+            app: "konsole".to_string(),
+            active: false,
+            minimized: true,
+            maximized: false,
+        },
+    ];
+
+    // Desktop WebView posts result using trusted desktop Origin (no Bearer token needed)
+    let result_post = client
+        .post(format!("{base}/desktop/window/result"))
+        .header(header::ORIGIN, "tauri://localhost")
+        .json(&WindowActionResult {
+            id: action_id.clone(),
+            ok: true,
+            message: "Listed 2 window(s)".to_string(),
+            windows: Some(sample_windows.clone()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(result_post.status(), StatusCode::OK);
+    let result_body: Value = result_post.json().await.unwrap();
+    assert_eq!(result_body["ok"], true);
+
+    let list_resp = list_handle.await.unwrap();
+    assert!(list_resp.ok);
+    assert_eq!(list_resp.id, action_id);
+    assert_eq!(list_resp.action, "list");
+    assert_eq!(list_resp.target_device, "linux-desk-1");
+    assert!(list_resp.delivered_sse);
+    assert!(!list_resp.timed_out);
+    assert_eq!(list_resp.message, "Listed 2 window(s)");
+    assert_eq!(list_resp.windows, Some(sample_windows));
+    assert!(
+        state.pending_window_actions.lock().unwrap().is_empty(),
+        "pending_window_actions should be empty after completion"
+    );
+
+    // 5. Desktop failure propagation (e.g., focus query with no matching window)
+    let focus_client = client.clone();
+    let focus_url = format!("{base}/desktop/window");
+    let focus_handle = tokio::spawn(async move {
+        focus_client
+            .post(&focus_url)
+            .header(header::AUTHORIZATION, auth)
+            .json(&WindowActionRequest {
+                action: "focus".to_string(),
+                device: Some("Main Workstation".to_string()),
+                query: Some("  nonexistent  ".to_string()),
+                from_peer: Some("agy-window-test".to_string()),
+                wait_ms: Some(2000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json::<WindowActionResponse>()
+            .await
+            .unwrap()
+    });
+
+    let (ev_name, ev) = desk_sse.next_named_event().await;
+    assert_eq!(ev_name.as_deref(), Some("window_action"));
+    let focus_id = match ev {
+        StreamEvent::WindowAction(wa) => {
+            assert_eq!(wa.action, "focus");
+            assert_eq!(wa.query.as_deref(), Some("nonexistent"));
+            assert_eq!(wa.target_device, "linux-desk-1");
+            wa.id
+        }
+        other => panic!("expected WindowAction event, got: {other:?}"),
+    };
+
+    let focus_res_post = client
+        .post(format!("{base}/desktop/window/result"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&WindowActionResult {
+            id: focus_id.clone(),
+            ok: false,
+            message: "No open window matching 'nonexistent'".to_string(),
+            windows: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(focus_res_post.status(), StatusCode::OK);
+
+    let focus_resp = focus_handle.await.unwrap();
+    assert!(!focus_resp.ok);
+    assert_eq!(focus_resp.id, focus_id);
+    assert!(focus_resp.delivered_sse);
+    assert!(!focus_resp.timed_out);
+    assert_eq!(focus_resp.message, "No open window matching 'nonexistent'");
+    assert_eq!(focus_resp.windows, None);
+    assert!(state.pending_window_actions.lock().unwrap().is_empty());
+
+    // 6. Timeout when desktop does not respond within wait_ms (clamped >= 500ms) cleans up map
+    let timeout_resp: WindowActionResponse = client
+        .post(format!("{base}/desktop/window"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&WindowActionRequest {
+            action: "minimize_all".to_string(),
+            device: None,
+            query: None,
+            from_peer: None,
+            wait_ms: Some(500),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!timeout_resp.ok);
+    assert!(timeout_resp.delivered_sse);
+    assert!(timeout_resp.timed_out);
+    assert_eq!(timeout_resp.message, "Desktop did not respond in time");
+    assert_eq!(timeout_resp.windows, None);
+    assert!(
+        state.pending_window_actions.lock().unwrap().is_empty(),
+        "pending_window_actions must be cleaned up after timeout"
+    );
+
+    // Drain the SSE event emitted for the timed-out action
+    let (ev_name, _) = desk_sse.next_named_event().await;
+    assert_eq!(ev_name.as_deref(), Some("window_action"));
+
+    // 7. Offline desktop target returns immediately with delivered_sse = false
+    let offline_resp: WindowActionResponse = client
+        .post(format!("{base}/desktop/window"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&WindowActionRequest {
+            action: "restore_all".to_string(),
+            device: Some("linux-desk-offline".to_string()),
+            query: None,
+            from_peer: None,
+            wait_ms: Some(5000),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!offline_resp.ok);
+    assert_eq!(offline_resp.target_device, "linux-desk-offline");
+    assert!(!offline_resp.delivered_sse);
+    assert!(!offline_resp.timed_out);
+    assert!(state.pending_window_actions.lock().unwrap().is_empty());
+
+    // 8. Validation rejections (400 Bad Request) and CSRF block (403 Forbidden) on result endpoint
+    let invalid_requests = [
+        base_req("unsupported_action"),
+        base_req("focus"),
+        WindowActionRequest {
+            query: Some("   ".to_string()),
+            ..base_req("minimize")
+        },
+        base_req("maximize"),
+        base_req("close"),
+        base_req("launch"),
+        WindowActionRequest {
+            query: Some("bad\ncontrol".to_string()),
+            ..base_req("focus")
+        },
+        WindowActionRequest {
+            query: Some("x".repeat(300)),
+            ..base_req("focus")
+        },
+    ];
+    for bad in invalid_requests {
+        let resp = client
+            .post(format!("{base}/desktop/window"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid window action {bad:?}"
+        );
+    }
+
+    let empty_result_id = client
+        .post(format!("{base}/desktop/window/result"))
+        .json(&WindowActionResult {
+            id: "   ".to_string(),
+            ok: true,
+            message: "ok".to_string(),
+            windows: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_result_id.status(), StatusCode::BAD_REQUEST);
+
+    let csrf_result = client
+        .post(format!("{base}/desktop/window/result"))
+        .header("sec-fetch-site", "cross-site")
+        .json(&WindowActionResult {
+            id: "wact-01CSRF".to_string(),
+            ok: true,
+            message: "ok".to_string(),
+            windows: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_result.status(), StatusCode::FORBIDDEN);
 }

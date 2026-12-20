@@ -12,6 +12,8 @@ import {
   type RecordingHudState,
   type RecordingIndicatorMode,
   type ScreenshotMode,
+  type WindowActionEvent,
+  type WindowActionResult,
   type WindowMode,
 } from './types';
 
@@ -583,4 +585,39 @@ export async function openExternalUrl(url: string): Promise<boolean> {
     return opened !== null;
   }
   return false;
+}
+
+export async function executeWindowAction(
+  event: WindowActionEvent,
+): Promise<WindowActionResult> {
+  if (!isTauri()) {
+    return {
+      id: event.id,
+      ok: false,
+      message: 'Remote window control is unavailable outside the desktop app.',
+    };
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<WindowActionResult>('execute_window_action', {
+    event: {
+      id: event.id,
+      action: event.action,
+      target_device: event.target_device,
+      query: event.query ?? null,
+      from_peer: event.from_peer ?? null,
+      created_at: event.created_at,
+    },
+  });
+}
+
+export async function getRemoteWindowControl(): Promise<boolean | null> {
+  const enabled = await invokeTauri<boolean>('get_remote_window_control');
+  return typeof enabled === 'boolean' ? enabled : null;
+}
+
+export async function setRemoteWindowControl(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return enabled;
+  const { invoke } = await import('@tauri-apps/api/core');
+  const saved = await invoke<boolean>('set_remote_window_control', { enabled });
+  return saved === true;
 }

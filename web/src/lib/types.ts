@@ -277,6 +277,42 @@ export interface OpenUrlResponse {
   push_sent: number;
 }
 
+export type WindowActionKind =
+  | 'minimize_all'
+  | 'restore_all'
+  | 'focus'
+  | 'minimize'
+  | 'maximize'
+  | 'close'
+  | 'list'
+  | 'launch';
+
+export interface WindowActionEvent {
+  type: 'window_action';
+  id: string;
+  action: WindowActionKind;
+  target_device: string;
+  query?: string | null;
+  from_peer?: string | null;
+  created_at: string;
+}
+
+export interface DesktopWindowInfo {
+  id: string;
+  title: string;
+  app: string;
+  active: boolean;
+  minimized: boolean;
+  maximized: boolean;
+}
+
+export interface WindowActionResult {
+  id: string;
+  ok: boolean;
+  message: string;
+  windows?: DesktopWindowInfo[];
+}
+
 export type BrowserActionKind =
   | 'scroll_down'
   | 'scroll_up'
@@ -673,7 +709,8 @@ export type StreamEvent =
     }
   | ({
       type: 'open_url';
-    } & OpenUrlEvent);
+    } & OpenUrlEvent)
+  | WindowActionEvent;
 
 export type ViewMode = 'inbox' | 'chat';
 
@@ -696,6 +733,7 @@ export type RecordingIndicatorMode = 'full' | 'compact' | 'pill';
 export interface DesktopConfig {
   recording_indicator?: RecordingIndicatorMode;
   ui_zoom?: number;
+  remote_window_control?: boolean;
   [key: string]: unknown;
 }
 

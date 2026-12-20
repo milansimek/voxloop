@@ -58,11 +58,13 @@ use voxloop_core::{
     TranscribeResponse, TtsModelInfo, UpdateDictionaryRequest, UpdateDispatchConfigRequest,
     UpdateSpeakerSettingsRequest, UpdateVoiceConfigRequest, UploadAttachmentResponse, VoiceMessage,
     VoicePreset, VoicePreviewRequest, VoicePreviewResponse, VoicesCatalogResponse, WaitResponse,
+    WindowActionEvent, WindowActionRequest, WindowActionResponse, WindowActionResult,
     clamp_link_label, derive_link_label, deterministic_friendly_name_for_peer,
     deterministic_voice_for_peer, is_google_chirp_voice, is_valid_attachment_id, new_attachment_id,
-    new_browser_action_id, new_message_id, new_open_url_id, normalize_pause_preset,
-    normalize_preferred_voice_provider, parse_duration, validate_browser_action_request,
-    validate_http_url, voice_matches_provider_preference,
+    new_browser_action_id, new_message_id, new_open_url_id, new_window_action_id,
+    normalize_pause_preset, normalize_preferred_voice_provider, parse_duration,
+    validate_browser_action_request, validate_http_url, validate_window_action_request,
+    voice_matches_provider_preference,
 };
 
 const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -171,7 +173,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/dispatch/match", post(match_dispatch_route))
         .route("/dispatch/send", post(send_dispatch_route))
         .route("/open", post(open_url_route))
-        .route("/browser/action", post(browser_action_route));
+        .route("/browser/action", post(browser_action_route))
+        .route("/desktop/window", post(window_action_route))
+        .route("/desktop/window/result", post(window_action_result_route));
 
     let mut router = Router::new()
         .nest(API_PREFIX, api)
@@ -2931,6 +2935,9 @@ fn format_sse_event(evt: &StreamEvent) -> Event {
         StreamEvent::BrowserAction(_) => {
             builder = builder.event("browser_action");
         }
+        StreamEvent::WindowAction(_) => {
+            builder = builder.event("window_action");
+        }
         _ => {}
     }
     builder
@@ -4051,4 +4058,107 @@ async fn browser_action_route(
         target_device,
         delivered_sse,
     }))
+}
+
+async fn window_action_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WindowActionRequest>,
+) -> Result<Json<WindowActionResponse>, ApiError> {
+    check_bearer_or_trusted_ui(&headers, state.config.token.as_deref())?;
+
+    let validated =
+        validate_window_action_request(&req).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let requested_device = req
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("linux");
+    let target_device = resolve_target_device(&state, Some(requested_device), false)?;
+
+    let event = WindowActionEvent {
+        id: new_window_action_id(),
+        action: validated.action.to_string(),
+        target_device: target_device.clone(),
+        query: validated.query,
+        from_peer: validated.from_peer,
+        created_at: Utc::now(),
+    };
+
+    let delivered_sse = state.is_device_connected(&target_device);
+    let pending = delivered_sse.then(|| state.register_pending_window_action(&event.id));
+
+    state.broadcast(StreamEvent::WindowAction(event.clone()));
+
+    tracing::info!(
+        action_id = %event.id,
+        action = %event.action,
+        target_device = %target_device,
+        delivered_sse,
+        query = ?event.query,
+        from_peer = ?event.from_peer,
+        "desktop window action dispatched"
+    );
+
+    let Some((rx, _guard)) = pending else {
+        let message = format!(
+            "Target desktop device '{target_device}' is not connected to the live event stream"
+        );
+        return Ok(Json(WindowActionResponse {
+            ok: false,
+            id: event.id,
+            action: event.action,
+            target_device,
+            delivered_sse: false,
+            timed_out: false,
+            message,
+            windows: None,
+        }));
+    };
+
+    let wait_duration = Duration::from_millis(validated.wait_ms);
+    match tokio::time::timeout(wait_duration, rx).await {
+        Ok(Ok(result)) => Ok(Json(WindowActionResponse {
+            ok: result.ok,
+            id: event.id,
+            action: event.action,
+            target_device,
+            delivered_sse: true,
+            timed_out: false,
+            message: result.message,
+            windows: result.windows,
+        })),
+        Ok(Err(_)) | Err(_) => Ok(Json(WindowActionResponse {
+            ok: false,
+            id: event.id,
+            action: event.action,
+            target_device,
+            delivered_sse: true,
+            timed_out: true,
+            message: "Desktop did not respond in time".to_string(),
+            windows: None,
+        })),
+    }
+}
+
+async fn window_action_result_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<WindowActionResult>,
+) -> Result<Json<OkResponse>, ApiError> {
+    check_sec_fetch_site(&headers)?;
+
+    if req.id.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "window action result id must not be empty",
+        ));
+    }
+
+    let delivered = state.complete_pending_window_action(req);
+    if !delivered {
+        tracing::debug!("received desktop window action result with no active waiter");
+    }
+
+    Ok(Json(OkResponse { ok: true }))
 }

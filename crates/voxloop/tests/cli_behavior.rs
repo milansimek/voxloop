@@ -10,10 +10,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use voxloop_core::{
     AttachmentRef, BrowserActionRequest, BrowserActionResponse, CreateMessageRequest,
-    CreateMessageResponse, DeviceInfo, DispatchWaitResponse, HarnessKind, InboundDispatch,
-    MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
+    CreateMessageResponse, DesktopWindowInfo, DeviceInfo, DispatchWaitResponse, HarnessKind,
+    InboundDispatch, MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
     RegisterSessionRequest, ReplyRequest, ReplyResponse, ReplyVia, RoutableSession, SessionSource,
-    VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse,
+    VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse, WindowActionRequest,
+    WindowActionResponse,
 };
 
 fn voxloop_bin() -> &'static str {
@@ -2542,4 +2543,188 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
     assert_eq!(tv_devices[0].device_id, "tv-living-1");
     assert_eq!(tv_devices[0].label, "Living Room");
     assert!(tv_devices[0].online);
+}
+
+#[tokio::test]
+async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. voxloop window list (human-readable table)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/desktop/window");
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "list");
+            assert_eq!(parsed.device.as_deref(), Some("linux"));
+            assert_eq!(parsed.query, None);
+            let resp = WindowActionResponse {
+                ok: true,
+                id: "wact-01LIST".to_string(),
+                action: "list".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Listed 2 window(s)".to_string(),
+                windows: Some(vec![
+                    DesktopWindowInfo {
+                        id: "{w-1}".to_string(),
+                        title: "Mozilla Firefox".to_string(),
+                        app: "firefox".to_string(),
+                        active: true,
+                        minimized: false,
+                        maximized: true,
+                    },
+                    DesktopWindowInfo {
+                        id: "{w-2}".to_string(),
+                        title: "Terminal".to_string(),
+                        app: "konsole".to_string(),
+                        active: false,
+                        minimized: true,
+                        maximized: false,
+                    },
+                ]),
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 2. voxloop window focus Visual Studio Code --device Workstation --json
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.target, "/api/v1/voice/desktop/window");
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "focus");
+            assert_eq!(parsed.device.as_deref(), Some("Workstation"));
+            assert_eq!(parsed.query.as_deref(), Some("Visual Studio Code"));
+            let resp = WindowActionResponse {
+                ok: true,
+                id: "wact-02FOCUS".to_string(),
+                action: "focus".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Focused Visual Studio Code".to_string(),
+                windows: None,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 3. voxloop window minimize-all (returns ok: false -> non-zero exit)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "minimize_all");
+            assert_eq!(parsed.device.as_deref(), Some("linux"));
+            let resp = WindowActionResponse {
+                ok: false,
+                id: "wact-03FAIL".to_string(),
+                action: "minimize_all".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Remote window control is disabled in desktop settings".to_string(),
+                windows: None,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 4. voxloop window launch firefox (returns timed_out: true -> exit 4)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "launch");
+            assert_eq!(parsed.query.as_deref(), Some("firefox"));
+            let resp = WindowActionResponse {
+                ok: false,
+                id: "wact-04TIMEOUT".to_string(),
+                action: "launch".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: true,
+                message: "Desktop did not respond in time".to_string(),
+                windows: None,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let url_clone = server_url.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        // Local validation rejection (whitespace-only query) does not hit server
+        let bad_query = Command::new(voxloop_bin())
+            .args(["window", "focus", "   ", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let list_out = Command::new(voxloop_bin())
+            .args(["window", "list", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let focus_out = Command::new(voxloop_bin())
+            .args([
+                "window",
+                "focus",
+                "Visual",
+                "Studio",
+                "Code",
+                "--device",
+                "Workstation",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+
+        let fail_out = Command::new(voxloop_bin())
+            .args(["window", "minimize-all", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let timeout_out = Command::new(voxloop_bin())
+            .args(["window", "launch", "firefox", "--json", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        (bad_query, list_out, focus_out, fail_out, timeout_out)
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let (bad_query, list_out, focus_out, fail_out, timeout_out) = results;
+
+    assert_eq!(bad_query.status.code(), Some(1));
+
+    assert_eq!(list_out.status.code(), Some(0));
+    let list_stdout = String::from_utf8(list_out.stdout).unwrap();
+    assert!(list_stdout.contains("STATE"));
+    assert!(list_stdout.contains("active,max"));
+    assert!(list_stdout.contains("firefox"));
+    assert!(list_stdout.contains("Mozilla Firefox"));
+    assert!(list_stdout.contains("min"));
+    assert!(list_stdout.contains("konsole"));
+
+    assert_eq!(focus_out.status.code(), Some(0));
+    let focus_json: WindowActionResponse = serde_json::from_slice(&focus_out.stdout).unwrap();
+    assert!(focus_json.ok);
+    assert_eq!(focus_json.id, "wact-02FOCUS");
+
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_stderr = String::from_utf8(fail_out.stderr).unwrap();
+    assert!(fail_stderr.contains("Remote window control is disabled"));
+
+    assert_eq!(timeout_out.status.code(), Some(4));
+    let timeout_json: WindowActionResponse = serde_json::from_slice(&timeout_out.stdout).unwrap();
+    assert!(!timeout_json.ok);
+    assert!(timeout_json.timed_out);
 }

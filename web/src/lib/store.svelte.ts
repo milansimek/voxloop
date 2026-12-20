@@ -16,6 +16,7 @@ import {
   markAllMessagesRead,
   matchDispatchTarget,
   normalizeBaseUrl,
+  postWindowActionResult,
   registerDevice,
   sendDispatch,
   sendReply,
@@ -51,16 +52,19 @@ import {
   configureTauriPttShortcut,
   defaultDeviceLabel,
   detectPlatform,
+  executeWindowAction,
   fetchTauriPopoverMonitor,
   fetchTauriPopoverSize,
   fetchTauriPttStatus,
   fetchTauriWindowMode,
+  getRemoteWindowControl,
   hideRecordingOverlay,
   isNativeAndroidShell,
   isSafeExternalUrl,
   isTauri,
   listTauriMonitors,
   openExternalUrl,
+  setRemoteWindowControl,
   setTauriPopoverMonitor,
   setTauriPopoverSize,
   setTauriRecordingIndicator,
@@ -137,6 +141,8 @@ import {
   type VoiceProviderPreference,
   type VoicesCatalogResponse,
   type ViewMode,
+  type WindowActionEvent,
+  type WindowActionResult,
   type WindowMode,
 } from './types';
 
@@ -176,6 +182,7 @@ const STREAM_EVENT_TYPES = [
   'dnd_changed',
   'session_order_updated',
   'open_url',
+  'window_action',
 ] as const;
 
 function randomId(): string {
@@ -626,6 +633,8 @@ export class VoxLoopStore {
   monitorsSaving = $state(false);
   popoverSize = $state<PopoverSize>('medium');
   popoverSizeSaving = $state(false);
+  remoteWindowControl = $state(true);
+  remoteWindowControlSaving = $state(false);
 
   settingsOpen = $state(false);
   tvRemoteOpen = $state(false);
@@ -1082,6 +1091,7 @@ export class VoxLoopStore {
       void this.syncInitialWindowMode();
       void this.syncInitialRecordingIndicator();
       void this.refreshMonitors();
+      void this.refreshRemoteWindowControl();
       if (this.platform === 'linux') {
         void this.syncDesktopHotkeys();
       } else {
@@ -1851,6 +1861,38 @@ export class VoxLoopStore {
       );
     } finally {
       this.monitorsSaving = false;
+    }
+  }
+
+  async refreshRemoteWindowControl(): Promise<void> {
+    if (!this.desktopRuntime || this.disposed) return;
+    const enabled = await getRemoteWindowControl();
+    if (this.disposed || enabled === null) return;
+    this.remoteWindowControl = enabled;
+  }
+
+  async setRemoteWindowControl(enabled: boolean): Promise<void> {
+    if (!this.desktopRuntime || this.remoteWindowControlSaving) return;
+    this.remoteWindowControlSaving = true;
+    try {
+      const saved = await setRemoteWindowControl(enabled);
+      if (this.disposed) return;
+      this.remoteWindowControl = saved;
+      this.showToast(
+        saved ? 'Remote window control enabled.' : 'Remote window control disabled.',
+        'ok',
+      );
+    } catch (err) {
+      this.showToast(
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string' && err.trim()
+            ? err
+            : 'Could not update remote window control setting.',
+        'error',
+      );
+    } finally {
+      this.remoteWindowControlSaving = false;
     }
   }
 
@@ -3580,11 +3622,16 @@ export class VoxLoopStore {
         }
       };
 
-      const handleRaw = (rawData: string) => {
+      const handleRaw = (rawData: string, fallbackType?: StreamEvent['type']) => {
         touchActivity();
         if (!rawData) return;
         try {
-          const event = JSON.parse(rawData) as StreamEvent;
+          const parsed = JSON.parse(rawData) as Record<string, unknown>;
+          const event = (
+            typeof parsed.type === 'string' || !fallbackType
+              ? parsed
+              : { ...parsed, type: fallbackType }
+          ) as StreamEvent;
           this.applyStreamEvent(event);
         } catch {
           // Ignore non-JSON keepalive comments
@@ -3602,7 +3649,7 @@ export class VoxLoopStore {
       for (const evtName of STREAM_EVENT_TYPES) {
         es.addEventListener(evtName, (ev: Event) => {
           const msgEv = ev as MessageEvent<string>;
-          handleRaw(msgEv.data);
+          handleRaw(msgEv.data, evtName);
         });
       }
 
@@ -3829,6 +3876,35 @@ export class VoxLoopStore {
         this.handleOpenUrlEvent(event);
         break;
       }
+
+      case 'window_action': {
+        this.handleWindowActionEvent(event);
+        break;
+      }
+    }
+  }
+
+  private handleWindowActionEvent(event: WindowActionEvent): void {
+    if (!isTauri()) return;
+    if (event.target_device !== this.deviceId) return;
+    void this.runWindowAction(event);
+  }
+
+  private async runWindowAction(event: WindowActionEvent): Promise<void> {
+    let result: WindowActionResult;
+    try {
+      result = await executeWindowAction(event);
+    } catch (err) {
+      result = {
+        id: event.id,
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      };
+    }
+    try {
+      await postWindowActionResult(this.baseUrl, result);
+    } catch {
+      // Ignore transient network errors posting window action results
     }
   }
 

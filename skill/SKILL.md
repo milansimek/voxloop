@@ -146,6 +146,31 @@ voxloop tv type "search query" --submit
 voxloop tv home
 ```
 
+## Remote KDE desktop window control (`voxloop window`)
+
+When the user asks to list, focus, minimize, maximize, close windows, or launch an app on their KDE Plasma Linux desktop (running the VoxLoop desktop app):
+
+- **Explicit opt-in ONLY** — only run `voxloop window` when the user asks (never close or disrupt windows unsolicited).
+- Target defaults to `--device linux`, or pass `--device <device_id>` / custom device name.
+
+```bash
+# List open windows on the desktop
+voxloop window list
+
+# Minimize or restore all windows
+voxloop window minimize-all
+voxloop window restore-all
+
+# Focus, minimize, maximize, or gracefully close a window by app name or title
+voxloop window focus firefox
+voxloop window minimize konsole
+voxloop window maximize code
+voxloop window close spotify
+
+# Launch a desktop application
+voxloop window launch dolphin
+```
+
 ## Common Commands
 
 ```bash

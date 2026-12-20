@@ -7,6 +7,7 @@ mod hotkey_macos;
 #[cfg(target_os = "windows")]
 mod hotkey_windows;
 mod tray;
+mod window_control;
 
 use crate::audio_capture::NativeAudioCapture;
 use crate::hotkey::HotkeyManager;
@@ -23,7 +24,8 @@ use tracing::{info, warn};
 use voxloop_desktop_core::{
     DEFAULT_TRANSITION_SUPPRESS_MS, DesktopConfig, HUD_ACTION_EVENT, HUD_STATE_EVENT, HotkeyConfig,
     MIN_FLOATING_HEIGHT, MIN_FLOATING_WIDTH, MonitorInfo, PopoverSize, RecordingIndicatorMode,
-    ScreenshotMode, WINDOW_MODE_CHANGED_EVENT, WindowMode, clamp_ui_zoom, encode_base64,
+    ScreenshotMode, WINDOW_MODE_CHANGED_EVENT, WindowActionEvent, WindowActionResult, WindowMode,
+    clamp_ui_zoom, encode_base64,
 };
 
 const HOTKEY_CONFIG_FILENAME: &str = "hotkey.json";
@@ -814,6 +816,50 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
     result
 }
 
+/// Return whether remote desktop window control is enabled.
+#[tauri::command]
+fn get_remote_window_control(state: State<'_, AppState>) -> Result<bool, String> {
+    let tray_state = state
+        .tray
+        .lock()
+        .map_err(|_| "tray state lock poisoned".to_string())?;
+    Ok(tray_state.remote_window_control)
+}
+
+/// Enable or disable remote desktop window control, persisting `window.json`.
+#[tauri::command]
+fn set_remote_window_control(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let next_cfg = {
+        let mut tray_state = state
+            .tray
+            .lock()
+            .map_err(|_| "tray state lock poisoned".to_string())?;
+        tray_state.remote_window_control = enabled;
+        tray_state.desktop_config()
+    };
+    persist_desktop_config(&app, &next_cfg);
+    Ok(enabled)
+}
+
+/// Execute a remote `window_action` SSE event on the local desktop and return the structured
+/// `WindowActionResult` payload ready to post to `POST /api/v1/voice/desktop/window/result`.
+#[tauri::command]
+async fn execute_window_action(
+    state: State<'_, AppState>,
+    event: WindowActionEvent,
+) -> Result<WindowActionResult, String> {
+    let enabled = state
+        .tray
+        .lock()
+        .map(|t| t.remote_window_control)
+        .unwrap_or(true);
+    Ok(window_control::execute_window_action(event, enabled).await)
+}
+
 const MAX_EXTERNAL_URL_CHARS: usize = 4096;
 
 fn validate_external_url(raw: &str) -> Result<String, String> {
@@ -1294,6 +1340,9 @@ pub fn run() {
             cancel_native_recording,
             capture_screenshot,
             open_external_url,
+            get_remote_window_control,
+            set_remote_window_control,
+            execute_window_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running VoxLoop desktop application");

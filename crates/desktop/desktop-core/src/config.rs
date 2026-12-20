@@ -265,6 +265,10 @@ const fn default_ui_zoom() -> f64 {
     DEFAULT_UI_ZOOM
 }
 
+const fn default_remote_window_control() -> bool {
+    true
+}
+
 /// Clamp and normalize a WebView zoom factor to `MIN_UI_ZOOM..=MAX_UI_ZOOM`,
 /// rounding cleanly to the nearest `0.05` (2 decimals) and falling back to
 /// `DEFAULT_UI_ZOOM` for non-finite inputs.
@@ -290,6 +294,8 @@ pub struct DesktopConfig {
     pub recording_indicator: RecordingIndicatorMode,
     #[serde(default = "default_ui_zoom")]
     pub ui_zoom: f64,
+    #[serde(default = "default_remote_window_control")]
+    pub remote_window_control: bool,
 }
 
 impl Default for DesktopConfig {
@@ -300,6 +306,7 @@ impl Default for DesktopConfig {
             popover_size: PopoverSize::default(),
             recording_indicator: RecordingIndicatorMode::default(),
             ui_zoom: DEFAULT_UI_ZOOM,
+            remote_window_control: true,
         }
     }
 }
@@ -749,12 +756,13 @@ mod tests {
                 popover_size: PopoverSize::Medium,
                 recording_indicator: RecordingIndicatorMode::Full,
                 ui_zoom: DEFAULT_UI_ZOOM,
+                remote_window_control: true,
             }
         );
         let minimal_json = serde_json::to_string(&minimal).unwrap();
         assert_eq!(
             minimal_json,
-            r#"{"mode":"floating","popover_size":"medium","recording_indicator":"full","ui_zoom":1.0}"#
+            r#"{"mode":"floating","popover_size":"medium","recording_indicator":"full","ui_zoom":1.0,"remote_window_control":true}"#
         );
 
         // Full config with popover_monitor + popover_size + recording_indicator + ui_zoom roundtrips
@@ -764,11 +772,12 @@ mod tests {
             popover_size: PopoverSize::Large,
             recording_indicator: RecordingIndicatorMode::Compact,
             ui_zoom: 1.2,
+            remote_window_control: false,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(
             json,
-            r#"{"mode":"popover","popover_monitor":"DP-2","popover_size":"large","recording_indicator":"compact","ui_zoom":1.2}"#
+            r#"{"mode":"popover","popover_monitor":"DP-2","popover_size":"large","recording_indicator":"compact","ui_zoom":1.2,"remote_window_control":false}"#
         );
         let back: DesktopConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, cfg);

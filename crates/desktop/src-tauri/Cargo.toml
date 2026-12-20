@@ -1,6 +1,6 @@
 [package]
 name = "voxloop-desktop"
-version = "0.3.27"
+version = "0.3.29"
 edition = "2024"
 license = "MIT"
 description = "VoxLoop desktop system tray application (Tauri v2)"

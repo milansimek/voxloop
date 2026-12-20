@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import { previewVoicePreset, resolveAudioUrl } from '../lib/api';
+  import { countSessionConversationTurns } from '../lib/conversation';
   import {
     compareCreatedDesc,
     findVoicePreset,
@@ -568,6 +569,11 @@
         {@const isRenaming = renamingPeer === session.peer}
         {@const isDefault = isDefaultSession(session)}
         {@const isPinned = isPinnedSession(session)}
+        {@const historyCount = countSessionConversationTurns(
+          session.peer,
+          store.messages,
+          store.dispatches,
+        )}
         {@const hostProject = [session.host, session.project].filter(Boolean).join(' · ')}
 
         <article class="vi-session-card" role="listitem">
@@ -993,6 +999,29 @@
                 <polygon points="22 2 15 22 11 13 2 9 22 2" />
               </svg>
               <span>{isPinned ? 'Pinned in composer' : 'Message'}</span>
+            </button>
+
+            <button
+              type="button"
+              class="vi-session-action-btn"
+              aria-pressed={store.activeThreadPeer === session.peer}
+              title={`View conversation history with ${title}`}
+              onclick={() => store.openSessionThread(session.peer)}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.1"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+              </svg>
+              <span>History{#if historyCount > 0}{' '}({historyCount}){/if}</span>
             </button>
 
             <button

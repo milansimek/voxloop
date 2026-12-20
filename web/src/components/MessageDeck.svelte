@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolveAttachmentUrl } from '../lib/api';
   import type { AudioQueue } from '../lib/audio.svelte';
+  import { countSessionConversationTurns } from '../lib/conversation';
   import type { VoxLoopStore } from '../lib/store.svelte';
   import { isSafeExternalUrl, isTauri, openExternalUrl } from '../lib/tauri';
   import {
@@ -32,6 +33,10 @@
       : null,
   );
   const dispatchNickname = $derived(dispatch ? store.getSessionNickname(dispatch.peer) : null);
+  const activePeer = $derived(dispatch ? dispatch.peer : (message?.agent_peer ?? null));
+  const activePeerTurnCount = $derived(
+    activePeer ? countSessionConversationTurns(activePeer, store.messages, store.dispatches) : 0,
+  );
 
   const safeLinks = $derived.by(() => {
     if (!message?.links?.length) return [];
@@ -193,22 +198,46 @@
     {/if}
 
     <div class="vi-deck-actions">
-      {#if store.waitingMessages.length > 0}
+      <button
+        type="button"
+        class="vi-thread-open-btn"
+        title={`Open conversation history with ${dispatchNickname || dispatch.peer}`}
+        onclick={() => store.openSessionThread(dispatch.peer)}
+      >
+        <svg
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.1"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+        </svg>
+        <span>History{#if activePeerTurnCount > 0}{' '}({activePeerTurnCount}){/if}</span>
+      </button>
+
+      <div class="vi-deck-actions-right">
+        {#if store.waitingMessages.length > 0}
+          <button
+            type="button"
+            class="vi-ack-btn"
+            onclick={() => store.selectMessage(store.waitingMessages[0].id)}
+          >
+            Back to waiting ({store.waitingMessages.length})
+          </button>
+        {/if}
         <button
           type="button"
           class="vi-ack-btn"
-          onclick={() => store.selectMessage(store.waitingMessages[0].id)}
+          onclick={() => pinDispatchTarget(dispatch)}
         >
-          Back to waiting ({store.waitingMessages.length})
+          Send another
         </button>
-      {/if}
-      <button
-        type="button"
-        class="vi-ack-btn"
-        onclick={() => pinDispatchTarget(dispatch)}
-      >
-        Send another
-      </button>
+      </div>
     </div>
   </section>
 {:else if message}
@@ -302,6 +331,28 @@
       <div class="vi-deck-actions">
         <button
           type="button"
+          class="vi-thread-open-btn"
+          title={`Open conversation history with ${messageNickname || message.agent_peer}`}
+          onclick={() => store.openSessionThread(message.agent_peer)}
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.1"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>History{#if activePeerTurnCount > 0}{' '}({activePeerTurnCount}){/if}</span>
+        </button>
+
+        <button
+          type="button"
           class="vi-discard-btn"
           disabled={store.replyBusy}
           title="Discard this waiting question without replying"
@@ -331,6 +382,28 @@
       <div class="vi-deck-actions">
         <button
           type="button"
+          class="vi-thread-open-btn"
+          title={`Open conversation history with ${messageNickname || message.agent_peer}`}
+          onclick={() => store.openSessionThread(message.agent_peer)}
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.1"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>History{#if activePeerTurnCount > 0}{' '}({activePeerTurnCount}){/if}</span>
+        </button>
+
+        <button
+          type="button"
           class="vi-ack-btn"
           disabled={store.replyBusy}
           title="Acknowledge and dismiss this notification"
@@ -352,15 +425,40 @@
           <span>Acknowledge</span>
         </button>
       </div>
-    {:else if message.status === 'replied' && (message.reply_text || (message.reply_attachments && message.reply_attachments.length > 0))}
-      <div class="vi-replied-box" role="status">
-        <strong>Sent via {formatReplyVia(message.reply_via)}</strong>
-        {#if message.reply_text}
-          <span>“{message.reply_text}”</span>
-        {/if}
-        {#if message.reply_attachments && message.reply_attachments.length > 0}
-          {@render attachmentGallery(message.reply_attachments, 'Reply attachments')}
-        {/if}
+    {:else}
+      {#if message.status === 'replied' && (message.reply_text || (message.reply_attachments && message.reply_attachments.length > 0))}
+        <div class="vi-replied-box" role="status">
+          <strong>Sent via {formatReplyVia(message.reply_via)}</strong>
+          {#if message.reply_text}
+            <span>“{message.reply_text}”</span>
+          {/if}
+          {#if message.reply_attachments && message.reply_attachments.length > 0}
+            {@render attachmentGallery(message.reply_attachments, 'Reply attachments')}
+          {/if}
+        </div>
+      {/if}
+      <div class="vi-deck-actions">
+        <button
+          type="button"
+          class="vi-thread-open-btn"
+          title={`Open conversation history with ${messageNickname || message.agent_peer}`}
+          onclick={() => store.openSessionThread(message.agent_peer)}
+        >
+          <svg
+            width="12"
+            height="12"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.1"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>History{#if activePeerTurnCount > 0}{' '}({activePeerTurnCount}){/if}</span>
+        </button>
       </div>
     {/if}
   </section>

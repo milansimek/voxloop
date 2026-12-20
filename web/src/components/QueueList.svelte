@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { buildSessionHistoryOptions } from '../lib/conversation';
   import { compareCreatedDesc, type VoxLoopStore } from '../lib/store.svelte';
   import {
     attachmentDisplayName,
@@ -12,7 +13,7 @@
 
   let { store }: { store: VoxLoopStore } = $props();
 
-  const MAX_VISIBLE_ITEMS = 30;
+  const MAX_VISIBLE_ITEMS = 60;
 
   type QueueEntry =
     | { kind: 'message'; key: string; sortAt: string; message: VoiceMessage }
@@ -56,6 +57,24 @@
 
   const recentCount = $derived(store.resolvedMessages.length + store.dispatches.length);
   const hasUnread = $derived(store.unreadCount > 0 || store.waitingMessages.length > 0);
+  const sessionOptions = $derived(
+    buildSessionHistoryOptions(
+      store.sessions,
+      store.messages,
+      store.dispatches,
+      store.sessionNicknames,
+    ),
+  );
+
+  function handleSessionSelect(ev: Event): void {
+    const select = ev.currentTarget as HTMLSelectElement;
+    const peer = select.value;
+    if (peer) {
+      store.openSessionThread(peer);
+    } else {
+      store.closeSessionThread();
+    }
+  }
 
   function dotClass(msg: VoiceMessage): string {
     if (msg.status === 'waiting') {
@@ -126,20 +145,37 @@
       <div class="vi-queue-head-meta">
         <span class="vi-queue-label">Queue</span>
         <span class="vi-queue-counts">
-          {store.waitingMessages.length} waiting{#if store.dispatches.length > 0 && store.resolvedMessages.length === 0} · {store.dispatches.length} sent{:else if recentCount > 0} · {recentCount} recent{#if store.dispatches.length > 0 && !hasUnread} ({store.dispatches.length} sent){/if}{/if}
+          {store.waitingMessages.length} waiting{#if store.dispatches.length > 0 && store.resolvedMessages.length === 0} · {store.dispatches.length}<span class="vi-queue-count-word"> sent</span>{:else if recentCount > 0} · {recentCount}<span class="vi-queue-count-word"> recent</span>{#if store.dispatches.length > 0 && !hasUnread} <span class="vi-queue-count-word">({store.dispatches.length} sent)</span>{/if}{/if}
         </span>
       </div>
-      {#if hasUnread}
-        <button
-          type="button"
-          class="vi-queue-mark-all"
-          disabled={store.markingAllRead || !store.canCompose}
-          onclick={() => void store.markAllMessagesRead()}
-          title="Mark all waiting messages as read"
-        >
-          {store.markingAllRead ? 'Marking…' : 'Mark all read'}
-        </button>
-      {/if}
+      <div class="vi-queue-head-actions">
+        {#if sessionOptions.length > 0}
+          <select
+            class="vi-queue-session-select"
+            aria-label="Open session conversation thread"
+            value={store.activeThreadPeer ?? ''}
+            onchange={handleSessionSelect}
+          >
+            <option value="">Threads</option>
+            {#each sessionOptions as opt (opt.peer)}
+              <option value={opt.peer}>
+                {opt.label}{opt.turnCount > 0 ? ` (${opt.turnCount})` : ''}
+              </option>
+            {/each}
+          </select>
+        {/if}
+        {#if hasUnread}
+          <button
+            type="button"
+            class="vi-queue-mark-all"
+            disabled={store.markingAllRead || !store.canCompose}
+            onclick={() => void store.markAllMessagesRead()}
+            title="Mark all waiting messages as read"
+          >
+            {store.markingAllRead ? 'Marking…' : 'Mark all read'}
+          </button>
+        {/if}
+      </div>
     </div>
 
     {#each visibleItems as item (item.key)}

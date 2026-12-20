@@ -452,6 +452,7 @@ export class VoxLoopStore {
   unreadCount = $state(0);
   selectedMessageId = $state<string | null>(null);
   selectedDispatchId = $state<string | null>(null);
+  activeThreadPeer = $state<string | null>(null);
   connectionState = $state<ConnectionState>('connecting');
   serverConfig = $state<ServerConfigInfo | null>(null);
   configError = $state<string | null>(null);
@@ -549,6 +550,7 @@ export class VoxLoopStore {
     | null = null;
   private disposed = false;
   private sharedAttachmentBound = false;
+  private threadAutoPinnedPeer: string | null = null;
 
   private readonly handleSharedAttachmentEvent = (ev: Event): void => {
     if (this.disposed) return;
@@ -718,6 +720,14 @@ export class VoxLoopStore {
   }
 
   get canReplyToActive(): boolean {
+    if (this.activeThreadPeer) {
+      return Boolean(
+        !this.activeDispatch &&
+          this.activeMessage &&
+          this.activeMessage.agent_peer === this.activeThreadPeer &&
+          this.activeMessage.status === 'waiting',
+      );
+    }
     return Boolean(!this.activeDispatch && this.activeMessage && this.activeMessage.status === 'waiting');
   }
 
@@ -894,6 +904,7 @@ export class VoxLoopStore {
   }
 
   selectMessage(id: string): void {
+    this.clearThreadViewState();
     this.selectedDispatchId = null;
     this.selectedMessageId = id;
     this.settingsOpen = false;
@@ -907,13 +918,69 @@ export class VoxLoopStore {
   }
 
   selectDispatch(id: string): void {
+    this.clearThreadViewState();
     this.selectedDispatchId = id;
     this.settingsOpen = false;
     this.activeTab = 'queue';
     void this.refreshSessions();
   }
 
+  openSessionThread(peer: string): void {
+    const cleanPeer = peer.trim();
+    if (!cleanPeer) return;
+    this.activeThreadPeer = cleanPeer;
+    this.selectedDispatchId = null;
+    this.settingsOpen = false;
+    this.activeTab = 'queue';
+
+    const peerMessages = this.messages.filter((m) => m.agent_peer === cleanPeer);
+    const waitingAsk = peerMessages.find((m) => m.status === 'waiting' && m.mode === 'ask');
+    const waitingAny = waitingAsk ?? peerMessages.find((m) => m.status === 'waiting');
+    if (waitingAny) {
+      this.selectedMessageId = waitingAny.id;
+      this.composerModePreference = 'reply';
+    } else if (peerMessages[0]) {
+      this.selectedMessageId = peerMessages[0].id;
+    }
+
+    const latestMsg = peerMessages[0];
+    const latestDisp = this.dispatches.find((d) => d.peer === cleanPeer);
+    const preferredSource = this.resolveSessionSourceForPeer(cleanPeer);
+    const preferredLabel =
+      this.getSessionNickname(cleanPeer) ??
+      latestMsg?.session_title ??
+      latestDisp?.title ??
+      undefined;
+    const baseSession = this.resolveSessionForPeer(cleanPeer, preferredSource, preferredLabel);
+    const targetSession: RoutableSession = {
+      ...baseSession,
+      project: baseSession.project || latestMsg?.project || latestDisp?.project || '',
+      host: baseSession.host || latestMsg?.host || '',
+      harness: baseSession.harness !== 'other' ? baseSession.harness : (latestMsg?.harness ?? 'other'),
+    };
+    this.pinnedDispatchTarget = targetSession;
+    this.threadAutoPinnedPeer = cleanPeer;
+    void this.refreshSessions();
+  }
+
+  closeSessionThread(): void {
+    this.clearThreadViewState();
+  }
+
+  private clearThreadViewState(): void {
+    const prevAutoPeer = this.threadAutoPinnedPeer;
+    this.activeThreadPeer = null;
+    this.threadAutoPinnedPeer = null;
+    if (prevAutoPeer && this.pinnedDispatchTarget?.peer === prevAutoPeer) {
+      this.pinnedDispatchTarget = null;
+    }
+  }
+
   setActiveTab(tab: 'queue' | 'sessions'): void {
+    if (tab === 'queue' && this.activeTab === 'queue' && this.activeThreadPeer) {
+      this.closeSessionThread();
+      return;
+    }
     this.activeTab = tab;
     if (tab === 'sessions') {
       void this.refreshSessions();
@@ -932,6 +999,7 @@ export class VoxLoopStore {
 
   setPinnedDispatchTarget(session: RoutableSession | null): void {
     this.pinnedDispatchTarget = session;
+    this.threadAutoPinnedPeer = null;
   }
 
   setStickyTarget(
@@ -1769,7 +1837,11 @@ export class VoxLoopStore {
         target.source,
         this.formatHandsFreeSessionLabel(target),
       );
-      if (!opts?.preserveSelection && (this.waitingMessages.length === 0 || wasDispatchMode)) {
+      if (
+        !this.activeThreadPeer &&
+        !opts?.preserveSelection &&
+        (this.waitingMessages.length === 0 || wasDispatchMode)
+      ) {
         this.selectDispatch(resp.id);
       } else {
         void this.refreshSessions();
@@ -3044,6 +3116,16 @@ export class VoxLoopStore {
           if (!this.activeDispatch && !this.selectedMessageId && prevActiveMessageId) {
             this.selectedMessageId = prevActiveMessageId;
           }
+        } else if (this.activeThreadPeer) {
+          if (
+            event.message.agent_peer === this.activeThreadPeer &&
+            !alreadyKnown &&
+            event.message.status === 'waiting' &&
+            !viewingWaitingAsk
+          ) {
+            this.selectedDispatchId = null;
+            this.selectedMessageId = event.message.id;
+          }
         } else if (!alreadyKnown && event.message.status === 'waiting' && !viewingWaitingAsk) {
           this.selectedDispatchId = null;
           this.selectedMessageId = event.message.id;
@@ -3258,10 +3340,13 @@ export class VoxLoopStore {
 
   private advanceSelectionAfterResolve(resolvedId: string): void {
     if (this.selectedMessageId !== resolvedId) return;
+    const threadPeer = this.activeThreadPeer;
     // Prefer another blocking `ask` question; otherwise advance only to a waiting message
     // strictly newer than the resolved card (e.g. one that arrived mid-recording) so we
     // never jump backwards to old notifications.
-    const nextAsk = this.waitingAskMessages[0];
+    const nextAsk = threadPeer
+      ? this.waitingAskMessages.find((m) => m.agent_peer === threadPeer)
+      : this.waitingAskMessages[0];
     if (nextAsk) {
       this.selectedMessageId = nextAsk.id;
       return;
@@ -3270,6 +3355,7 @@ export class VoxLoopStore {
     const resolvedTs = resolved ? Date.parse(resolved.created_at) : Number.NaN;
     if (!Number.isNaN(resolvedTs)) {
       const newerWaiting = this.waitingMessages.find((m) => {
+        if (threadPeer && m.agent_peer !== threadPeer) return false;
         const ts = Date.parse(m.created_at);
         return !Number.isNaN(ts) && ts > resolvedTs;
       });

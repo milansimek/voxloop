@@ -192,6 +192,8 @@ select:focus-visible {
 
 .vi-viewport[data-native-android='true'] {
   padding: 0;
+  height: 100%;
+  min-height: 100%;
   align-items: stretch;
   justify-content: stretch;
 }
@@ -200,13 +202,13 @@ select:focus-visible {
   width: 100%;
   max-width: none;
   max-height: none;
-  height: 100dvh;
-  min-height: 100dvh;
+  height: 100%;
+  min-height: 100%;
   border-radius: 0;
   border: 0;
   box-shadow: none;
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-top: 0;
+  padding-bottom: 0;
 }
 
 @media (max-width: 520px) {
@@ -225,6 +227,53 @@ select:focus-visible {
     box-shadow: none;
     padding-top: env(safe-area-inset-top, 0px);
     padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .vi-viewport[data-native-android='true'] .vi-shell {
+    height: 100%;
+    min-height: 100%;
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  .vi-tabs {
+    padding: 5px 11px;
+  }
+
+  .vi-deck {
+    padding: 7px 11px;
+    gap: 6px;
+  }
+
+  .vi-msg-body {
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.42;
+    max-height: 124px;
+    overflow-y: auto;
+  }
+
+  .vi-player {
+    padding: 5px 8px;
+    gap: 5px;
+  }
+
+  .vi-play-btn {
+    width: 28px;
+    height: 28px;
+  }
+
+  .vi-wave {
+    height: 22px;
+  }
+
+  .vi-queue-count-word {
+    display: none;
+  }
+
+  .vi-composer {
+    padding: 7px 11px 9px;
+    gap: 6px;
   }
 }
 
@@ -248,15 +297,52 @@ select:focus-visible {
 .vi-inbox-scroll {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
-.vi-inbox-deck,
+.vi-inbox-deck {
+  min-width: 0;
+  min-height: 0;
+  flex: 0 1 auto;
+  max-height: 62%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  border-bottom: 1px solid var(--vi-border);
+  display: flex;
+  flex-direction: column;
+}
+
+.vi-inbox-scroll[data-has-queue='false'] .vi-inbox-deck {
+  flex: 1 1 0;
+  max-height: none;
+  border-bottom: 0;
+}
+
+.vi-inbox-scroll[data-thread-open='true'] .vi-inbox-deck {
+  flex: 1 1 0;
+  max-height: none;
+  border-bottom: 0;
+  overflow: hidden;
+}
+
 .vi-inbox-queue {
   min-width: 0;
+  min-height: 0;
+  flex: 1 1 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  background: var(--vi-well);
+  display: flex;
+  flex-direction: column;
+}
+
+.vi-inbox-scroll[data-has-queue='false'] .vi-inbox-queue,
+.vi-inbox-scroll[data-thread-open='true'] .vi-inbox-queue {
+  display: none;
 }
 
 .vi-workspace-composer {
@@ -993,9 +1079,40 @@ select:focus-visible {
 .vi-deck-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.vi-deck-actions-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.vi-thread-open-btn {
+  appearance: none;
+  border: 1px solid var(--vi-border);
+  background: var(--vi-surface);
+  color: var(--vi-muted);
+  font-size: 12px;
+  font-weight: 560;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.vi-thread-open-btn:hover {
+  background: var(--vi-accent-soft);
+  color: var(--vi-accent);
+  border-color: color-mix(in srgb, var(--vi-accent) 34%, transparent);
 }
 
 .vi-discard-btn {
@@ -2446,8 +2563,7 @@ select:focus-visible {
 
 /* Queue List */
 .vi-queue {
-  border-top: 1px solid var(--vi-border);
-  padding: 9px 10px 10px;
+  padding: 0 10px 10px;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2455,11 +2571,17 @@ select:focus-visible {
 }
 
 .vi-queue-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 0 4px 4px;
+  gap: 6px;
+  margin: 0 -10px 4px;
+  padding: 8px 12px 7px;
+  background: var(--vi-well);
+  border-bottom: 1px solid color-mix(in srgb, var(--vi-border) 70%, transparent);
   font-size: 11.5px;
   font-weight: 560;
   color: var(--vi-muted);
@@ -2473,6 +2595,40 @@ select:focus-visible {
   gap: 6px;
   min-width: 0;
   flex: 1;
+}
+
+.vi-queue-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.vi-queue-session-select {
+  appearance: none;
+  max-width: 108px;
+  border: 1px solid var(--vi-border-strong);
+  background: var(--vi-surface);
+  color: var(--vi-ink);
+  font-size: 11px;
+  font-weight: 580;
+  line-height: 1.2;
+  padding: 3px 18px 3px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--vi-muted) 50%),
+    linear-gradient(135deg, var(--vi-muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 10px) 50%,
+    calc(100% - 6px) 50%;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.vi-queue-session-select:hover {
+  border-color: color-mix(in srgb, var(--vi-accent) 42%, var(--vi-border-strong));
 }
 
 .vi-queue-label {
@@ -5275,6 +5431,7 @@ select:focus-visible {
 .vi-session-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   padding-top: 2px;
 }
@@ -6188,13 +6345,14 @@ html[data-overlay='true'] #app {
   }
 
   .vi-queue {
-    padding: 12px 20px 16px;
+    padding: 0 20px 16px;
     gap: 6px;
   }
 
   .vi-queue-head {
     font-size: 12px;
-    padding: 2px 4px 6px;
+    margin: 0 -20px 6px;
+    padding: 9px 20px 8px;
   }
 
   .vi-queue-select {
@@ -6312,18 +6470,24 @@ html[data-overlay='true'] #app {
 
   .vi-main-workspace[data-tab='queue'] .vi-inbox-queue {
     grid-area: queue;
+    display: flex;
+    flex: initial;
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     background: var(--vi-well);
     border-right: 1px solid var(--vi-border);
-    display: flex;
     flex-direction: column;
+  }
+
+  .vi-main-workspace[data-tab='queue'] .vi-inbox-scroll[data-has-queue='false'] .vi-inbox-queue,
+  .vi-main-workspace[data-tab='queue'] .vi-inbox-scroll[data-thread-open='true'] .vi-inbox-queue {
+    display: flex;
   }
 
   .vi-main-workspace[data-tab='queue'] .vi-queue {
     border-top: 0;
-    padding: 12px 12px 16px;
+    padding: 0 12px 16px;
     flex: 1;
     gap: 5px;
   }
@@ -6333,7 +6497,8 @@ html[data-overlay='true'] #app {
     top: 0;
     z-index: 2;
     background: var(--vi-well);
-    padding: 2px 4px 8px;
+    margin: 0 -12px 6px;
+    padding: 10px 14px 8px;
   }
 
   .vi-main-workspace[data-tab='queue'] .vi-queue-item[data-current='true'] {
@@ -6357,11 +6522,18 @@ html[data-overlay='true'] #app {
 
   .vi-main-workspace[data-tab='queue'] .vi-inbox-deck {
     grid-area: deck;
+    flex: initial;
+    max-height: none;
+    border-bottom: 0;
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
+  }
+
+  .vi-main-workspace[data-tab='queue'] .vi-inbox-scroll[data-thread-open='true'] .vi-inbox-deck {
+    overflow: hidden;
   }
 
   .vi-main-workspace[data-tab='queue'] .vi-deck {
@@ -6667,6 +6839,363 @@ html[data-overlay='true'] #app {
   }
 }
 
+/* Per-Session Conversation Thread (Chat View) */
+.vi-thread {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--vi-surface);
+}
+
+.vi-thread-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--vi-border);
+  background: var(--vi-surface);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.vi-thread-back {
+  appearance: none;
+  border: 1px solid var(--vi-border-strong);
+  background: var(--vi-well);
+  color: var(--vi-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 9px 5px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.vi-thread-back:hover {
+  background: var(--vi-well-hover);
+  border-color: color-mix(in srgb, var(--vi-accent) 40%, var(--vi-border-strong));
+}
+
+.vi-thread-identity {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.vi-thread-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.vi-thread-title {
+  font-size: 13px;
+  font-weight: 630;
+  color: var(--vi-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.vi-thread-sub {
+  font-family: var(--vi-mono);
+  font-size: 10.5px;
+  color: var(--vi-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vi-thread-count {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--vi-well);
+  border: 1px solid var(--vi-border);
+  color: var(--vi-muted);
+  font-size: 11px;
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.vi-thread-timeline {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--vi-ground);
+}
+
+.vi-thread-day {
+  display: flex;
+  justify-content: center;
+  margin: 4px 0 2px;
+}
+
+.vi-thread-day span {
+  font-size: 10.5px;
+  font-weight: 560;
+  color: var(--vi-faint);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--vi-surface);
+  border: 1px solid var(--vi-border);
+}
+
+.vi-thread-empty {
+  margin: auto;
+  padding: 28px 16px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.vi-thread-empty h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 620;
+  color: var(--vi-ink);
+}
+
+.vi-thread-empty p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--vi-muted);
+  max-width: 30ch;
+}
+
+.vi-chat-row {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+
+.vi-chat-row.agent {
+  justify-content: flex-start;
+}
+
+.vi-chat-row.user {
+  justify-content: flex-end;
+}
+
+.vi-chat-bubble {
+  max-width: min(88%, 540px);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.vi-chat-bubble.agent {
+  background: var(--vi-surface);
+  border: 1px solid var(--vi-border);
+  border-radius: 14px 14px 14px 4px;
+  color: var(--vi-ink);
+}
+
+.vi-chat-bubble.agent.is-waiting {
+  border-color: var(--vi-border-strong);
+}
+
+.vi-chat-bubble.user {
+  max-width: min(85%, 520px);
+  background: color-mix(in srgb, var(--vi-accent) 13%, var(--vi-surface));
+  border: 1px solid color-mix(in srgb, var(--vi-accent) 26%, var(--vi-border));
+  border-radius: 14px 14px 4px 14px;
+  color: var(--vi-ink);
+}
+
+.vi-chat-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vi-chat-quote {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--vi-muted);
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--vi-well);
+  border: 1px solid var(--vi-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vi-chat-text {
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: var(--vi-ink);
+  white-space: pre-wrap;
+}
+
+.vi-chat-audio {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  background: var(--vi-well);
+  border: 1px solid var(--vi-border);
+}
+
+.vi-chat-play-btn {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 0;
+  background: var(--vi-accent);
+  color: var(--vi-accent-ink);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, transform 120ms ease, opacity 140ms ease;
+}
+
+.vi-chat-play-btn:hover:not(:disabled) {
+  background: var(--vi-accent-hover);
+}
+
+.vi-chat-play-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.vi-chat-play-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.vi-chat-progress-track {
+  appearance: none;
+  flex: 1;
+  min-width: 48px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+
+.vi-chat-progress-track::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--vi-border-strong);
+}
+
+.vi-chat-progress-fill {
+  position: relative;
+  z-index: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--vi-accent);
+  transition: width 80ms linear;
+}
+
+.vi-chat-duration {
+  font-family: var(--vi-mono);
+  font-size: 10.5px;
+  color: var(--vi-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.vi-chat-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.vi-chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--vi-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.vi-chat-meta.user {
+  justify-content: flex-end;
+}
+
+.vi-chat-time {
+  font-family: var(--vi-mono);
+  font-size: 10.5px;
+  color: var(--vi-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.vi-chat-flag {
+  font-size: 10px;
+  font-weight: 560;
+  color: var(--vi-muted);
+}
+
+.vi-chat-flag.delivered {
+  color: var(--vi-ok);
+}
+
+.vi-chat-flag.queued {
+  color: var(--vi-amber);
+}
+
+.vi-thread-att-gallery {
+  margin-top: 2px;
+}
+
+@media (min-width: 820px) {
+  .vi-thread-head {
+    padding: 11px 20px;
+  }
+
+  .vi-thread-timeline {
+    padding: 16px 24px 18px;
+    gap: 10px;
+  }
+
+  .vi-chat-text {
+    font-size: 14px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .vi-pill-btn,
   .vi-icon-btn,
@@ -6677,6 +7206,11 @@ html[data-overlay='true'] #app {
   .vi-choice,
   .vi-ack-btn,
   .vi-discard-btn,
+  .vi-thread-open-btn,
+  .vi-thread-back,
+  .vi-chat-play-btn,
+  .vi-chat-progress-fill,
+  .vi-queue-session-select,
   .vi-ptt-btn,
   .vi-vu i,
   .vi-countdown-fill,

@@ -5,6 +5,7 @@
   import QueueList from './components/QueueList.svelte';
   import ReplyConsole from './components/ReplyConsole.svelte';
   import SessionsPanel from './components/SessionsPanel.svelte';
+  import SessionThread from './components/SessionThread.svelte';
   import SettingsPanel from './components/SettingsPanel.svelte';
   import { resolveAttachmentUrl } from './lib/api';
   import { AudioQueue } from './lib/audio.svelte';
@@ -60,7 +61,7 @@
       store.handsFreePhase === 'sending' ||
       ptt.isRecording,
     onAutoFocusMessage: (id) => {
-      if (!store.settingsOpen && !store.isVoiceCaptureLocked()) {
+      if (!store.settingsOpen && !store.isVoiceCaptureLocked() && !store.activeThreadPeer) {
         store.selectedDispatchId = null;
         store.selectedMessageId = id;
       }
@@ -991,6 +992,8 @@
           ptt.cancelPreview();
         } else if (store.settingsOpen) {
           store.settingsOpen = false;
+        } else if (store.activeThreadPeer) {
+          store.closeSessionThread();
         }
         return;
       }
@@ -1221,9 +1224,19 @@
             <SessionsPanel {store} />
           </div>
         {:else}
-          <div class="vi-inbox-scroll">
+          {@const hasQueueItems =
+            store.messages.length > 0 || store.dispatches.length > 0 || store.unreadCount > 0}
+          <div
+            class="vi-inbox-scroll"
+            data-has-queue={hasQueueItems ? 'true' : 'false'}
+            data-thread-open={store.activeThreadPeer ? 'true' : 'false'}
+          >
             <div class="vi-inbox-deck">
-              <MessageDeck {store} {audio} />
+              {#if store.activeThreadPeer}
+                <SessionThread {store} {audio} peer={store.activeThreadPeer} />
+              {:else}
+                <MessageDeck {store} {audio} />
+              {/if}
             </div>
             <div class="vi-inbox-queue">
               <QueueList {store} />

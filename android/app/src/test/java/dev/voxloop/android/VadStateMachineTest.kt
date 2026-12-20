@@ -25,18 +25,18 @@ class VadStateMachineTest {
         val vad = VadStateMachine(silenceTimeoutMs = 1_500L, sensitivity = VadSensitivity.LOW)
         var now = 1_000L
 
-        // Feed steady sub-threshold ambient noise (RMS ~0.032 < LOW minRms 0.036)
-        // so the adaptive noise floor climbs above its initial 0.006 baseline,
-        // raising onsetThreshold well above 0.056 (noiseFloor * 4.2 -> ~0.13).
-        val ambientNoise = toneFrame(0.045)
+        // Feed steady sub-threshold ambient noise (RMS ~0.013 < LOW minRms 0.016)
+        // so the adaptive noise floor climbs above its initial 0.003 baseline,
+        // raising onsetThreshold well above 0.028 (noiseFloor * 3.8 -> ~0.048).
+        val ambientNoise = toneFrame(0.018)
         repeat(150) {
             val res = vad.processFrame(ambientNoise, now)
             assertEquals(VadPhase.LISTENING, res.phase)
             now += VadStateMachine.FRAME_DURATION_MS
         }
 
-        // Moderate speech (RMS ~0.056) is suppressed while the stale elevated noise floor holds.
-        val moderateSpeech = toneFrame(0.08)
+        // Moderate speech (RMS ~0.028) is suppressed while the stale elevated noise floor holds.
+        val moderateSpeech = toneFrame(0.040)
         var triggeredBeforeReset = false
         repeat(VadStateMachine.ONSET_CONFIRM_FRAMES + 4) {
             val res = vad.processFrame(moderateSpeech, now)
@@ -61,6 +61,45 @@ class VadStateMachineTest {
             "Expected VadStateMachine.reset() to restore initial noise floor baseline",
             triggeredAfterReset,
         )
+    }
+
+    @Test
+    fun quietFarFieldVoiceRecognitionSpeechTriggersMediumSensitivity() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Quiet room ambient floor (~0.0014 RMS) stays LISTENING.
+        val quietRoom = toneFrame(0.002)
+        repeat(40) {
+            val res = vad.processFrame(quietRoom, now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Desk-distance VOICE_RECOGNITION speech (~0.012 RMS) triggers SPEAKING cleanly.
+        val deskSpeech = toneFrame(0.017)
+        var enteredSpeaking = false
+        repeat(25) {
+            val res = vad.processFrame(deskSpeech, now)
+            if (res.phase == VadPhase.SPEAKING) enteredSpeaking = true
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected desk-distance speech (~0.012 RMS) to trigger SPEAKING on MEDIUM", enteredSpeaking)
+
+        var emitted: ShortArray? = null
+        repeat(40) {
+            val res = vad.processFrame(quietRoom, now)
+            if (res.completedUtterancePcm != null) emitted = res.completedUtterancePcm
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertNotNull("Expected utterance to emit after trailing silence", emitted)
+
+        // Verify WavEncoder boosts quiet desk-distance speech safely without clipping.
+        val rawRms = VadStateMachine.computeRms(emitted!!)
+        val boosted = WavEncoder.normalizeQuietSpeech(emitted!!)
+        val boostedRms = VadStateMachine.computeRms(boosted)
+        assertTrue("Expected boosted RMS ($boostedRms) > raw RMS ($rawRms)", boostedRms > rawRms * 2.5f)
+        assertTrue("Expected dead silence to remain unboosted", WavEncoder.normalizeQuietSpeech(silenceFrame()).all { it.toInt() == 0 })
     }
 
     @Test

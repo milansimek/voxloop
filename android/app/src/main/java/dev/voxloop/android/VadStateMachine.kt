@@ -24,7 +24,7 @@ data class VadFrameResult(
  * Features:
  * - 400 ms circular pre-roll buffer so initial consonants are never clipped.
  * - Adaptive ambient noise floor + configurable sensitivity threshold.
- * - 180 ms speech-onset confirmation to reject brief taps, clicks, or bumps.
+ * - 100 ms speech-onset confirmation to reject brief taps, clicks, or bumps.
  * - Configurable trailing silence timeout (default 3000 ms) + 180 s (3 min) max utterance cap.
  * - Self-playback echo gate (active during TTS playback + 450 ms post-playback cooldown).
  */
@@ -243,16 +243,16 @@ class VadStateMachine(
         const val FRAME_SAMPLES = 320 // 20 ms @ 16 kHz
         const val PRE_ROLL_MS = 400L
         const val PRE_ROLL_FRAME_COUNT = (PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 20 frames
-        const val SPEECH_ONSET_MS = 180L
-        const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 9 frames
+        const val SPEECH_ONSET_MS = 100L
+        const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 5 frames
         const val MIN_UTTERANCE_MS = 320L
         const val MAX_UTTERANCE_MS = 180_000L
         const val TTS_ECHO_COOLDOWN_MS = 450L
 
         private const val TAIL_KEEP_MS = 240L
         private const val SUSTAIN_HYSTERESIS_RATIO = 0.72f
-        private const val INITIAL_NOISE_FLOOR = 0.006f
-        private const val MIN_NOISE_FLOOR = 0.002f
+        private const val INITIAL_NOISE_FLOOR = 0.003f
+        private const val MIN_NOISE_FLOOR = 0.0008f
         private const val MAX_NOISE_FLOOR = 0.060f
         private const val NOISE_ALPHA_UP = 0.03f
         private const val NOISE_ALPHA_DOWN = 0.12f
@@ -268,7 +268,7 @@ class VadStateMachine(
         }
 
         private fun normalizeMicLevel(rms: Float, threshold: Float): Float {
-            val ceiling = max(threshold * 4.5f, 0.18f)
+            val ceiling = max(threshold * 4.5f, 0.06f)
             return min(1f, max(0f, rms / ceiling))
         }
     }

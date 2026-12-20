@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.24"
+version = "0.3.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
@@ -2490,7 +2490,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voxloop"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "chrono",
  "clap",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "voxloop-core"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "chrono",
  "serde",
@@ -2515,7 +2515,7 @@ dependencies = [
 
 [[package]]
 name = "voxloop-server"
-version = "0.3.24"
+version = "0.3.25"
 dependencies = [
  "aes-gcm",
  "async-trait",

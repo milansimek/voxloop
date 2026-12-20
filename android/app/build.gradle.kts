@@ -12,8 +12,8 @@ android {
         applicationId = "dev.voxloop.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 48
-        versionName = "0.3.18"
+        versionCode = 49
+        versionName = "0.3.19"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

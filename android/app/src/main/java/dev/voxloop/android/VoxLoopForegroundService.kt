@@ -2381,6 +2381,78 @@ class VoxLoopForegroundService : Service() {
                 return
             }
 
+            val switchQuery = VoiceCommandParser.parseSwitchChatCommand(transcript)
+            if (switchQuery != null) {
+                val matched = apiClient.matchDispatchTarget(serverUrl, token, switchQuery)
+                if (matched != null) {
+                    val sessionLabel = matched.displayName
+                    val nowElapsedMs = SystemClock.elapsedRealtime()
+                    updateStickyTarget(
+                        peer = matched.peer,
+                        source = matched.source,
+                        label = sessionLabel,
+                        nowMs = nowElapsedMs,
+                    )
+                    VoxLoopStateBus.emitChatSwitch(matched.peer, sessionLabel)
+                    val routeOutcome = "Switched chat to $sessionLabel"
+                    emitDiagnosticAsync(
+                        event = "vad_utterance_result",
+                        fields = mapOf(
+                            "isPtt" to isPtt,
+                            "textLen" to transcript.length,
+                            "speakerRejected" to false,
+                            "speakerScore" to result.speakerScore,
+                            "routeOutcome" to routeOutcome,
+                            "error" to null,
+                        ),
+                    )
+                    VoxLoopStateBus.update {
+                        it.copy(
+                            transcribing = false,
+                            lastTranscript = transcript,
+                            lastRouteLabel = "Switched chat · $sessionLabel",
+                            error = null,
+                        )
+                    }
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            routeOutcome,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } else {
+                    val unmatchedMsg = "No session matched \"$switchQuery\""
+                    emitDiagnosticAsync(
+                        event = "vad_utterance_result",
+                        fields = mapOf(
+                            "isPtt" to isPtt,
+                            "textLen" to transcript.length,
+                            "speakerRejected" to false,
+                            "speakerScore" to result.speakerScore,
+                            "routeOutcome" to unmatchedMsg,
+                            "error" to unmatchedMsg,
+                        ),
+                    )
+                    VoxLoopStateBus.update {
+                        it.copy(
+                            transcribing = false,
+                            lastTranscript = transcript,
+                            lastRouteLabel = unmatchedMsg,
+                            error = unmatchedMsg,
+                        )
+                    }
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            unmatchedMsg,
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                return
+            }
+
             if (pendingAttachmentUploadJob != null && pendingAttachmentUploadJob.isActive) {
                 withTimeoutOrNull(ATTACHMENT_UPLOAD_WAIT_MS) {
                     pendingAttachmentUploadJob.join()

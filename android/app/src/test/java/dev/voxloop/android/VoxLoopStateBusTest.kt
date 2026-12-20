@@ -1,6 +1,9 @@
 package dev.voxloop.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoxLoopStateBusTest {
@@ -130,6 +133,36 @@ class VoxLoopStateBusTest {
         threads.forEach { it.start() }
         threads.forEach { it.join(5_000L) }
         assertEquals(1_000, VoxLoopStateBus.state.value.unreadCount)
+        VoxLoopStateBus.reset()
+    }
+
+    @Test
+    fun chatSwitchRequestsTrackMonotonicSeqAndConsumeCleanly() {
+        VoxLoopStateBus.reset()
+        assertNull(VoxLoopStateBus.chatSwitchRequests.value)
+        assertNull(VoxLoopStateBus.emitChatSwitch("   ", "Blank"))
+        assertNull(VoxLoopStateBus.chatSwitchRequests.value)
+
+        val first = VoxLoopStateBus.emitChatSwitch("peer-scotty", "Scotty")
+        assertNotNull(first)
+        assertEquals("peer-scotty", first!!.peer)
+        assertEquals("Scotty", first.label)
+        assertEquals(first, VoxLoopStateBus.chatSwitchRequests.value)
+
+        // Repeated switch to same peer gets a higher seq so collectors always see it.
+        val second = VoxLoopStateBus.emitChatSwitch("peer-scotty", "")
+        assertNotNull(second)
+        assertTrue(second!!.seq > first.seq)
+        assertEquals("peer-scotty", second.label)
+        assertEquals(second, VoxLoopStateBus.chatSwitchRequests.value)
+
+        // Consuming an older seq does not drop the newer pending request.
+        VoxLoopStateBus.consumeChatSwitch(first.seq)
+        assertEquals(second, VoxLoopStateBus.chatSwitchRequests.value)
+
+        // Consuming the active seq clears the pending request.
+        VoxLoopStateBus.consumeChatSwitch(second.seq)
+        assertNull(VoxLoopStateBus.chatSwitchRequests.value)
         VoxLoopStateBus.reset()
     }
 }

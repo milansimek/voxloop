@@ -1,0 +1,722 @@
+import assert from 'node:assert/strict';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import { createServer } from 'vite';
+
+// Minimal browser globals so store.svelte.ts, ptt.svelte.ts, and voiceCommands.ts run natively in Node.
+const memoryStorage = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (memoryStorage.has(k) ? memoryStorage.get(k) : null),
+  setItem: (k, v) => {
+    memoryStorage.set(k, String(v));
+  },
+  removeItem: (k) => {
+    memoryStorage.delete(k);
+  },
+  clear: () => {
+    memoryStorage.clear();
+  },
+};
+
+globalThis.document = {
+  title: '',
+  documentElement: { dataset: {} },
+};
+
+globalThis.window = globalThis;
+globalThis.location = {
+  search: '',
+  origin: 'http://127.0.0.1:8787',
+  href: 'http://127.0.0.1:8787/',
+};
+
+class FakeMediaRecorder {
+  static isTypeSupported() {
+    return true;
+  }
+  constructor(stream, opts = {}) {
+    this.stream = stream;
+    this.mimeType = opts.mimeType || 'audio/webm;codecs=opus';
+    this.state = 'inactive';
+    this.ondataavailable = null;
+    this.onerror = null;
+    this.onstop = null;
+    FakeMediaRecorder.lastInstance = this;
+  }
+  start() {
+    this.state = 'recording';
+  }
+  stop() {
+    this.state = 'inactive';
+    const payload = new Uint8Array(1024).fill(1);
+    this.ondataavailable?.({ data: new Blob([payload], { type: this.mimeType }) });
+    this.onstop?.();
+  }
+}
+FakeMediaRecorder.lastInstance = null;
+globalThis.MediaRecorder = FakeMediaRecorder;
+
+class FakeAudioContext {
+  constructor(opts = {}) {
+    this.sampleRate = opts.sampleRate || 16000;
+    this.state = 'running';
+  }
+  resume() {
+    return Promise.resolve();
+  }
+  close() {
+    return Promise.resolve();
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+  createAnalyser() {
+    return {
+      fftSize: 64,
+      smoothingTimeConstant: 0.68,
+      frequencyBinCount: 32,
+      connect() {},
+      disconnect() {},
+      getByteFrequencyData(arr) {
+        arr.fill(40);
+      },
+    };
+  }
+  createScriptProcessor() {
+    return { connect() {}, disconnect() {}, onaudioprocess: null };
+  }
+  createGain() {
+    return { gain: { value: 0 }, connect() {}, disconnect() {} };
+  }
+  get destination() {
+    return {};
+  }
+}
+globalThis.AudioContext = FakeAudioContext;
+
+function makeFakeStream() {
+  const track = {
+    stop() {},
+    addEventListener() {},
+  };
+  return {
+    getTracks: () => [track],
+    getAudioTracks: () => [track],
+  };
+}
+
+// Node 22 globalThis.navigator is a read-only getter; override via Object.defineProperty.
+Object.defineProperty(globalThis, 'navigator', {
+  configurable: true,
+  value: {
+    onLine: true,
+    userAgent: 'Linux x86_64',
+    mediaDevices: {
+      getUserMedia: async () => makeFakeStream(),
+    },
+  },
+});
+
+let viteServer;
+let VoxLoopStore;
+let PttController;
+let parseSwitchChatCommand;
+let resolveMatchedSwitchSession;
+
+let fetchLog = [];
+let mockHandlers = {};
+
+function installMockFetch() {
+  fetchLog = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    let parsedBody = null;
+    if (typeof init.body === 'string') {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {
+        parsedBody = init.body;
+      }
+    }
+    fetchLog.push({ method, url: urlStr, body: parsedBody });
+
+    const jsonResp = (data, status = 200) =>
+      new Response(JSON.stringify(data), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (urlStr.includes('/transcribe')) {
+      const payload =
+        typeof mockHandlers.transcribe === 'function'
+          ? await mockHandlers.transcribe({ url: urlStr, init })
+          : { text: 'Switch chat Scotty.', inference_ms: 35, duration_ms: 900, language: 'en' };
+      return jsonResp(payload);
+    }
+
+    if (urlStr.includes('/dispatch/match')) {
+      const payload =
+        typeof mockHandlers.matchDispatch === 'function'
+          ? await mockHandlers.matchDispatch(parsedBody)
+          : {
+              matched: null,
+              candidates: [],
+              cleaned_body: parsedBody?.transcript ?? '',
+              explicit_address: false,
+              routed_by: 'none',
+            };
+      return jsonResp(payload);
+    }
+
+    if (urlStr.includes('/dispatch/config')) {
+      return jsonResp({ default_target: null, friendly_names_enabled: true, session_nicknames: {} });
+    }
+
+    if (urlStr.endsWith('/sessions')) {
+      const sessions =
+        typeof mockHandlers.sessions === 'function' ? await mockHandlers.sessions() : [];
+      return jsonResp(sessions);
+    }
+
+    const replyMatch = urlStr.match(/\/messages\/([^/]+)\/reply$/);
+    if (replyMatch) {
+      const msgId = decodeURIComponent(replyMatch[1]);
+      if (typeof mockHandlers.reply === 'function') {
+        return jsonResp(await mockHandlers.reply(msgId, parsedBody));
+      }
+      return jsonResp({
+        message: {
+          id: msgId,
+          mode: 'ask',
+          status: 'replied',
+          agent_peer: 'session-b',
+          harness: 'claude',
+          host: 'dev-box',
+          project: 'proj-b',
+          spoken_text: 'Approve deploy?',
+          lang: 'en',
+          voice_id: 'us_warm_female',
+          choices: [],
+          reply_text: parsedBody?.text ?? '',
+          reply_via: parsedBody?.via ?? 'text',
+          created_at: '2026-12-20T15:00:00.000Z',
+          replied_at: new Date().toISOString(),
+        },
+      });
+    }
+
+    if (urlStr.endsWith('/dispatch/send')) {
+      const payload =
+        typeof mockHandlers.dispatch === 'function'
+          ? await mockHandlers.dispatch(parsedBody)
+          : {
+              id: `disp-${fetchLog.length}`,
+              peer: parsedBody?.peer ?? '',
+              source: parsedBody?.source ?? 'voxloop',
+              recipient_listening: true,
+            };
+      return jsonResp(payload);
+    }
+
+    return jsonResp({});
+  };
+}
+
+function makeSession(peer, overrides = {}) {
+  return {
+    id: `voxloop:${peer}`,
+    peer,
+    harness: 'claude',
+    host: 'dev-box',
+    project: peer,
+    title: peer,
+    source: 'voxloop',
+    listening: true,
+    last_seen_at: '2026-12-20T15:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeMessage(overrides = {}) {
+  return {
+    id: 'msg-1',
+    mode: 'notify',
+    status: 'waiting',
+    agent_peer: 'session-b',
+    harness: 'claude',
+    host: 'dev-box',
+    project: 'proj-b',
+    session_title: 'Session B',
+    spoken_text: 'Build finished.',
+    lang: 'en',
+    voice_id: 'us_warm_female',
+    choices: [],
+    created_at: '2026-12-20T15:00:00.000Z',
+    ...overrides,
+  };
+}
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+before(async () => {
+  viteServer = await createServer({
+    root: new URL('..', import.meta.url).pathname,
+    logLevel: 'error',
+    server: { middlewareMode: true, hmr: false },
+  });
+  const voiceCmdMod = await viteServer.ssrLoadModule('/src/lib/voiceCommands.ts');
+  const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
+  const pttMod = await viteServer.ssrLoadModule('/src/lib/ptt.svelte.ts');
+  parseSwitchChatCommand = voiceCmdMod.parseSwitchChatCommand;
+  resolveMatchedSwitchSession = voiceCmdMod.resolveMatchedSwitchSession;
+  VoxLoopStore = storeMod.VoxLoopStore;
+  PttController = pttMod.PttController;
+});
+
+after(async () => {
+  await viteServer?.close();
+});
+
+beforeEach(() => {
+  memoryStorage.clear();
+  mockHandlers = {};
+  installMockFetch();
+});
+
+afterEach(() => {
+  mockHandlers = {};
+});
+
+describe('parseSwitchChatCommand', () => {
+  it('parses natural switch-chat phrasings with optional wake/fillers and punctuation', () => {
+    assert.equal(parseSwitchChatCommand('Switch chat Scotty.'), 'Scotty');
+    assert.equal(parseSwitchChatCommand('open chat growth dashboard'), 'growth dashboard');
+    assert.equal(
+      parseSwitchChatCommand('hey voxloop, switch to chat mobile designer'),
+      'mobile designer',
+    );
+    assert.equal(parseSwitchChatCommand('go to chat voice inbox'), 'voice inbox');
+    assert.equal(parseSwitchChatCommand('switch chat to Scotty'), 'Scotty');
+    assert.equal(parseSwitchChatCommand('switch the chat to Scotty!'), 'Scotty');
+    assert.equal(parseSwitchChatCommand('switch thread backend api'), 'backend api');
+    assert.equal(parseSwitchChatCommand('switch tab docs'), 'docs');
+    assert.equal(parseSwitchChatCommand('switch session release ops'), 'release ops');
+    assert.equal(parseSwitchChatCommand('voxloop, show chat Scotty?'), 'Scotty');
+    assert.equal(parseSwitchChatCommand('ok, please open chat voice inbox.'), 'voice inbox');
+  });
+
+  it('rejects normal messages, empty targets, multi-sentence commands, and long utterances', () => {
+    assert.equal(parseSwitchChatCommand(''), null);
+    assert.equal(parseSwitchChatCommand('Yes, go ahead'), null);
+    assert.equal(parseSwitchChatCommand('Scotty, check the build logs.'), null);
+    assert.equal(parseSwitchChatCommand('Can we switch to the staging branch?'), null);
+    assert.equal(parseSwitchChatCommand('Switch chat.'), null);
+    assert.equal(parseSwitchChatCommand('Switch chat to'), null);
+    assert.equal(parseSwitchChatCommand('Open chat Scotty. Tell him to deploy now.'), null);
+    assert.equal(
+      parseSwitchChatCommand('Switch chat growth dashboard? Check the conversion funnel.'),
+      null,
+    );
+    assert.equal(
+      parseSwitchChatCommand(
+        'open chat settings and then fix the sidebar overflow bug on narrow portrait screens please',
+      ),
+      null,
+    );
+  });
+
+  it('ignores unaddressed fallback matches in resolveMatchedSwitchSession', () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty' });
+    assert.equal(
+      resolveMatchedSwitchSession({
+        matched: { session: scotty, score: 120, reason: 'nickname match' },
+        candidates: [],
+        cleaned_body: 'Scotty',
+        explicit_address: true,
+        routed_by: 'rules',
+      })?.peer,
+      'scotty',
+    );
+    assert.equal(
+      resolveMatchedSwitchSession({
+        matched: { session: scotty, score: 60, reason: 'default target' },
+        candidates: [],
+        cleaned_body: 'xyz',
+        explicit_address: false,
+        routed_by: 'default',
+      }),
+      null,
+    );
+    assert.equal(
+      resolveMatchedSwitchSession({
+        matched: { session: scotty, score: 50, reason: 'sole listening session' },
+        candidates: [],
+        cleaned_body: 'xyz',
+        explicit_address: false,
+        routed_by: 'sole_session',
+      }),
+      null,
+    );
+  });
+});
+
+describe('VoxLoopStore chat auto-follow toggles', () => {
+  it('defaults chatFollowOutgoing=true and chatFollowIncoming=false and persists changes', () => {
+    const store = new VoxLoopStore();
+    assert.equal(store.settings.chatFollowOutgoing, true);
+    assert.equal(store.settings.chatFollowIncoming, false);
+
+    store.updateSettings({ chatFollowOutgoing: false, chatFollowIncoming: true });
+    store.destroy();
+
+    const reloaded = new VoxLoopStore();
+    assert.equal(reloaded.settings.chatFollowOutgoing, false);
+    assert.equal(reloaded.settings.chatFollowIncoming, true);
+    reloaded.destroy();
+  });
+
+  it('follows dispatch_sent from same deviceId when chatFollowOutgoing is true, ignoring other devices and locked voice capture', () => {
+    const store = new VoxLoopStore();
+    store.sessions = [
+      makeSession('session-a', { title: 'Session A' }),
+      makeSession('scotty', { nickname: 'Scotty' }),
+      makeSession('session-c', { title: 'Session C' }),
+    ];
+    store.openChatView('session-a');
+    assert.equal(store.viewMode, 'chat');
+    assert.equal(store.activeThreadPeer, 'session-a');
+
+    // Dispatch from a DIFFERENT device must NOT steal focus
+    store.applyStreamEvent({
+      type: 'dispatch_sent',
+      dispatch: {
+        id: 'disp-other',
+        peer: 'session-c',
+        source: 'voxloop',
+        text: 'From laptop',
+        from_device: 'other-device-999',
+        delivered: true,
+        created_at: '2026-12-20T15:01:00.000Z',
+      },
+    });
+    assert.equal(store.activeThreadPeer, 'session-a');
+
+    // Dispatch from THIS device while actively recording must NOT rip focus away
+    store.setExternalVoiceCaptureProvider(() => ({
+      composerMode: 'dispatch',
+      replyMessage: null,
+      pinnedDispatchTarget: null,
+      stickyTarget: null,
+      stickySession: null,
+      capturedAt: Date.now(),
+    }));
+    store.applyStreamEvent({
+      type: 'dispatch_sent',
+      dispatch: {
+        id: 'disp-locked',
+        peer: 'scotty',
+        source: 'voxloop',
+        text: 'Locked test',
+        from_device: store.deviceId,
+        delivered: true,
+        created_at: '2026-12-20T15:02:00.000Z',
+      },
+    });
+    assert.equal(store.activeThreadPeer, 'session-a');
+    store.setExternalVoiceCaptureProvider(null);
+
+    // Dispatch from THIS device (e.g. native Android Hands-Free/PTT) switches activeThreadPeer
+    store.applyStreamEvent({
+      type: 'dispatch_sent',
+      dispatch: {
+        id: 'disp-self',
+        peer: 'scotty',
+        source: 'voxloop',
+        text: 'Check the build',
+        from_device: store.deviceId,
+        delivered: true,
+        created_at: '2026-12-20T15:03:00.000Z',
+      },
+    });
+    assert.equal(store.activeThreadPeer, 'scotty');
+
+    // Turning chatFollowOutgoing off stops switching on self dispatches
+    store.updateSettings({ chatFollowOutgoing: false });
+    store.applyStreamEvent({
+      type: 'dispatch_sent',
+      dispatch: {
+        id: 'disp-self-off',
+        peer: 'session-c',
+        source: 'voxloop',
+        text: 'Another dispatch',
+        from_device: store.deviceId,
+        delivered: true,
+        created_at: '2026-12-20T15:04:00.000Z',
+      },
+    });
+    assert.equal(store.activeThreadPeer, 'scotty');
+    store.destroy();
+  });
+
+  it('follows local replyToMessage in Chat view when chatFollowOutgoing is true', async () => {
+    const store = new VoxLoopStore();
+    store.sessions = [makeSession('session-a'), makeSession('session-b')];
+    store.messages = [makeMessage({ id: 'msg-b', mode: 'ask', agent_peer: 'session-b' })];
+    store.openChatView('session-a');
+    assert.equal(store.activeThreadPeer, 'session-a');
+
+    const ok = await store.replyToMessage('msg-b', 'Approved', 'text');
+    assert.equal(ok, true);
+    assert.equal(store.activeThreadPeer, 'session-b');
+    store.destroy();
+  });
+
+  it('only follows incoming message_created when chatFollowIncoming is true and never while voice capture is locked', () => {
+    const store = new VoxLoopStore();
+    store.sessions = [
+      makeSession('session-a'),
+      makeSession('session-b'),
+      makeSession('session-c'),
+    ];
+    store.openChatView('session-a');
+    assert.equal(store.settings.chatFollowIncoming, false);
+
+    // Default OFF: incoming agent message does NOT switch thread
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: makeMessage({ id: 'msg-in-1', agent_peer: 'session-b' }),
+      unread_count: 1,
+    });
+    assert.equal(store.activeThreadPeer, 'session-a');
+
+    // Toggle ON: incoming agent message switches activeThreadPeer
+    store.updateSettings({ chatFollowIncoming: true });
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: makeMessage({ id: 'msg-in-2', agent_peer: 'session-b' }),
+      unread_count: 2,
+    });
+    assert.equal(store.activeThreadPeer, 'session-b');
+
+    // While voice capture is locked: incoming message NEVER switches thread
+    store.setExternalVoiceCaptureProvider(() => ({
+      composerMode: 'dispatch',
+      replyMessage: null,
+      pinnedDispatchTarget: null,
+      stickyTarget: null,
+      stickySession: null,
+      capturedAt: Date.now(),
+    }));
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: makeMessage({ id: 'msg-in-3', agent_peer: 'session-c' }),
+      unread_count: 3,
+    });
+    assert.equal(store.activeThreadPeer, 'session-b');
+
+    // While settings panel is open: incoming message does NOT switch thread or close settings
+    store.setExternalVoiceCaptureProvider(null);
+    store.settingsOpen = true;
+    store.applyStreamEvent({
+      type: 'message_created',
+      message: makeMessage({ id: 'msg-in-4', agent_peer: 'session-c' }),
+      unread_count: 4,
+    });
+    assert.equal(store.activeThreadPeer, 'session-b');
+    assert.equal(store.settingsOpen, true);
+    store.destroy();
+  });
+});
+
+describe('Voice "Switch chat <name>" interception', () => {
+  it('PttController intercepts "Switch chat Scotty.", calls /dispatch/match and onSwitchChat, and never sends dispatch or reply', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.transcribe = async () => ({
+      text: 'Switch chat Scotty.',
+      inference_ms: 28,
+      duration_ms: 850,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async (body) => {
+      assert.equal(body.transcript, 'Scotty');
+      return {
+        matched: { session: scotty, score: 130, reason: 'nickname match' },
+        candidates: [{ session: scotty, score: 130, reason: 'nickname match' }],
+        cleaned_body: 'Scotty',
+        explicit_address: true,
+        routed_by: 'rules',
+      };
+    };
+
+    const switchedSessions = [];
+    const notices = [];
+    let replyCalls = 0;
+    let dispatchCalls = 0;
+
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        pinnedDispatchTarget: makeSession('session-a'),
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => true,
+      onNotice: (text, tone) => notices.push({ text, tone }),
+      getSessions: () => [makeSession('session-a'), scotty],
+      refreshSessions: async () => [makeSession('session-a'), scotty],
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => {
+        replyCalls += 1;
+        return true;
+      },
+      onCommitDispatch: async () => {
+        dispatchCalls += 1;
+        return true;
+      },
+      onSwitchChat: (session) => {
+        switchedSessions.push(session);
+      },
+    });
+
+    await ptt.startExternal();
+    assert.equal(ptt.phase, 'recording');
+    ptt.stopExternal();
+    await flushMicrotasks(12);
+
+    assert.equal(ptt.phase, 'idle');
+    assert.equal(ptt.lockedCapture, null);
+    assert.equal(switchedSessions.length, 1);
+    assert.equal(switchedSessions[0].peer, 'scotty');
+    assert.equal(replyCalls, 0);
+    assert.equal(dispatchCalls, 0);
+    assert.equal(
+      fetchLog.some((req) => req.url.includes('/dispatch/match') && req.body?.transcript === 'Scotty'),
+      true,
+    );
+    assert.equal(
+      fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
+      false,
+    );
+    assert.equal(notices.length, 0);
+    ptt.destroy();
+  });
+
+  it('PttController shows "No session matched" notice and never sends text when switch target does not match', async () => {
+    mockHandlers.transcribe = async () => ({
+      text: 'open chat nonexistent agent',
+      inference_ms: 25,
+      duration_ms: 800,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'nonexistent agent',
+      explicit_address: false,
+      routed_by: 'none',
+    });
+
+    const switchedSessions = [];
+    const notices = [];
+    let replyCalls = 0;
+    let dispatchCalls = 0;
+
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'reply',
+        replyMessage: {
+          id: 'msg-a',
+          mode: 'ask',
+          agent_peer: 'session-a',
+          label: 'Session A',
+          source: 'voxloop',
+          created_at: '2026-12-20T15:00:00.000Z',
+        },
+        pinnedDispatchTarget: null,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => true,
+      onNotice: (text, tone) => notices.push({ text, tone }),
+      getSessions: () => [makeSession('session-a')],
+      refreshSessions: async () => [makeSession('session-a')],
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => {
+        replyCalls += 1;
+        return true;
+      },
+      onCommitDispatch: async () => {
+        dispatchCalls += 1;
+        return true;
+      },
+      onSwitchChat: (session) => {
+        switchedSessions.push(session);
+      },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(12);
+
+    assert.equal(ptt.phase, 'idle');
+    assert.equal(switchedSessions.length, 0);
+    assert.equal(replyCalls, 0);
+    assert.equal(dispatchCalls, 0);
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].text, 'No session matched "nonexistent agent"');
+    ptt.destroy();
+  });
+
+  it('VoxLoopStore Hands-Free pipeline intercepts "Switch chat Scotty.", opens Chat view, pins sticky target, and never dispatches', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.transcribe = async () => ({
+      text: 'hey voxloop, switch chat Scotty.',
+      inference_ms: 30,
+      duration_ms: 900,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async (body) => {
+      assert.equal(body.transcript, 'Scotty');
+      return {
+        matched: { session: scotty, score: 130, reason: 'nickname match' },
+        candidates: [{ session: scotty, score: 130, reason: 'nickname match' }],
+        cleaned_body: 'Scotty',
+        explicit_address: true,
+        routed_by: 'rules',
+      };
+    };
+    mockHandlers.sessions = async () => [makeSession('session-a'), scotty];
+
+    const store = new VoxLoopStore();
+    store.sessions = [makeSession('session-a'), scotty];
+    assert.equal(store.viewMode, 'inbox');
+
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+
+    assert.equal(store.viewMode, 'chat');
+    assert.equal(store.activeThreadPeer, 'scotty');
+    assert.equal(store.stickyTarget?.peer, 'scotty');
+    assert.equal(store.toast?.text, 'Switched chat to Scotty');
+    assert.equal(
+      fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
+      false,
+    );
+    store.destroy();
+  });
+});

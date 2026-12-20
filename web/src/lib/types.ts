@@ -705,6 +705,8 @@ export interface AppSettings {
   allowRemoteOpen: boolean;
   handsFreeSilenceMs: HandsFreeSilenceMs;
   handsFreeSensitivity: HandsFreeSensitivity;
+  chatFollowOutgoing: boolean;
+  chatFollowIncoming: boolean;
 }
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'offline';

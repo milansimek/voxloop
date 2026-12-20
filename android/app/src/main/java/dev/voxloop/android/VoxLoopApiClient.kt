@@ -297,6 +297,26 @@ class VoxLoopApiClient {
         )
     }
 
+    /**
+     * Resolves a spoken "switch chat <target>" query against the server's fuzzy session matcher.
+     * Only accepts explicit session matches (`explicitAddress == true`) so unaddressed server
+     * fallbacks (default catch-all or sole listening session) never masquerade as a match.
+     */
+    fun matchDispatchTarget(
+        serverUrl: String,
+        token: String,
+        targetQuery: String,
+    ): DispatchMatchResult? {
+        val formattedQuery = VoiceCommandParser.formatSwitchChatMatchQuery(targetQuery)
+        if (formattedQuery.isEmpty()) return null
+        val match = matchDispatch(
+            serverUrl = serverUrl,
+            token = token,
+            transcript = formattedQuery,
+        ) ?: return null
+        return match.takeIf { it.explicitAddress }
+    }
+
     fun findSessionSource(
         serverUrl: String,
         token: String,

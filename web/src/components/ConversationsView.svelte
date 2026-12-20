@@ -205,6 +205,7 @@
   let autoScrollLastTs = 0;
   let suppressClick = false;
   let suppressClickTimerId: number | null = null;
+  let lastScrolledPeer: string | null = null;
 
   $effect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -277,6 +278,35 @@
         ? activeMsgPeer
         : orderedOptions[0].peer;
     store.selectChatSession(preferred);
+  });
+
+  // Smoothly scroll the active sidebar row into view when activePeer changes outside the viewport
+  $effect(() => {
+    const activePeer = store.activeThreadPeer;
+    const container = listEl;
+    const optionsCount = orderedOptions.length;
+    if (!activePeer || !container || optionsCount === 0 || dragState) {
+      if (!activePeer) {
+        lastScrolledPeer = null;
+      }
+      return;
+    }
+    if (activePeer === lastScrolledPeer) return;
+    const activeRow = container.querySelector<HTMLElement>(
+      '[data-conv-row][data-selected="true"]',
+    );
+    if (!activeRow) return;
+    lastScrolledPeer = activePeer;
+
+    const listRect = container.getBoundingClientRect();
+    const rowRect = activeRow.getBoundingClientRect();
+    const isOutside = rowRect.top < listRect.top || rowRect.bottom > listRect.bottom;
+    if (isOutside && typeof activeRow.scrollIntoView === 'function') {
+      activeRow.scrollIntoView({
+        block: 'nearest',
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      });
+    }
   });
 
   function prefersReducedMotion(): boolean {

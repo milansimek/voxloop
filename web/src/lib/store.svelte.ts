@@ -40,6 +40,10 @@ import {
   screenshotModeLabel,
 } from './screenshotTrigger';
 import {
+  parseSwitchChatCommand,
+  resolveMatchedSwitchSession,
+} from './voiceCommands';
+import {
   base64ToBlob,
   captureDesktopScreenshot,
   configureTauriPttShortcut,
@@ -275,6 +279,8 @@ function defaultSettings(platform: PlatformKind): AppSettings {
     allowRemoteOpen: true,
     handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
     handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
+    chatFollowOutgoing: true,
+    chatFollowIncoming: false,
   };
 }
 
@@ -356,6 +362,14 @@ function loadSettings(platform: PlatformKind): AppSettings {
           : defaults.allowRemoteOpen,
       handsFreeSilenceMs: validSilenceMs,
       handsFreeSensitivity: validSensitivity,
+      chatFollowOutgoing:
+        typeof parsed.chatFollowOutgoing === 'boolean'
+          ? parsed.chatFollowOutgoing
+          : defaults.chatFollowOutgoing,
+      chatFollowIncoming:
+        typeof parsed.chatFollowIncoming === 'boolean'
+          ? parsed.chatFollowIncoming
+          : defaults.chatFollowIncoming,
     };
   } catch {
     return defaults;
@@ -481,6 +495,8 @@ export class VoxLoopStore {
     allowRemoteOpen: true,
     handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
     handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
+    chatFollowOutgoing: true,
+    chatFollowIncoming: false,
   });
 
   messages = $state<VoiceMessage[]>([]);
@@ -1085,6 +1101,33 @@ export class VoxLoopStore {
       return;
     }
     this.bindSessionThread(peer.trim());
+  }
+
+  switchChatToSession(session: RoutableSession): void {
+    const label = this.formatHandsFreeSessionLabel(session);
+    this.openChatView(session.peer);
+    this.pinnedDispatchTarget = session;
+    this.threadAutoPinnedPeer = session.peer;
+    this.setStickyTarget(session.peer, session.source, label);
+    this.showToast(`Switched chat to ${label}`, 'info');
+  }
+
+  private maybeFollowOutgoingChat(
+    peer: string | null | undefined,
+    fromVoiceCommit = false,
+  ): void {
+    const cleanPeer = peer?.trim();
+    if (!cleanPeer) return;
+    if (!this.settings.chatFollowOutgoing) return;
+    if (this.viewMode !== 'chat' || this.settingsOpen) return;
+    if (fromVoiceCommit) {
+      if (this.handsFreeSpeakingSnapshot || this.handsFreeQueue.length > 0) return;
+    } else if (this.isVoiceCaptureLocked()) {
+      return;
+    }
+    if (cleanPeer !== this.activeThreadPeer) {
+      this.selectChatSession(cleanPeer);
+    }
   }
 
   async setSessionOrder(order: string[]): Promise<void> {
@@ -1849,7 +1892,7 @@ export class VoxLoopStore {
   async replyToActive(
     text: string,
     via: ReplyVia,
-    opts?: { silentToast?: boolean },
+    opts?: { silentToast?: boolean; fromVoiceCommit?: boolean },
   ): Promise<boolean> {
     const target = this.activeMessage;
     if (!target || target.status !== 'waiting') return false;
@@ -1860,7 +1903,7 @@ export class VoxLoopStore {
     locked: LockedReplyMessageSnapshot,
     text: string,
     via: ReplyVia,
-    opts?: { silentToast?: boolean },
+    opts?: { silentToast?: boolean; fromVoiceCommit?: boolean },
   ): Promise<boolean> {
     const live = this.getMessageById(locked.id);
     if (live && live.status === 'waiting') {
@@ -1875,6 +1918,7 @@ export class VoxLoopStore {
       return this.dispatchToSession(targetSession, text, {
         silentToast: opts?.silentToast,
         preserveSelection: this.waitingMessages.length > 0,
+        fromVoiceCommit: opts?.fromVoiceCommit,
       });
     }
     return false;
@@ -1884,7 +1928,7 @@ export class VoxLoopStore {
     messageId: string,
     text: string,
     via: ReplyVia,
-    opts?: { silentToast?: boolean },
+    opts?: { silentToast?: boolean; fromVoiceCommit?: boolean },
   ): Promise<boolean> {
     const target = this.getMessageById(messageId);
     if (!target || target.status !== 'waiting') return false;
@@ -1917,6 +1961,7 @@ export class VoxLoopStore {
         this.resolveSessionSourceForPeer(target.agent_peer),
         this.formatMessageTargetLabel(target),
       );
+      this.maybeFollowOutgoingChat(target.agent_peer, Boolean(opts?.fromVoiceCommit));
       if (!this.sessions.some((s) => s.peer === target.agent_peer)) {
         void this.refreshSessions();
       }
@@ -1942,7 +1987,12 @@ export class VoxLoopStore {
   async dispatchToSession(
     target: RoutableSession,
     text: string,
-    opts?: { routingNote?: string; silentToast?: boolean; preserveSelection?: boolean },
+    opts?: {
+      routingNote?: string;
+      silentToast?: boolean;
+      preserveSelection?: boolean;
+      fromVoiceCommit?: boolean;
+    },
   ): Promise<boolean> {
     const trimmed = text.trim();
     if (!trimmed && this.pendingAttachments.length === 0) return false;
@@ -1966,9 +2016,10 @@ export class VoxLoopStore {
       this.clearPendingAttachments();
       const delivered = resp.recipient_listening || target.source === 'agent-bus';
       const now = new Date().toISOString();
+      const targetPeer = resp.peer || target.peer;
       this.upsertDispatch({
         id: resp.id,
-        peer: resp.peer || target.peer,
+        peer: targetPeer,
         source: target.source,
         project: target.project,
         title: target.title ?? null,
@@ -1980,10 +2031,11 @@ export class VoxLoopStore {
         ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
       });
       this.setStickyTarget(
-        resp.peer || target.peer,
+        targetPeer,
         target.source,
         this.formatHandsFreeSessionLabel(target),
       );
+      this.maybeFollowOutgoingChat(targetPeer, Boolean(opts?.fromVoiceCommit));
       if (
         !this.activeThreadPeer &&
         !opts?.preserveSelection &&
@@ -2120,6 +2172,12 @@ export class VoxLoopStore {
         return;
       }
 
+      const switchQuery = parseSwitchChatCommand(trimmed);
+      if (switchQuery) {
+        await this.handleVoiceSwitchChatCommand(switchQuery);
+        return;
+      }
+
       this.handsFreePhase = 'sending';
       this.handsFreePendingTranscript = trimmed;
       const sent = await this.routeAndSendHandsFreeText(trimmed, snapshot);
@@ -2142,6 +2200,28 @@ export class VoxLoopStore {
         this.handsFreePhase = 'idle';
         this.handsFreePendingTranscript = '';
       }
+    }
+  }
+
+  private async handleVoiceSwitchChatCommand(query: string): Promise<void> {
+    this.handsFreePhase = 'sending';
+    this.handsFreePendingTranscript = query;
+    try {
+      const match = await matchDispatchTarget(this.baseUrl, query);
+      if (this.disposed) return;
+      const matchedSession = resolveMatchedSwitchSession(match);
+      if (matchedSession) {
+        this.switchChatToSession(matchedSession);
+      } else {
+        const msg = `No session matched "${query}"`;
+        this.setHandsFreeNotice(msg, 'warn', 3500);
+        this.showToast(msg, 'info');
+      }
+    } catch {
+      if (this.disposed) return;
+      const msg = `No session matched "${query}"`;
+      this.setHandsFreeNotice(msg, 'error', 3500);
+      this.showToast(msg, 'error');
     }
   }
 
@@ -2168,6 +2248,7 @@ export class VoxLoopStore {
       const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
       const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
         silentToast: true,
+        fromVoiceCommit: true,
       });
       return ok ? { text: trimmed, targetLabel } : null;
     }
@@ -2204,11 +2285,13 @@ export class VoxLoopStore {
       if (isReplyMode && lockedReply && match.matched.session.peer === lockedReply.agent_peer) {
         const ok = await this.replyToLockedMessage(lockedReply, body, 'voice', {
           silentToast: true,
+          fromVoiceCommit: true,
         });
         return ok ? { text: body, targetLabel: lockedReply.label } : null;
       }
       const ok = await this.dispatchToSession(match.matched.session, body, {
         silentToast: true,
+        fromVoiceCommit: true,
       });
       return ok
         ? {
@@ -2226,6 +2309,7 @@ export class VoxLoopStore {
       }
       const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
         silentToast: true,
+        fromVoiceCommit: true,
       });
       return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
@@ -2248,6 +2332,7 @@ export class VoxLoopStore {
         }
         const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
           silentToast: true,
+          fromVoiceCommit: true,
         });
         return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
       }
@@ -2258,6 +2343,7 @@ export class VoxLoopStore {
       const targetLabel = this.formatHandsFreeSessionLabel(targetSession) || sticky.label;
       const ok = await this.dispatchToSession(targetSession, trimmed, {
         silentToast: true,
+        fromVoiceCommit: true,
       });
       return ok ? { text: trimmed, targetLabel } : null;
     }
@@ -2271,6 +2357,7 @@ export class VoxLoopStore {
       }
       const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
         silentToast: true,
+        fromVoiceCommit: true,
       });
       return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
@@ -2279,6 +2366,7 @@ export class VoxLoopStore {
       const body = (match.cleaned_body ?? '').trim() || trimmed;
       const ok = await this.dispatchToSession(match.matched.session, body, {
         silentToast: true,
+        fromVoiceCommit: true,
       });
       return ok
         ? {
@@ -3294,6 +3382,15 @@ export class VoxLoopStore {
           if (!this.activeDispatch && !this.selectedMessageId && prevActiveMessageId) {
             this.selectedMessageId = prevActiveMessageId;
           }
+        } else if (
+          this.viewMode === 'chat' &&
+          !this.settingsOpen &&
+          this.settings.chatFollowIncoming &&
+          !alreadyKnown &&
+          event.message.agent_peer &&
+          event.message.agent_peer !== this.activeThreadPeer
+        ) {
+          this.selectChatSession(event.message.agent_peer);
         } else if (this.activeThreadPeer) {
           if (
             event.message.agent_peer === this.activeThreadPeer &&
@@ -3358,6 +3455,9 @@ export class VoxLoopStore {
       case 'dispatch_sent': {
         this.upsertDispatch(event.dispatch);
         this.pruneConsumedPendingAttachments(event.dispatch.attachments);
+        if (event.dispatch.from_device === this.deviceId) {
+          this.maybeFollowOutgoingChat(event.dispatch.peer, false);
+        }
         break;
       }
 

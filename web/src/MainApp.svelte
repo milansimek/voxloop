@@ -351,8 +351,8 @@
       hudSending = true;
       try {
         const ok = lockedTarget
-          ? await store.replyToLockedMessage(lockedTarget, text, via)
-          : await store.replyToActive(text, via);
+          ? await store.replyToLockedMessage(lockedTarget, text, via, { fromVoiceCommit: true })
+          : await store.replyToActive(text, via, { fromVoiceCommit: true });
         if (ok) {
           triggerHudSent(text, targetLabel);
         }
@@ -367,7 +367,10 @@
       lastHudTargetLabel = targetLabel;
       hudSending = true;
       try {
-        const ok = await store.dispatchToSession(target, text, opts);
+        const ok = await store.dispatchToSession(target, text, {
+          ...opts,
+          fromVoiceCommit: true,
+        });
         if (ok) {
           triggerHudSent(text, targetLabel);
         }
@@ -375,6 +378,9 @@
       } finally {
         hudSending = false;
       }
+    },
+    onSwitchChat: (session) => {
+      store.switchChatToSession(session);
     },
   });
 
@@ -915,6 +921,21 @@
   onMount(() => {
     store.start();
 
+    const switchChatHook = (peer: string, label?: string) => {
+      const cleanPeer = peer.trim();
+      if (!cleanPeer) return;
+      store.openChatView(cleanPeer);
+      const liveSession = store.sessions.find((s) => s.peer === cleanPeer);
+      const displayLabel =
+        label?.trim() ||
+        (liveSession
+          ? formatSessionShortLabel(liveSession)
+          : store.getSessionNickname(cleanPeer) || cleanPeer);
+      store.setStickyTarget(cleanPeer, liveSession?.source ?? 'voxloop', displayLabel);
+      store.showToast(`Switched chat to ${displayLabel}`, 'info');
+    };
+    window.__voxloopSwitchChat = switchChatHook;
+
     let unmounted = false;
     let unlistenTauri: (() => void) | null = null;
     void subscribeTauriPtt({
@@ -1031,6 +1052,9 @@
 
     return () => {
       unmounted = true;
+      if (window.__voxloopSwitchChat === switchChatHook) {
+        delete window.__voxloopSwitchChat;
+      }
       clearHudHideTimer();
       clearHudThrottleTimer();
       clearSpeechLingerTimer();

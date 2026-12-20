@@ -24,6 +24,10 @@ import {
   type VoiceCaptureSnapshot,
 } from './types';
 import { encodeMonoWav16k } from './vad.svelte';
+import {
+  parseSwitchChatCommand,
+  resolveMatchedSwitchSession,
+} from './voiceCommands';
 
 export type PttPhase = 'idle' | 'recording' | 'transcribing' | 'matching' | 'preview';
 
@@ -82,6 +86,7 @@ export interface PttControllerHooks {
     text: string,
     opts?: { routingNote?: string },
   ) => Promise<boolean>;
+  onSwitchChat?: (session: RoutableSession) => void;
 }
 
 function pickRecorderMime(): { mimeType: string; ext: string } {
@@ -1124,6 +1129,12 @@ export class PttController {
         return;
       }
 
+      const switchQuery = parseSwitchChatCommand(trimmed);
+      if (switchQuery) {
+        await this.handleSwitchChatCommand(switchQuery);
+        return;
+      }
+
       const locked = this.lockedCapture;
       const recordingMode = locked?.composerMode ?? this.recordingMode;
       if (recordingMode === 'dispatch') {
@@ -1183,6 +1194,28 @@ export class PttController {
       } else {
         this.error = 'Transcription failed.';
       }
+    }
+  }
+
+  private async handleSwitchChatCommand(query: string): Promise<void> {
+    this.phase = 'matching';
+    this.error = null;
+    try {
+      const res = await matchDispatchTarget(this.hooks.getBaseUrl(), query);
+      const matchedSession = resolveMatchedSwitchSession(res);
+      this.lockedCapture = null;
+      this.clearDispatchState();
+      this.phase = 'idle';
+      if (matchedSession) {
+        this.hooks.onSwitchChat?.(matchedSession);
+      } else {
+        this.hooks.onNotice?.(`No session matched "${query}"`, 'info');
+      }
+    } catch {
+      this.lockedCapture = null;
+      this.clearDispatchState();
+      this.phase = 'idle';
+      this.hooks.onNotice?.(`No session matched "${query}"`, 'error');
     }
   }
 

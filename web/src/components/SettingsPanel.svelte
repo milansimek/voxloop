@@ -451,9 +451,9 @@
         id: 'general' as SettingsCategoryId,
         label: 'General',
         shortLabel: 'General',
-        subtitle: 'Theme, playback & links',
+        subtitle: 'Theme, playback & chat',
         heading: 'General',
-        description: 'Appearance, audio playback, and browser link handling on this device.',
+        description: 'Appearance, audio playback, chat view, and browser link handling on this device.',
         badge: null as string | null,
         badgeTone: 'neutral' as 'neutral' | 'ok' | 'warn' | 'accent',
         dotState: null as 'connected' | 'connecting' | 'offline' | null,
@@ -1518,6 +1518,63 @@
                   </button>
                 {/each}
               </div>
+            </div>
+          </div>
+
+          <div class="vi-setting-card">
+            <div class="vi-setting-label">
+              <strong>Chat view</strong>
+              <span>Control when the open Chat thread switches automatically on this device.</span>
+            </div>
+
+            <div class="vi-monitor-section">
+              <div class="vi-monitor-head">
+                <span>Follow my sent messages</span>
+              </div>
+              <div class="vi-seg" role="group" aria-label="Follow my sent messages">
+                <button
+                  type="button"
+                  aria-pressed={store.settings.chatFollowOutgoing}
+                  onclick={() => store.updateSettings({ chatFollowOutgoing: true })}
+                >
+                  On
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!store.settings.chatFollowOutgoing}
+                  onclick={() => store.updateSettings({ chatFollowOutgoing: false })}
+                >
+                  Off
+                </button>
+              </div>
+              <span class="vi-sub-row">
+                Switch the open Chat thread to the target session whenever you send a voice or text message from this device.
+              </span>
+            </div>
+
+            <div class="vi-monitor-section">
+              <div class="vi-monitor-head">
+                <span>Follow incoming agent messages</span>
+              </div>
+              <div class="vi-seg" role="group" aria-label="Follow incoming agent messages">
+                <button
+                  type="button"
+                  aria-pressed={store.settings.chatFollowIncoming}
+                  onclick={() => store.updateSettings({ chatFollowIncoming: true })}
+                >
+                  On
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!store.settings.chatFollowIncoming}
+                  onclick={() => store.updateSettings({ chatFollowIncoming: false })}
+                >
+                  Off
+                </button>
+              </div>
+              <span class="vi-sub-row">
+                Switch the open Chat thread to the sender when a new agent message arrives. Off by default so agents do not interrupt what you are reading.
+              </span>
             </div>
           </div>
 

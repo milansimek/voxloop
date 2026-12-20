@@ -8,6 +8,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class ChatSwitchRequest(
+    val seq: Long,
+    val peer: String,
+    val label: String,
+)
 
 data class VoxLoopServiceState(
     val serviceRunning: Boolean = false,
@@ -124,6 +131,10 @@ object VoxLoopStateBus {
     private val _sharedAttachmentPreviewEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val sharedAttachmentPreviewEvents: SharedFlow<String> = _sharedAttachmentPreviewEvents.asSharedFlow()
 
+    private val chatSwitchSeq = AtomicLong(0L)
+    private val _chatSwitchRequests = MutableStateFlow<ChatSwitchRequest?>(null)
+    val chatSwitchRequests: StateFlow<ChatSwitchRequest?> = _chatSwitchRequests.asStateFlow()
+
     private val foregroundFlag = AtomicBoolean(false)
     private val sharedAttachmentLock = Any()
     private val pendingSharedAttachments = ArrayList<StagedAttachment>()
@@ -181,6 +192,25 @@ object VoxLoopStateBus {
         }
     }
 
+    fun emitChatSwitch(peer: String, label: String): ChatSwitchRequest? {
+        val trimmedPeer = peer.trim()
+        if (trimmedPeer.isEmpty()) return null
+        val resolvedLabel = label.trim().ifEmpty { trimmedPeer }
+        val request = ChatSwitchRequest(
+            seq = chatSwitchSeq.incrementAndGet(),
+            peer = trimmedPeer,
+            label = resolvedLabel,
+        )
+        _chatSwitchRequests.value = request
+        return request
+    }
+
+    fun consumeChatSwitch(seq: Long) {
+        _chatSwitchRequests.update { current ->
+            if (current != null && current.seq == seq) null else current
+        }
+    }
+
     private fun pruneExpiredSharedAttachmentsLocked(nowMs: Long) {
         val iterator = pendingSharedAttachments.iterator()
         while (iterator.hasNext()) {
@@ -197,5 +227,6 @@ object VoxLoopStateBus {
 
     fun reset() {
         _state.value = VoxLoopServiceState()
+        _chatSwitchRequests.value = null
     }
 }

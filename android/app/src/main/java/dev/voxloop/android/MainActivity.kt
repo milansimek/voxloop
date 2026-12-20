@@ -72,6 +72,7 @@ class MainActivity : AppCompatActivity() {
     private var loadedServerUrl: String = ""
     private var webViewPageLoaded: Boolean = false
     private var pendingSharedAttachmentJson: String? = null
+    private var lastDispatchedChatSwitchSeq: Long = 0L
     private var settingsDialog: BottomSheetDialog? = null
     private var settingsSheetView: View? = null
     private var suppressBubbleSwitchListener = false
@@ -293,6 +294,9 @@ class MainActivity : AppCompatActivity() {
                     pendingSharedAttachmentJson = null
                     dispatchSharedAttachmentToWebView(pendingJson)
                 }
+                VoxLoopStateBus.chatSwitchRequests.value?.let { pendingSwitch ->
+                    dispatchChatSwitchToWebView(pendingSwitch)
+                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -500,6 +504,13 @@ class MainActivity : AppCompatActivity() {
                             dispatchSharedAttachmentToWebView(rawJson)
                         } else {
                             pendingSharedAttachmentJson = rawJson
+                        }
+                    }
+                }
+                launch {
+                    VoxLoopStateBus.chatSwitchRequests.collect { req ->
+                        if (req != null && webViewPageLoaded && loadedServerUrl.isNotEmpty()) {
+                            dispatchChatSwitchToWebView(req)
                         }
                     }
                 }
@@ -1056,6 +1067,20 @@ class MainActivity : AppCompatActivity() {
               } catch (e) {}
             })();
         """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun dispatchChatSwitchToWebView(req: ChatSwitchRequest) {
+        if (isFinishing || isDestroyed || !::webView.isInitialized || loadedServerUrl.isEmpty()) {
+            return
+        }
+        if (req.seq <= lastDispatchedChatSwitchSeq) {
+            VoxLoopStateBus.consumeChatSwitch(req.seq)
+            return
+        }
+        lastDispatchedChatSwitchSeq = req.seq
+        VoxLoopStateBus.consumeChatSwitch(req.seq)
+        val js = "window.__voxloopSwitchChat?.(${JSONObject.quote(req.peer)}, ${JSONObject.quote(req.label)});"
         webView.evaluateJavascript(js, null)
     }
 

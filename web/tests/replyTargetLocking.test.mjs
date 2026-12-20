@@ -279,6 +279,9 @@ function wireStoreAndPtt(previewSecs = 0) {
     getVerifySpeaker: () => false,
     captureVoiceTarget: () => store.captureVoiceTarget(),
     canCommitReply: (target) => store.canCommitLockedReply(target),
+    getLockedReplyStatus: (target) =>
+      target ? (store.getMessageById(target.id)?.status ?? null) : null,
+    onNotice: (text, tone) => store.showToast(text, tone ?? 'info'),
     getSessions: () => store.sessions,
     refreshSessions: () => store.refreshSessions(),
     canRecord: () => store.canCompose,

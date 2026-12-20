@@ -16,6 +16,7 @@ import {
   type DispatchCandidate,
   type DispatchMatchResponse,
   type LockedReplyMessageSnapshot,
+  type MessageStatus,
   type PreviewSecs,
   type ReplyVia,
   type RoutableSession,
@@ -54,6 +55,7 @@ const MIN_AUDIO_BYTES = 600;
 const RESTART_COOLDOWN_MS = 180;
 const NATIVE_ANDROID_MIC_SETTLE_MS = 80;
 const GET_USER_MEDIA_TIMEOUT_MS = 6000;
+const RECORDER_STOP_TIMEOUT_MS = 2500;
 const VU_INTERVAL_MS = 40;
 const IDLE_VU = [0.16, 0.16, 0.16, 0.16, 0.16];
 
@@ -64,6 +66,8 @@ export interface PttControllerHooks {
   getVerifySpeaker?: () => boolean;
   captureVoiceTarget: () => VoiceCaptureSnapshot;
   canCommitReply: (target: LockedReplyMessageSnapshot | null) => boolean;
+  getLockedReplyStatus?: (target: LockedReplyMessageSnapshot | null) => MessageStatus | null;
+  onNotice?: (text: string, tone?: 'info' | 'ok' | 'error') => void;
   getSessions: () => RoutableSession[];
   refreshSessions: () => Promise<RoutableSession[]>;
   canRecord: () => boolean;
@@ -142,6 +146,7 @@ export class PttController {
   private nativeLevelListenerPromise: Promise<void> | null = null;
   private nativeClosingPromise: Promise<void> | null = null;
   private recorderStopTimer: number | null = null;
+  private stoppingRecorder = false;
   private vuTimerId: number | null = null;
   private wakeLock: WakeLockSentinel | null = null;
   private chunks: Blob[] = [];
@@ -200,7 +205,7 @@ export class PttController {
       return;
     }
 
-    if (this.phase === 'transcribing' || this.phase === 'matching') return;
+    if (this.phase === 'transcribing' || this.phase === 'matching' || this.stoppingRecorder) return;
 
     if (this.phase === 'preview') {
       this.cancelPreview();
@@ -219,6 +224,7 @@ export class PttController {
   }
 
   onPointerUp(): void {
+    if (this.stoppingRecorder) return;
     if (this.startingRecording && this.phase !== 'recording') {
       const heldMs = performance.now() - this.pressStartedAt;
       if (heldMs < HOLD_THRESHOLD_MS) {
@@ -242,6 +248,7 @@ export class PttController {
   }
 
   onPointerCancel(): void {
+    if (this.stoppingRecorder) return;
     if (this.startingRecording && !this.toggleLocked) {
       this.pendingStop = true;
       return;
@@ -257,6 +264,7 @@ export class PttController {
     if (
       this.startingExternal ||
       this.startingRecording ||
+      this.stoppingRecorder ||
       this.phase === 'recording' ||
       this.phase === 'transcribing' ||
       this.phase === 'matching'
@@ -290,6 +298,7 @@ export class PttController {
   stopExternal(): void {
     this.externalHeld = false;
     this.pendingStop = true;
+    if (this.stoppingRecorder) return;
     if (this.phase === 'recording') {
       this.stopRecording(false);
       return;
@@ -310,7 +319,7 @@ export class PttController {
     this.externalHeld = false;
     this.pendingCancel = true;
     this.pendingStop = false;
-    if (this.phase === 'recording') {
+    if (this.phase === 'recording' || this.stoppingRecorder) {
       this.stopRecording(true);
       return;
     }
@@ -447,7 +456,16 @@ export class PttController {
 
     const lockedReply = this.lockedCapture?.replyMessage ?? null;
     if (this.previewMode === 'reply' && !this.hooks.canCommitReply(lockedReply)) {
-      this.cancelPreview();
+      if (lockedReply && this.hooks.getLockedReplyStatus?.(lockedReply) === 'replied') {
+        this.cancelPreview();
+        this.hooks.onNotice?.('Answered on another device.', 'info');
+        return;
+      }
+      await this.fallbackReplyToDispatchPreview(
+        text,
+        this.lockedCapture,
+        'Original card was already resolved — ready to send as follow-up.',
+      );
       return;
     }
 
@@ -485,6 +503,18 @@ export class PttController {
     } finally {
       this.submitting = false;
     }
+  }
+
+  async convertReplyPreviewToDispatch(
+    notice = 'Original card was already resolved — ready to send as follow-up.',
+  ): Promise<void> {
+    if (this.phase !== 'preview' || this.previewMode !== 'reply') return;
+    const text = this.previewText.trim();
+    if (!text) {
+      this.cancelPreview();
+      return;
+    }
+    await this.fallbackReplyToDispatchPreview(text, this.lockedCapture, notice);
   }
 
   destroy(): void {
@@ -598,6 +628,7 @@ export class PttController {
     if (this.startingRecording) return;
     const attemptId = ++this.startAttemptId;
     this.startingRecording = true;
+    this.stoppingRecorder = false;
     this.error = null;
     this.recordingMs = 0;
     this.vuBars = [...IDLE_VU];
@@ -759,16 +790,20 @@ export class PttController {
           this.recorder = recorder;
 
           recorder.ondataavailable = (ev) => {
+            if (this.recorder !== recorder) return;
             if (ev.data && ev.data.size > 0) {
               this.chunks.push(ev.data);
             }
           };
 
           recorder.onerror = () => {
+            if (this.recorder !== recorder) return;
+            const wasActive = this.phase === 'recording' || this.stoppingRecorder;
             this.clearRecorderStopTimer();
+            this.stoppingRecorder = false;
             this.chunks = [];
             this.releaseMediaResources();
-            if (this.phase === 'recording') {
+            if (wasActive) {
               this.lockedCapture = null;
               this.phase = 'idle';
               this.error = 'Microphone recording failed. Try again.';
@@ -776,7 +811,9 @@ export class PttController {
           };
 
           recorder.onstop = () => {
+            if (this.recorder !== recorder) return;
             this.clearRecorderStopTimer();
+            this.stoppingRecorder = false;
             const elapsed = performance.now() - this.recordStartedAt;
             const shouldDiscard = this.discardRecording;
             const mime = recorder.mimeType || this.recordMime;
@@ -787,6 +824,12 @@ export class PttController {
             if (shouldDiscard) {
               this.lockedCapture = null;
               this.phase = 'idle';
+              return;
+            }
+            if (blob.size === 0) {
+              this.lockedCapture = null;
+              this.phase = 'idle';
+              this.error = 'No audio captured from microphone.';
               return;
             }
             if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
@@ -878,6 +921,10 @@ export class PttController {
   }
 
   private stopRecording(discard: boolean): void {
+    if (!discard && this.stoppingRecorder) {
+      return;
+    }
+    const wasStoppingRecorder = this.stoppingRecorder;
     this.discardRecording = discard;
     this.toggleLocked = false;
     this.clearRecordingClock();
@@ -906,26 +953,107 @@ export class PttController {
       return;
     }
 
-    if (this.recorder && this.recorder.state !== 'inactive') {
-      try {
+    if (this.recorder) {
+      const rec = this.recorder;
+      if (discard) {
         this.clearRecorderStopTimer();
-        this.recorderStopTimer = window.setTimeout(() => {
-          this.recorderStopTimer = null;
-          if (this.phase === 'recording') {
-            this.chunks = [];
-            this.releaseMediaResources();
-            this.lockedCapture = null;
-            this.phase = 'idle';
-            this.error = 'Recording did not finalize cleanly. Try again.';
+        this.stoppingRecorder = false;
+        this.chunks = [];
+        this.recorder = null;
+        if (rec.state !== 'inactive') {
+          try {
+            rec.stop();
+          } catch {
+            // Ignore stop error on discarded recorder
           }
-        }, 1500);
-        this.recorder.stop();
-      } catch {
-        this.clearRecorderStopTimer();
+        }
         this.releaseMediaResources();
         this.lockedCapture = null;
         this.phase = 'idle';
+        return;
       }
+
+      if (rec.state !== 'inactive') {
+        const elapsed = performance.now() - this.recordStartedAt;
+        this.stoppingRecorder = true;
+        this.phase = 'transcribing';
+        this.error = null;
+        try {
+          this.clearRecorderStopTimer();
+          this.recorderStopTimer = window.setTimeout(() => {
+            this.recorderStopTimer = null;
+            if (!this.stoppingRecorder || this.recorder !== rec) return;
+            this.stoppingRecorder = false;
+            const mime = rec.mimeType || this.recordMime;
+            const capturedChunks = this.chunks;
+            this.chunks = [];
+            this.releaseMediaResources();
+            if (this.discardRecording) {
+              this.lockedCapture = null;
+              this.phase = 'idle';
+              return;
+            }
+            if (capturedChunks.length > 0) {
+              const blob = new Blob(capturedChunks, { type: mime });
+              if (blob.size > 0) {
+                if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+                  this.lockedCapture = null;
+                  this.phase = 'idle';
+                  this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
+                  return;
+                }
+                void this.transcribeBlob(blob);
+                return;
+              }
+            }
+            this.lockedCapture = null;
+            this.phase = 'idle';
+            this.error = 'Recording did not finalize cleanly. Try again.';
+          }, RECORDER_STOP_TIMEOUT_MS);
+          rec.stop();
+        } catch {
+          this.clearRecorderStopTimer();
+          this.stoppingRecorder = false;
+          const mime = rec.mimeType || this.recordMime;
+          const capturedChunks = this.chunks;
+          this.chunks = [];
+          this.releaseMediaResources();
+          if (capturedChunks.length > 0) {
+            const blob = new Blob(capturedChunks, { type: mime });
+            if (blob.size > 0) {
+              if (elapsed < MIN_AUDIO_MS && blob.size < MIN_AUDIO_BYTES) {
+                this.lockedCapture = null;
+                this.phase = 'idle';
+                this.error = 'Hold a bit longer or tap once to start and tap again to stop.';
+                return;
+              }
+              void this.transcribeBlob(blob);
+              return;
+            }
+          }
+          this.lockedCapture = null;
+          this.phase = 'idle';
+          this.error = 'Microphone stopped unexpectedly — please try again.';
+        }
+        return;
+      }
+
+      // Recorder became inactive unexpectedly before stopRecording() was called.
+      this.clearRecorderStopTimer();
+      const mime = rec.mimeType || this.recordMime;
+      const capturedChunks = this.chunks;
+      this.chunks = [];
+      this.releaseMediaResources();
+      if (capturedChunks.length > 0) {
+        const blob = new Blob(capturedChunks, { type: mime });
+        if (blob.size > 0) {
+          void this.transcribeBlob(blob);
+          return;
+        }
+      }
+      this.lockedCapture = null;
+      this.phase = 'idle';
+      this.error = 'Microphone stopped unexpectedly — please try again.';
       return;
     }
 
@@ -953,10 +1081,15 @@ export class PttController {
       return;
     }
 
+    this.clearRecorderStopTimer();
+    this.stoppingRecorder = false;
     this.releaseMediaResources();
-    if (this.phase === 'recording') {
+    if (this.phase === 'recording' || (discard && wasStoppingRecorder)) {
       this.lockedCapture = null;
       this.phase = 'idle';
+      if (!discard) {
+        this.error = 'Microphone stopped unexpectedly — please try again.';
+      }
     }
   }
 
@@ -1013,9 +1146,12 @@ export class PttController {
       }
 
       if (!this.hooks.canCommitReply(lockedReply)) {
-        this.clearDispatchState();
-        this.lockedCapture = null;
-        this.phase = 'idle';
+        const status = lockedReply ? this.hooks.getLockedReplyStatus?.(lockedReply) : null;
+        const notice =
+          status === 'replied'
+            ? 'Original card was already answered — ready to send as follow-up.'
+            : 'Original card was already resolved — ready to send as follow-up.';
+        await this.fallbackReplyToDispatchPreview(trimmed, locked, notice);
         return;
       }
 
@@ -1153,10 +1289,73 @@ export class PttController {
     }
   }
 
+  private resolveFallbackDispatchTarget(
+    locked: VoiceCaptureSnapshot | null,
+  ): RoutableSession | null {
+    const lockedReply = locked?.replyMessage ?? null;
+    if (lockedReply) {
+      const sessions = this.hooks.getSessions();
+      const live =
+        sessions.find(
+          (s) => s.peer === lockedReply.agent_peer && s.source === lockedReply.source,
+        ) ?? sessions.find((s) => s.peer === lockedReply.agent_peer);
+      if (live) return live;
+      return {
+        id: `${lockedReply.source}:${lockedReply.agent_peer}`,
+        peer: lockedReply.agent_peer,
+        harness: 'other',
+        host: '',
+        project: '',
+        title:
+          lockedReply.label && lockedReply.label !== lockedReply.agent_peer
+            ? lockedReply.label
+            : undefined,
+        source: lockedReply.source,
+        listening: true,
+        last_seen_at: new Date().toISOString(),
+      };
+    }
+    return locked?.pinnedDispatchTarget ?? null;
+  }
+
+  private async fallbackReplyToDispatchPreview(
+    text: string,
+    locked: VoiceCaptureSnapshot | null,
+    notice: string,
+  ): Promise<void> {
+    const fallbackTarget = this.resolveFallbackDispatchTarget(locked);
+    const dispatchSnapshot: VoiceCaptureSnapshot = {
+      composerMode: 'dispatch',
+      replyMessage: null,
+      pinnedDispatchTarget: fallbackTarget,
+      stickyTarget: locked?.stickyTarget ?? null,
+      stickySession: locked?.stickySession ?? null,
+      capturedAt: locked?.capturedAt ?? Date.now(),
+    };
+    this.lockedCapture = dispatchSnapshot;
+
+    if (fallbackTarget) {
+      this.clearDispatchState();
+      this.previewMode = 'dispatch';
+      this.selectedTarget = fallbackTarget;
+      this.error = null;
+      if (this.hooks.getSessions().length === 0) {
+        void this.hooks.refreshSessions();
+      }
+      this.enterPreview(text, -1);
+      this.hooks.onNotice?.(notice, 'info');
+      return;
+    }
+
+    await this.resolveDispatchPreview(text, false, dispatchSnapshot, true);
+    this.hooks.onNotice?.(notice, 'info');
+  }
+
   private async resolveDispatchPreview(
     transcript: string,
     allowAutoSendZero: boolean,
     lockedSnapshot: VoiceCaptureSnapshot | null,
+    forcePaused = false,
   ): Promise<void> {
     this.phase = 'matching';
     this.error = null;
@@ -1188,8 +1387,11 @@ export class PttController {
         this.enterPreview(transcript, -1);
         return;
       }
-      const durationSecs: PreviewSecs =
-        !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
+      const durationSecs: PreviewSecs = forcePaused
+        ? -1
+        : !allowAutoSendZero && previewSecs === 0
+          ? DEFAULT_PREVIEW_SECS
+          : previewSecs;
       this.enterPreview(transcript, durationSecs);
       return;
     }
@@ -1237,10 +1439,12 @@ export class PttController {
         await sessionsPromise;
       }
 
-      if (allowAutoSendZero && previewSecs === 0 && this.selectedTarget && body) {
+      const finalBody = forcePaused ? body || transcript : body;
+
+      if (!forcePaused && allowAutoSendZero && previewSecs === 0 && this.selectedTarget && finalBody) {
         const ok = await this.hooks.onCommitDispatch(
           this.selectedTarget,
-          body,
+          finalBody,
           this.routedBySticky ? { routingNote: '60s lock' } : undefined,
         );
         if (ok) {
@@ -1249,16 +1453,16 @@ export class PttController {
           this.phase = 'idle';
           return;
         }
-        this.enterPreview(body, -1);
+        this.enterPreview(finalBody, -1);
         return;
       }
 
-      if (this.selectedTarget && body) {
+      if (!forcePaused && this.selectedTarget && finalBody) {
         const durationSecs: PreviewSecs =
           !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
-        this.enterPreview(body, durationSecs);
+        this.enterPreview(finalBody, durationSecs);
       } else {
-        this.enterPreview(body, -1);
+        this.enterPreview(finalBody, -1);
       }
     } catch (err) {
       await this.hooks.refreshSessions();
@@ -1465,6 +1669,7 @@ export class PttController {
     this.releaseNativeAndroidWebMic();
 
     this.recorder = null;
+    this.stoppingRecorder = false;
 
     if (hadMedia) {
       this.lastStopAt = performance.now();

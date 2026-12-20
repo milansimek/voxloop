@@ -15,6 +15,7 @@ const ONSET_MAX_CREST_FACTOR = 6.5;
 const ONSET_MIN_ZCR_16K = 0.015;
 const ONSET_MAX_ZCR_16K = 0.36;
 const ECHO_COOLDOWN_MS = 450;
+const ECHO_GATE_FLUSH_MIN_MS = 350;
 const MAX_UTTERANCE_MS = 180_000;
 const TRAILING_SILENCE_KEEP_MS = 260;
 const MIN_UTTERANCE_MS = 220;
@@ -642,32 +643,16 @@ export class ContinuousVadEngine {
 
   private processAudioFrame(input: Float32Array): void {
     const now = performance.now();
+    const frameMs = (input.length / this.sampleRate) * 1000;
 
     // Self-playback echo gate + 450 ms cooldown after agent playback ends
     if (this.hooks.isAgentSpeaking()) {
-      const wasSpeaking = this.phase === 'speaking';
-      this.echoGateUntil = now + ECHO_COOLDOWN_MS;
-      this.resetSpeechBuffers();
-      this.micLevel = 0;
-      if (this.phase !== 'gated') {
-        this.phase = 'gated';
-      }
-      if (wasSpeaking) {
-        this.hooks.onSpeechCancel?.();
-      }
+      this.enterEchoGate(now, frameMs, true);
       return;
     }
 
     if (now < this.echoGateUntil) {
-      const wasSpeaking = this.phase === 'speaking';
-      this.resetSpeechBuffers();
-      this.micLevel = 0;
-      if (this.phase !== 'gated') {
-        this.phase = 'gated';
-      }
-      if (wasSpeaking) {
-        this.hooks.onSpeechCancel?.();
-      }
+      this.enterEchoGate(now, frameMs, false);
       return;
     }
 
@@ -680,7 +665,6 @@ export class ContinuousVadEngine {
     }
 
     const frame = new Float32Array(input);
-    const frameMs = (frame.length / this.sampleRate) * 1000;
     const rms = computeRms(frame);
     const meter = rmsToMeterLevel(rms);
     this.micLevel = meter > this.micLevel ? meter : this.micLevel * 0.72 + meter * 0.28;
@@ -742,7 +726,32 @@ export class ContinuousVadEngine {
     }
   }
 
-  private finalizeUtterance(frameMs: number): void {
+  private enterEchoGate(now: number, frameMs: number, extendCooldown: boolean): void {
+    if (extendCooldown) {
+      this.echoGateUntil = now + ECHO_COOLDOWN_MS;
+    }
+    const wasSpeaking = this.phase === 'speaking';
+    const shouldFlush =
+      wasSpeaking &&
+      this.speechFrames.length > 0 &&
+      this.speechDurationMs >= ECHO_GATE_FLUSH_MIN_MS;
+
+    this.micLevel = 0;
+    if (shouldFlush) {
+      this.finalizeUtterance(frameMs, 'gated');
+      return;
+    }
+
+    this.resetSpeechBuffers();
+    if (this.phase !== 'gated' && this.phase !== 'starting') {
+      this.phase = 'gated';
+    }
+    if (wasSpeaking) {
+      this.hooks.onSpeechCancel?.();
+    }
+  }
+
+  private finalizeUtterance(frameMs: number, nextPhase: VadPhase = 'listening'): void {
     const capturedFrames = this.speechFrames;
     const totalSpeechMs = this.speechDurationMs;
     const trailingSilenceMs = this.silenceMs;
@@ -756,7 +765,7 @@ export class ContinuousVadEngine {
     this.preRollSamples = 0;
     this.onsetFrames = [];
     this.onsetMs = 0;
-    this.phase = 'listening';
+    this.phase = nextPhase;
 
     if (capturedFrames.length === 0 || totalSpeechMs < MIN_UTTERANCE_MS) {
       this.hooks.onSpeechCancel?.();
@@ -806,16 +815,8 @@ export class ContinuousVadEngine {
       if (this.disposed || !this.active || this.externalPaused) return;
       const now = performance.now();
       if (this.hooks.isAgentSpeaking()) {
-        const wasSpeaking = this.phase === 'speaking';
-        this.echoGateUntil = now + ECHO_COOLDOWN_MS;
-        this.resetSpeechBuffers();
-        this.micLevel = 0;
-        if (this.phase !== 'gated' && this.phase !== 'starting') {
-          this.phase = 'gated';
-        }
-        if (wasSpeaking) {
-          this.hooks.onSpeechCancel?.();
-        }
+        const approxFrameMs = (PROCESSOR_BUFFER_SIZE / this.sampleRate) * 1000;
+        this.enterEchoGate(now, approxFrameMs, true);
       } else if (this.phase === 'gated' && now >= this.echoGateUntil) {
         this.phase = 'listening';
       }

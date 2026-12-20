@@ -1,12 +1,17 @@
 package dev.voxloop.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
 import kotlin.math.sin
 
 class VadStateMachineTest {
+
+    private fun silenceFrame(): ShortArray = ShortArray(VadStateMachine.FRAME_SAMPLES)
 
     private fun toneFrame(amplitude: Double): ShortArray {
         return ShortArray(VadStateMachine.FRAME_SAMPLES) { idx ->
@@ -56,5 +61,108 @@ class VadStateMachineTest {
             "Expected VadStateMachine.reset() to restore initial noise floor baseline",
             triggeredAfterReset,
         )
+    }
+
+    @Test
+    fun echoGateMidSentenceFlushesCapturedSpeechAboveMinDurationAndResets() {
+        val vad = VadStateMachine(silenceTimeoutMs = 3_000L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Prime 400ms pre-roll (20 frames)
+        repeat(VadStateMachine.PRE_ROLL_FRAME_COUNT) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Speak for 400ms (20 frames >= MIN_UTTERANCE_MS 320ms)
+        val speech = toneFrame(0.25)
+        repeat(20) {
+            val res = vad.processFrame(speech, now)
+            assertNull(res.completedUtterancePcm)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected VAD to be actively speaking", vad.isSpeaking())
+
+        // TTS playback begins mid-sentence -> echo gate must flush captured speech and reset.
+        vad.setTtsPlaying(true, now)
+        val gatedRes = vad.processFrame(silenceFrame(), now)
+        assertEquals(VadPhase.ECHO_GATED, gatedRes.phase)
+        assertEquals(0f, gatedRes.micLevel, 0.0001f)
+        assertNotNull("Expected mid-sentence speech to flush when echo gate engages", gatedRes.completedUtterancePcm)
+        val expectedSamples = (VadStateMachine.PRE_ROLL_FRAME_COUNT + 20) * VadStateMachine.FRAME_SAMPLES
+        assertEquals(expectedSamples, gatedRes.completedUtterancePcm!!.size)
+        assertFalse("Expected VAD to reset speaking state after echo-gate flush", vad.isSpeaking())
+
+        // Subsequent echo-gated frames must NOT double-emit.
+        now += VadStateMachine.FRAME_DURATION_MS
+        val followUpRes = vad.processFrame(silenceFrame(), now)
+        assertEquals(VadPhase.ECHO_GATED, followUpRes.phase)
+        assertNull(followUpRes.completedUtterancePcm)
+    }
+
+    @Test
+    fun echoGateDropsTooShortSpeechEvenWhenPreRollIsFull() {
+        val vad = VadStateMachine(silenceTimeoutMs = 3_000L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Prime 400ms pre-roll (20 frames)
+        repeat(VadStateMachine.PRE_ROLL_FRAME_COUNT) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Only 200ms of speech (10 frames: confirms 180ms onset, but < MIN_UTTERANCE_MS 320ms)
+        val speech = toneFrame(0.25)
+        repeat(10) {
+            vad.processFrame(speech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected VAD to be in SPEAKING phase after onset", vad.isSpeaking())
+
+        // Echo gate engages -> must drop brief clip and reset cleanly.
+        vad.setTtsPlaying(true, now)
+        val gatedRes = vad.processFrame(silenceFrame(), now)
+        assertEquals(VadPhase.ECHO_GATED, gatedRes.phase)
+        assertNull("Expected brief speech (< MIN_UTTERANCE_MS) to be dropped on echo gate", gatedRes.completedUtterancePcm)
+        assertFalse(vad.isSpeaking())
+    }
+
+    @Test
+    fun flushPendingUtteranceEmitsMidSentenceSpeechAndTrimsExcessTrailingSilence() {
+        val vad = VadStateMachine(silenceTimeoutMs = 3_000L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Idle flush returns null.
+        assertNull(vad.flushPendingUtterance())
+
+        // Prime 400ms pre-roll (20 frames), 500ms speech (25 frames), 1000ms trailing silence (50 frames)
+        repeat(VadStateMachine.PRE_ROLL_FRAME_COUNT) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val speech = toneFrame(0.25)
+        repeat(25) {
+            vad.processFrame(speech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        repeat(50) {
+            val res = vad.processFrame(silenceFrame(), now)
+            assertEquals(VadPhase.SPEAKING, res.phase)
+            assertNull(res.completedUtterancePcm)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue(vad.isSpeaking())
+
+        // Simulate HAL recovery break flushing pending utterance before restart.
+        val flushed = vad.flushPendingUtterance()
+        assertNotNull("Expected flushPendingUtterance to emit captured mid-sentence speech", flushed)
+        val fullUntrimmedSamples = (VadStateMachine.PRE_ROLL_FRAME_COUNT + 25 + 50) * VadStateMachine.FRAME_SAMPLES
+        val minExpectedSamples = (VadStateMachine.PRE_ROLL_FRAME_COUNT + 25) * VadStateMachine.FRAME_SAMPLES
+        assertTrue(
+            "Expected flushed PCM ($minExpectedSamples..<$fullUntrimmedSamples), got ${flushed!!.size}",
+            flushed.size in minExpectedSamples until fullUntrimmedSamples,
+        )
+        assertFalse(vad.isSpeaking())
+        assertNull("Second flush after reset must return null", vad.flushPendingUtterance())
     }
 }

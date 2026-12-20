@@ -278,6 +278,13 @@ struct ErrorBody {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if !self.status.is_success() {
+            tracing::warn!(
+                status = %self.status,
+                error = %self.message,
+                "api error response"
+            );
+        }
         (
             self.status,
             Json(ErrorBody {
@@ -1903,6 +1910,14 @@ async fn reply_message(
         .mark_replied(&id, text, req.via, &reply_attachments)?;
     let unread_count = state.store.count_waiting()?;
 
+    tracing::info!(
+        msg_id = %message.id,
+        peer = %message.agent_peer,
+        via = req.via.as_str(),
+        text_len = text.len(),
+        "reply recorded"
+    );
+
     // Forward replies on fire-and-forget notifications to the sending agent's dispatch queue
     // (or local agent-bus peer) so listening agents receive follow-up instructions immediately.
     if message.mode == MessageMode::Notify {
@@ -2348,15 +2363,6 @@ async fn transcribe_audio(
             .map_err(map_stt_error)?
     };
 
-    if result.text.trim().is_empty() {
-        tracing::info!(
-            duration_ms,
-            rms,
-            bytes = bytes.len(),
-            "transcribe returned empty transcript"
-        );
-    }
-
     result.raw_text = Some(result.text.clone());
 
     if query.strip_fillers {
@@ -2365,6 +2371,25 @@ async fn transcribe_audio(
 
     let dict_config = state.store.get_dictionary_config()?;
     result.text = apply_dictionary(&result.text, &dict_config);
+
+    if result.text.trim().is_empty() {
+        tracing::info!(
+            duration_ms,
+            inference_ms = result.inference_ms,
+            rms,
+            bytes = bytes.len(),
+            is_ptt,
+            "transcribe returned empty transcript"
+        );
+    } else {
+        tracing::info!(
+            duration_ms,
+            inference_ms = result.inference_ms,
+            text_len = result.text.len(),
+            is_ptt,
+            "transcribe completed"
+        );
+    }
 
     Ok(Json(result))
 }
@@ -3442,6 +3467,13 @@ async fn send_dispatch_route(
                 true,
                 &attachments,
             )?;
+            tracing::info!(
+                dispatch_id = %dispatch.id,
+                peer = %dispatch.peer,
+                source = SessionSource::AgentBus.as_str(),
+                text_len = text.len(),
+                "dispatch sent"
+            );
             state.broadcast(StreamEvent::DispatchSent {
                 dispatch: dispatch.clone(),
             });
@@ -3477,6 +3509,13 @@ async fn send_dispatch_route(
                             true,
                             &attachments,
                         )?;
+                        tracing::info!(
+                            dispatch_id = %dispatch.id,
+                            peer = %dispatch.peer,
+                            source = SessionSource::AgentBus.as_str(),
+                            text_len = text.len(),
+                            "dispatch sent"
+                        );
                         state.broadcast(StreamEvent::DispatchSent {
                             dispatch: dispatch.clone(),
                         });
@@ -3508,6 +3547,13 @@ async fn send_dispatch_route(
                 false,
                 &attachments,
             )?;
+            tracing::info!(
+                dispatch_id = %dispatch.id,
+                peer = %dispatch.peer,
+                source = SessionSource::Voxloop.as_str(),
+                text_len = text.len(),
+                "dispatch sent"
+            );
             state.broadcast(StreamEvent::DispatchSent {
                 dispatch: dispatch.clone(),
             });

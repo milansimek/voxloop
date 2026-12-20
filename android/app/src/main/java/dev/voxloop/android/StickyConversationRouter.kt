@@ -6,6 +6,7 @@ internal data class TrackedWaitingMessage(
     val agentPeer: String,
     val displayLabel: String,
     val createdAtMs: Long,
+    val receivedAtElapsedMs: Long = createdAtMs,
 )
 
 internal data class StickyTarget(
@@ -212,16 +213,18 @@ internal class StickyConversationRouter(
         const val STICKY_TARGET_TTL_MS = 60_000L
 
         /**
-         * Selects the latest waiting `ask` and `notify` messages that arrived strictly before
-         * [recordingStartedAtMs] (when positive) so a brand-new message arriving while the user
-         * is already recording is never auto-replied or silenced before the user hears it.
+         * Selects the latest waiting `ask` and `notify` messages that arrived locally strictly
+         * before [recordingStartedElapsedMs] (when positive) using monotonic timestamps so
+         * server/device wall-clock skew never drops eligible messages and a brand-new message
+         * arriving while the user is already recording is never auto-replied or silenced before
+         * the user hears it.
          */
         fun selectEligibleWaitingMessages(
             waitingMessages: Collection<TrackedWaitingMessage>,
-            recordingStartedAtMs: Long,
+            recordingStartedElapsedMs: Long,
         ): Pair<TrackedWaitingMessage?, TrackedWaitingMessage?> {
-            val eligible = if (recordingStartedAtMs > 0L) {
-                waitingMessages.filter { it.createdAtMs < recordingStartedAtMs }
+            val eligible = if (recordingStartedElapsedMs > 0L) {
+                waitingMessages.filter { it.receivedAtElapsedMs < recordingStartedElapsedMs }
             } else {
                 waitingMessages
             }

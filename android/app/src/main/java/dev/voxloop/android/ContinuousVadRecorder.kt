@@ -497,14 +497,6 @@ class ContinuousVadRecorder(
 
                         val result = vad.processFrame(frame, nowMs)
 
-                        if (result.phase != lastPhase || (nowMs - lastUiEmitMs) >= UI_UPDATE_INTERVAL_MS) {
-                            lastPhase = result.phase
-                            lastUiEmitMs = nowMs
-                            if (sessionGuard.isSessionActive(mySessionId)) {
-                                onStateUpdate(result.phase, result.micLevel)
-                            }
-                        }
-
                         val utterance = result.completedUtterancePcm
                         if (utterance != null &&
                             utterance.isNotEmpty() &&
@@ -512,6 +504,32 @@ class ContinuousVadRecorder(
                         ) {
                             val wav = WavEncoder.encodePcm16MonoWav(
                                 utterance,
+                                VadStateMachine.SAMPLE_RATE_HZ,
+                            )
+                            onUtteranceCaptured(wav)
+                        }
+
+                        if (result.phase != lastPhase || (nowMs - lastUiEmitMs) >= UI_UPDATE_INTERVAL_MS) {
+                            lastPhase = result.phase
+                            lastUiEmitMs = nowMs
+                            if (sessionGuard.isSessionActive(mySessionId)) {
+                                onStateUpdate(result.phase, result.micLevel)
+                            }
+                        }
+                    }
+
+                    if (interruptionReason != null &&
+                        sessionGuard.isSessionActive(mySessionId) &&
+                        vad.isSpeaking()
+                    ) {
+                        val flushed = vad.flushPendingUtterance()
+                        if (flushed != null && flushed.isNotEmpty()) {
+                            Log.i(
+                                TAG,
+                                "Flushing pending utterance before HAL recovery (samples=${flushed.size})",
+                            )
+                            val wav = WavEncoder.encodePcm16MonoWav(
+                                flushed,
                                 VadStateMachine.SAMPLE_RATE_HZ,
                             )
                             onUtteranceCaptured(wav)

@@ -28,12 +28,14 @@ class StickyConversationRouterTest {
         peer: String,
         label: String = peer,
         createdAtMs: Long = 1_000L,
+        receivedAtElapsedMs: Long = createdAtMs,
     ) = TrackedWaitingMessage(
         id = id,
         mode = mode,
         agentPeer = peer,
         displayLabel = label,
         createdAtMs = createdAtMs,
+        receivedAtElapsedMs = receivedAtElapsedMs,
     )
 
     @Test
@@ -175,7 +177,7 @@ class StickyConversationRouterTest {
 
     @Test
     fun excludesMessagesCreatedAtOrAfterRecordingStartedFromAutoReply() {
-        val recordingStartedAtMs = 50_000L
+        val recordingStartedElapsedMs = 50_000L
         val olderNotify = waiting(id = "n-old", mode = "notify", peer = "codex-1", createdAtMs = 40_000L)
         val newNotifyDuringRecording = waiting(id = "n-new", mode = "notify", peer = "nova-2", createdAtMs = 50_500L)
         val exactBoundaryAsk = waiting(id = "a-eq", mode = "ask", peer = "claude-3", createdAtMs = 50_000L)
@@ -183,7 +185,7 @@ class StickyConversationRouterTest {
 
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = listOf(olderNotify, newNotifyDuringRecording, exactBoundaryAsk, newAskDuringRecording),
-            recordingStartedAtMs = recordingStartedAtMs,
+            recordingStartedElapsedMs = recordingStartedElapsedMs,
         )
         assertNull(latestAsk)
         assertEquals("n-old", latestNotify?.id)
@@ -194,7 +196,7 @@ class StickyConversationRouterTest {
         router.recordRoutedTarget(peer = "codex-1", source = "agent-bus", label = "Codex", nowMs = 10_000L)
         val (filteredAsk, filteredNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = listOf(newNotifyDuringRecording, newAskDuringRecording),
-            recordingStartedAtMs = recordingStartedAtMs,
+            recordingStartedElapsedMs = recordingStartedElapsedMs,
         )
         assertNull(filteredAsk)
         assertNull(filteredNotify)
@@ -211,11 +213,59 @@ class StickyConversationRouterTest {
     }
 
     @Test
+    fun monotonicArrivalClockIgnoresServerWallClockSkew() {
+        // Server wall clock is far ahead (or unrelated epoch), while local monotonic arrival
+        // clearly occurred before recording started at elapsed=15_000ms.
+        val recordingStartedElapsedMs = 15_000L
+        val skewedAsk = waiting(
+            id = "ask-skewed",
+            mode = "ask",
+            peer = "codex-1",
+            createdAtMs = 1_700_000_030_000L,
+            receivedAtElapsedMs = 10_000L,
+        )
+        val arrivedMidRecording = waiting(
+            id = "ask-during",
+            mode = "ask",
+            peer = "nova-2",
+            createdAtMs = 1_700_000_000_000L,
+            receivedAtElapsedMs = 15_200L,
+        )
+        val olderEligibleNotify = waiting(
+            id = "notify-1",
+            mode = "notify",
+            peer = "codex-1",
+            createdAtMs = 1_700_000_010_000L,
+            receivedAtElapsedMs = 9_500L,
+        )
+        val newerEligibleNotify = waiting(
+            id = "notify-2",
+            mode = "notify",
+            peer = "nova-2",
+            createdAtMs = 1_700_000_020_000L,
+            receivedAtElapsedMs = 9_500L,
+        )
+
+        val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
+            waitingMessages = listOf(
+                skewedAsk,
+                arrivedMidRecording,
+                olderEligibleNotify,
+                newerEligibleNotify,
+            ),
+            recordingStartedElapsedMs = recordingStartedElapsedMs,
+        )
+        assertEquals("ask-skewed", latestAsk?.id)
+        assertEquals("notify-2", latestNotify?.id)
+    }
+
+    @Test
     fun serviceStateStatusSummaryReflectsStickyTargetLabel() {
         val locked = VoxLoopServiceState(
             serviceRunning = true,
             connected = true,
             alwaysListening = true,
+            vadPhase = VadPhase.LISTENING,
             stickyTargetLabel = "Codex",
         )
         assertEquals("Listening · Talking to Codex", locked.statusSummary())

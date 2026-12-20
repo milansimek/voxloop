@@ -135,7 +135,7 @@ class VoxLoopForegroundService : Service() {
     private var vadSpeaking = false
     private var manualRecording = false
     private var activeTranscriptions = 0
-    @Volatile private var activeRecordingStartedWallMs: Long = 0L
+    @Volatile private var activeRecordingStartedElapsedMs: Long = 0L
 
     private val pendingRecordingAttachmentLock = Any()
     private val pendingRecordingAttachmentIds = ArrayList<String>()
@@ -158,7 +158,7 @@ class VoxLoopForegroundService : Service() {
                 if (manualRecordingRequested.get() || webMicActive.get()) return@ContinuousVadRecorder
                 val isSpeakingNow = phase == VadPhase.SPEAKING
                 if (isSpeakingNow && !vadSpeaking) {
-                    activeRecordingStartedWallMs = System.currentTimeMillis()
+                    activeRecordingStartedElapsedMs = SystemClock.elapsedRealtime()
                 }
                 VoxLoopStateBus.update { st ->
                     st.copy(vadPhase = phase, micLevel = level)
@@ -167,16 +167,16 @@ class VoxLoopForegroundService : Service() {
                 maybeUpdateNotification()
             },
             onUtteranceCaptured = { wavBytes ->
-                val startedAtMs = activeRecordingStartedWallMs
-                activeRecordingStartedWallMs = 0L
+                val startedElapsedMs = activeRecordingStartedElapsedMs
+                activeRecordingStartedElapsedMs = 0L
                 submitCapturedUtterance(
                     wavBytes = wavBytes,
                     isPtt = false,
-                    recordingStartedAtMs = startedAtMs,
+                    recordingStartedElapsedMs = startedElapsedMs,
                 )
             },
             onError = { errMsg ->
-                activeRecordingStartedWallMs = 0L
+                activeRecordingStartedElapsedMs = 0L
                 VoxLoopStateBus.update { it.copy(error = errMsg, vadPhase = VadPhase.IDLE, micLevel = 0f) }
                 updateVadSpeaking(false)
                 maybeUpdateNotification()
@@ -207,12 +207,12 @@ class VoxLoopForegroundService : Service() {
             },
             onMaxDurationReached = { pcm ->
                 if (manualRecordingRequested.compareAndSet(true, false)) {
-                    val startedAtMs = activeRecordingStartedWallMs
+                    val startedElapsedMs = activeRecordingStartedElapsedMs
                     runOnAudioExecutor {
                         finishManualCaptureLocked(
                             pcm = pcm,
                             sendIfLongEnough = true,
-                            recordingStartedAtMs = startedAtMs,
+                            recordingStartedElapsedMs = startedElapsedMs,
                         )
                     }
                 }
@@ -220,7 +220,7 @@ class VoxLoopForegroundService : Service() {
             onError = { errMsg ->
                 Log.w(TAG, "Manual PTT error: $errMsg")
                 manualRecordingRequested.set(false)
-                activeRecordingStartedWallMs = 0L
+                activeRecordingStartedElapsedMs = 0L
                 recordingSessionToken.incrementAndGet()
                 clearPendingRecordingAttachments()
                 updateManualRecording(false)
@@ -508,7 +508,7 @@ class VoxLoopForegroundService : Service() {
         recordingSessionToken.incrementAndGet()
         clearPendingRecordingAttachments()
 
-        activeRecordingStartedWallMs = System.currentTimeMillis()
+        activeRecordingStartedElapsedMs = SystemClock.elapsedRealtime()
         if (ActiveSpeakerPolicy.shouldClaimOnManualPtt(
                 autoPlayAudio = prefs.autoPlayAudio,
                 isActiveSpeaker = VoxLoopStateBus.state.value.isActiveSpeaker,
@@ -540,7 +540,7 @@ class VoxLoopForegroundService : Service() {
                 .getOrDefault(false)
             if (!micFgReady) {
                 manualRecordingRequested.set(false)
-                activeRecordingStartedWallMs = 0L
+                activeRecordingStartedElapsedMs = 0L
                 recordingSessionToken.incrementAndGet()
                 clearPendingRecordingAttachments()
                 updateManualRecording(false)
@@ -552,7 +552,7 @@ class VoxLoopForegroundService : Service() {
             val started = manualRecorder.start()
             if (!started) {
                 manualRecordingRequested.set(false)
-                activeRecordingStartedWallMs = 0L
+                activeRecordingStartedElapsedMs = 0L
                 recordingSessionToken.incrementAndGet()
                 clearPendingRecordingAttachments()
                 updateManualRecording(false)
@@ -571,7 +571,7 @@ class VoxLoopForegroundService : Service() {
         if (!manualRecordingRequested.compareAndSet(true, false)) {
             return
         }
-        val startedAtMs = activeRecordingStartedWallMs
+        val startedElapsedMs = activeRecordingStartedElapsedMs
         // Update UI state immediately on release while the 220ms post-release tail captures.
         VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
         maybeUpdateNotification(force = true)
@@ -580,7 +580,7 @@ class VoxLoopForegroundService : Service() {
             finishManualCaptureLocked(
                 pcm = pcm,
                 sendIfLongEnough = true,
-                recordingStartedAtMs = startedAtMs,
+                recordingStartedElapsedMs = startedElapsedMs,
             )
         }
     }
@@ -589,7 +589,7 @@ class VoxLoopForegroundService : Service() {
         if (!manualRecordingRequested.compareAndSet(true, false)) {
             return
         }
-        activeRecordingStartedWallMs = 0L
+        activeRecordingStartedElapsedMs = 0L
         recordingSessionToken.incrementAndGet()
         clearPendingRecordingAttachments(clearShared = true)
         updateManualRecording(false)
@@ -600,7 +600,7 @@ class VoxLoopForegroundService : Service() {
             finishManualCaptureLocked(
                 pcm = ShortArray(0),
                 sendIfLongEnough = false,
-                recordingStartedAtMs = 0L,
+                recordingStartedElapsedMs = 0L,
             )
         }
     }
@@ -608,25 +608,40 @@ class VoxLoopForegroundService : Service() {
     private fun finishManualCaptureLocked(
         pcm: ShortArray,
         sendIfLongEnough: Boolean,
-        recordingStartedAtMs: Long,
+        recordingStartedElapsedMs: Long,
     ) {
-        if (sendIfLongEnough && ManualPttAudioPolicy.shouldSendCapturedPcm(pcm.size)) {
-            if (ActiveSpeakerPolicy.shouldClaimOnManualPtt(
-                    autoPlayAudio = prefs.autoPlayAudio,
-                    isActiveSpeaker = VoxLoopStateBus.state.value.isActiveSpeaker,
+        if (sendIfLongEnough) {
+            if (ManualPttAudioPolicy.shouldSendCapturedPcm(pcm.size)) {
+                if (ActiveSpeakerPolicy.shouldClaimOnManualPtt(
+                        autoPlayAudio = prefs.autoPlayAudio,
+                        isActiveSpeaker = VoxLoopStateBus.state.value.isActiveSpeaker,
+                    )
+                ) {
+                    claimActiveSpeakerAsync("manual PTT send")
+                }
+                val wav = WavEncoder.encodePcm16MonoWav(pcm, VadStateMachine.SAMPLE_RATE_HZ)
+                val pendingUpload = activeAttachmentUploadJob
+                // Keep ttsPlayer.setUserSpeaking(true) continuously across recording -> STT.
+                submitCapturedUtterance(
+                    wavBytes = wav,
+                    isPtt = true,
+                    recordingStartedElapsedMs = recordingStartedElapsedMs,
+                    pendingAttachmentUploadJob = pendingUpload,
                 )
-            ) {
-                claimActiveSpeakerAsync("manual PTT send")
+            } else {
+                Log.w(
+                    TAG,
+                    "Manual PTT clip too short/empty to send (samples=${pcm.size}, min=${ManualPttAudioPolicy.minSamples()})",
+                )
+                clearPendingRecordingAttachments()
+                mainHandler.post {
+                    Toast.makeText(
+                        this,
+                        "Recording too short — speak a bit longer.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             }
-            val wav = WavEncoder.encodePcm16MonoWav(pcm, VadStateMachine.SAMPLE_RATE_HZ)
-            val pendingUpload = activeAttachmentUploadJob
-            // Keep ttsPlayer.setUserSpeaking(true) continuously across recording -> STT.
-            submitCapturedUtterance(
-                wavBytes = wav,
-                isPtt = true,
-                recordingStartedAtMs = recordingStartedAtMs,
-                pendingAttachmentUploadJob = pendingUpload,
-            )
         } else {
             clearPendingRecordingAttachments()
         }
@@ -634,7 +649,7 @@ class VoxLoopForegroundService : Service() {
         scheduleVadReopenSettleLocked(HAL_REOPEN_SETTLE_MS)
 
         if (!manualRecordingRequested.get()) {
-            activeRecordingStartedWallMs = 0L
+            activeRecordingStartedElapsedMs = 0L
             updateManualRecording(false)
             VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
 
@@ -653,7 +668,7 @@ class VoxLoopForegroundService : Service() {
     private fun submitCapturedUtterance(
         wavBytes: ByteArray,
         isPtt: Boolean,
-        recordingStartedAtMs: Long,
+        recordingStartedElapsedMs: Long,
         pendingAttachmentUploadJob: Job? = null,
     ) {
         beginTranscription()
@@ -661,7 +676,7 @@ class VoxLoopForegroundService : Service() {
             handleCapturedUtterance(
                 wavBytes = wavBytes,
                 isPtt = isPtt,
-                recordingStartedAtMs = recordingStartedAtMs,
+                recordingStartedElapsedMs = recordingStartedElapsedMs,
                 pendingAttachmentUploadJob = pendingAttachmentUploadJob,
             )
         }
@@ -1204,6 +1219,9 @@ class VoxLoopForegroundService : Service() {
         if (serviceDestroyed) return
         if (active) {
             webMicActive.set(true)
+            synchronized(userSpeakingLock) {
+                syncUserSpeakingGateLocked()
+            }
             stopListeningLocked()
             VoxLoopStateBus.update {
                 it.copy(
@@ -1217,6 +1235,9 @@ class VoxLoopForegroundService : Service() {
         } else {
             val wasActive = webMicActive.getAndSet(false)
             cancelWebMicWatchdog()
+            synchronized(userSpeakingLock) {
+                syncUserSpeakingGateLocked()
+            }
             VoxLoopStateBus.update { it.copy(webMicActive = false) }
             if (wasActive) {
                 scheduleVadReopenSettleLocked(WEB_MIC_RELEASE_SETTLE_MS)
@@ -1340,7 +1361,7 @@ class VoxLoopForegroundService : Service() {
     }
 
     private fun scheduleVadRecovery(reason: String) {
-        activeRecordingStartedWallMs = 0L
+        activeRecordingStartedElapsedMs = 0L
         updateVadSpeaking(false)
         if (serviceDestroyed ||
             !prefs.alwaysListening ||
@@ -1414,14 +1435,16 @@ class VoxLoopForegroundService : Service() {
 
     private fun syncUserSpeakingGateLocked() {
         if (::ttsPlayer.isInitialized) {
-            ttsPlayer.setUserSpeaking(vadSpeaking || manualRecording || activeTranscriptions > 0)
+            ttsPlayer.setUserSpeaking(
+                vadSpeaking || manualRecording || activeTranscriptions > 0 || webMicActive.get(),
+            )
         }
     }
 
     private fun isRecordingOrRoutingActive(): Boolean {
-        if (manualRecordingRequested.get()) return true
+        if (manualRecordingRequested.get() || webMicActive.get()) return true
         return synchronized(userSpeakingLock) {
-            vadSpeaking || manualRecording || activeTranscriptions > 0
+            vadSpeaking || manualRecording || activeTranscriptions > 0 || webMicActive.get()
         }
     }
 
@@ -1649,17 +1672,47 @@ class VoxLoopForegroundService : Service() {
                     VoxLoopStateBus.update { it.copy(dndEnabled = enabled) }
                 }
             }
+            "dispatch_sent" -> handleDispatchSent(json)
             "open_url" -> handleOpenUrlEvent(json)
         }
     }
 
+    private fun handleDispatchSent(json: JSONObject) {
+        val dispatch = json.optJSONObject("dispatch") ?: return
+        val fromDevice = optNonNullString(dispatch, "from_device")
+        if (fromDevice.isEmpty() || fromDevice != prefs.deviceId) return
+        val peer = optNonNullString(dispatch, "peer")
+        if (peer.isEmpty()) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val source = optNonNullString(dispatch, "source").ifEmpty { null }
+        val existingLabel = stickyRouter.activeTarget(nowMs)
+            ?.takeIf { it.peer == peer }
+            ?.label
+        val label = optNonNullString(dispatch, "title")
+            .ifEmpty { existingLabel.orEmpty() }
+            .ifEmpty { optNonNullString(dispatch, "project") }
+            .ifEmpty { peer }
+        updateStickyTarget(
+            peer = peer,
+            source = source,
+            label = label,
+            nowMs = nowMs,
+        )
+    }
+
     private fun handleQueueSnapshot(json: JSONObject) {
+        val previousReceivedAt = waitingMessages.mapValues { it.value.receivedAtElapsedMs }
+        val snapshotElapsedMs = SystemClock.elapsedRealtime()
         waitingMessages.clear()
         val messages = json.optJSONArray("messages") ?: JSONArray()
         for (i in 0 until messages.length()) {
             val msg = messages.optJSONObject(i) ?: continue
             if (optNonNullString(msg, "status") == "waiting") {
-                trackWaitingMessage(msg)
+                val id = optNonNullString(msg, "id")
+                trackWaitingMessage(
+                    msg = msg,
+                    receivedAtElapsedMs = previousReceivedAt[id] ?: snapshotElapsedMs,
+                )
             }
         }
         val activeSpeakerId = optNonNullString(json, "active_speaker_device_id")
@@ -1716,7 +1769,7 @@ class VoxLoopForegroundService : Service() {
 
         val status = optNonNullString(msg, "status")
         if (status == "waiting") {
-            trackWaitingMessage(msg)
+            trackWaitingMessage(msg, receivedAtElapsedMs = SystemClock.elapsedRealtime())
         }
         val unread = json.optInt("unread_count", waitingMessages.size)
         VoxLoopStateBus.update { it.copy(unreadCount = unread) }
@@ -1756,7 +1809,7 @@ class VoxLoopForegroundService : Service() {
                     pausedForMedia = pausedForMedia,
                 )
                 val deferUntilPlayback = shouldPlay &&
-                    (ttsPlayer.hasActiveOrQueuedItems() || manualRecordingRequested.get())
+                    (ttsPlayer.hasActiveOrQueuedItems() || manualRecordingRequested.get() || webMicActive.get())
                 if (deferUntilPlayback) {
                     rememberPendingPopover(popoverMsg)
                 } else {
@@ -1825,7 +1878,10 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
-    private fun trackWaitingMessage(msg: JSONObject) {
+    private fun trackWaitingMessage(
+        msg: JSONObject,
+        receivedAtElapsedMs: Long,
+    ) {
         val id = optNonNullString(msg, "id")
         if (id.isEmpty()) return
         val mode = optNonNullString(msg, "mode").ifEmpty { "notify" }
@@ -1840,6 +1896,7 @@ class VoxLoopForegroundService : Service() {
             agentPeer = peer,
             displayLabel = displayLabel,
             createdAtMs = createdAtMs,
+            receivedAtElapsedMs = receivedAtElapsedMs,
         )
     }
 
@@ -2084,7 +2141,7 @@ class VoxLoopForegroundService : Service() {
     private suspend fun handleCapturedUtterance(
         wavBytes: ByteArray,
         isPtt: Boolean,
-        recordingStartedAtMs: Long,
+        recordingStartedElapsedMs: Long,
         pendingAttachmentUploadJob: Job? = null,
     ) {
         val serverUrl = prefs.serverUrl
@@ -2123,7 +2180,15 @@ class VoxLoopForegroundService : Service() {
             val transcript = result.text
             if (transcript.isBlank()) {
                 if (isPtt) {
+                    Log.w(TAG, "Manual PTT transcription returned empty transcript (wavBytes=${wavBytes.size})")
                     clearPendingRecordingAttachments()
+                    mainHandler.post {
+                        Toast.makeText(
+                            this@VoxLoopForegroundService,
+                            "No speech detected.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                 }
                 VoxLoopStateBus.update { it.copy(transcribing = false) }
                 maybeUpdateNotification(force = true)
@@ -2213,7 +2278,7 @@ class VoxLoopForegroundService : Service() {
                 token = token,
                 deviceId = deviceId,
                 transcript = transcript,
-                recordingStartedAtMs = recordingStartedAtMs,
+                recordingStartedElapsedMs = recordingStartedElapsedMs,
                 attachmentIds = attachmentIds.toList(),
                 sharedTextPrefix = sharedTextPrefix,
             )
@@ -2226,12 +2291,22 @@ class VoxLoopForegroundService : Service() {
                 )
             }
         } catch (err: Exception) {
-            Log.w(TAG, "Utterance pipeline failed", err)
+            Log.w(TAG, "Utterance pipeline failed (isPtt=$isPtt)", err)
+            val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "Voice send failed"
             VoxLoopStateBus.update {
                 it.copy(
                     transcribing = false,
-                    error = err.message ?: "Voice send failed",
+                    error = errMsg,
                 )
+            }
+            if (isPtt) {
+                mainHandler.post {
+                    Toast.makeText(
+                        this@VoxLoopForegroundService,
+                        errMsg,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             }
         } finally {
             maybeUpdateNotification(force = true)
@@ -2243,14 +2318,14 @@ class VoxLoopForegroundService : Service() {
         token: String,
         deviceId: String,
         transcript: String,
-        recordingStartedAtMs: Long,
+        recordingStartedElapsedMs: Long,
         attachmentIds: List<String> = emptyList(),
         sharedTextPrefix: String? = null,
     ): String {
         val nowMs = SystemClock.elapsedRealtime()
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = waitingMessages.values,
-            recordingStartedAtMs = recordingStartedAtMs,
+            recordingStartedElapsedMs = recordingStartedElapsedMs,
         )
         val activeSticky = stickyRouter.activeTarget(nowMs)
 
@@ -2264,7 +2339,7 @@ class VoxLoopForegroundService : Service() {
             null
         }
         val notifyAgeSecs = notifyForMatcher?.let {
-            ((System.currentTimeMillis() - it.createdAtMs) / 1000L).coerceAtLeast(0L)
+            ((nowMs - it.receivedAtElapsedMs) / 1000L).coerceAtLeast(0L)
         }
 
         val hasLocalFallback = latestAsk != null || latestNotify != null || activeSticky != null
@@ -2545,7 +2620,7 @@ class VoxLoopForegroundService : Service() {
         private const val BAL_OVERLAY_LAUNCH_DELAY_MS = 40L
         private const val BAL_OVERLAY_CLEANUP_DELAY_MS = 500L
         private const val ATTACHMENT_UPLOAD_WAIT_MS = 45_000L
-        private const val WEB_MIC_AUTO_RELEASE_MS = 90_000L
+        private const val WEB_MIC_AUTO_RELEASE_MS = 195_000L
         private const val WEB_MIC_SYNC_AWAIT_MS = 400L
         private const val HAL_REOPEN_SETTLE_MS = 200L
         private const val WEB_MIC_RELEASE_SETTLE_MS = 250L

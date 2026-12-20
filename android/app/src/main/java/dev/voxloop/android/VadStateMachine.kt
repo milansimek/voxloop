@@ -41,6 +41,7 @@ class VadStateMachine(
     private var onsetConsecutiveActive = 0
     private var trailingSilenceMs = 0L
     private var utteranceDurationMs = 0L
+    private var speechDurationMs = 0L
 
     @Volatile private var ttsPlaying = false
     @Volatile private var ttsEndedAtMs = 0L
@@ -59,6 +60,8 @@ class VadStateMachine(
         return ttsEndedAtMs > 0L && (nowMs - ttsEndedAtMs) < TTS_ECHO_COOLDOWN_MS
     }
 
+    fun isSpeaking(): Boolean = speaking
+
     fun reset() {
         preRollFrames.clear()
         onsetFrames.clear()
@@ -68,14 +71,39 @@ class VadStateMachine(
         onsetConsecutiveActive = 0
         trailingSilenceMs = 0L
         utteranceDurationMs = 0L
+        speechDurationMs = 0L
+    }
+
+    /**
+     * Finalizes and returns any in-progress utterance with at least [MIN_UTTERANCE_MS] of
+     * captured speech, then resets the VAD state machine. Returns null when not speaking or
+     * when the captured speech is shorter than [MIN_UTTERANCE_MS].
+     */
+    fun flushPendingUtterance(): ShortArray? {
+        if (!speaking || utteranceFrames.isEmpty()) {
+            return null
+        }
+        val shouldEmit = utteranceDurationMs >= MIN_UTTERANCE_MS && speechDurationMs >= MIN_UTTERANCE_MS
+        val completed = if (shouldEmit) {
+            finalizeUtterance(trimTrailingSilence = true)
+        } else {
+            null
+        }
+        reset()
+        return completed
     }
 
     fun processFrame(frame: ShortArray, nowMs: Long): VadFrameResult {
         if (isEchoGated(nowMs)) {
-            if (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty()) {
+            val flushed = if (speaking) flushPendingUtterance() else null
+            if (flushed == null && (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty())) {
                 reset()
             }
-            return VadFrameResult(phase = VadPhase.ECHO_GATED, micLevel = 0f)
+            return VadFrameResult(
+                phase = VadPhase.ECHO_GATED,
+                micLevel = 0f,
+                completedUtterancePcm = flushed,
+            )
         }
 
         val rms = computeRms(frame)
@@ -95,6 +123,7 @@ class VadStateMachine(
                     // Speech confirmed: stitch pre-roll + onset frames into active utterance.
                     speaking = true
                     trailingSilenceMs = 0L
+                    speechDurationMs = onsetFrames.size * FRAME_DURATION_MS
                     utteranceFrames.clear()
                     for (pre in preRollFrames) {
                         utteranceFrames.add(pre)
@@ -127,6 +156,7 @@ class VadStateMachine(
 
         if (rms >= sustainThreshold) {
             trailingSilenceMs = 0L
+            speechDurationMs += FRAME_DURATION_MS
         } else {
             trailingSilenceMs += FRAME_DURATION_MS
         }
@@ -188,6 +218,7 @@ class VadStateMachine(
         const val PRE_ROLL_FRAME_COUNT = (PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 20 frames
         const val SPEECH_ONSET_MS = 180L
         const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 9 frames
+        const val MIN_UTTERANCE_MS = 320L
         const val MAX_UTTERANCE_MS = 180_000L
         const val TTS_ECHO_COOLDOWN_MS = 450L
 

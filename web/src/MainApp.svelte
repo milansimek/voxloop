@@ -334,6 +334,9 @@
       Boolean(store.speakerStatus?.enabled && store.speakerStatus?.apply_to_ptt),
     captureVoiceTarget: () => store.captureVoiceTarget(),
     canCommitReply: (target) => store.canCommitLockedReply(target),
+    getLockedReplyStatus: (target) =>
+      target ? (store.getMessageById(target.id)?.status ?? null) : null,
+    onNotice: (text, tone) => store.showToast(text, tone ?? 'info'),
     getSessions: () => store.sessions,
     refreshSessions: () => store.refreshSessions(),
     canRecord: () => store.canCompose,
@@ -402,8 +405,9 @@
     }
   });
 
-  // Auto-dismiss a pending reply preview if the LOCKED target message is answered or resolved
-  // elsewhere (e.g. from Android), avoiding a stuck "Auto-send paused" banner and keeping VAD active.
+  // If the LOCKED target message is answered on another device, cancel the pending reply preview
+  // so we never double-answer an `ask` card. If it was dismissed/expired/missing instead, convert
+  // the preview into a paused dispatch follow-up so the user's spoken/edited text is never lost.
   // Arriving messages from other sessions do NOT cancel the preview.
   $effect(() => {
     if (
@@ -411,7 +415,16 @@
       ptt.previewMode === 'reply' &&
       !store.canCommitLockedReply(ptt.lockedCapture?.replyMessage)
     ) {
-      ptt.cancelPreview();
+      const lockedReply = ptt.lockedCapture?.replyMessage ?? null;
+      const liveStatus = lockedReply ? (store.getMessageById(lockedReply.id)?.status ?? null) : null;
+      if (liveStatus === 'replied') {
+        ptt.cancelPreview();
+        store.showToast('Answered on another device.', 'info');
+      } else {
+        void ptt.convertReplyPreviewToDispatch(
+          'Original card was already resolved — ready to send as follow-up.',
+        );
+      }
     }
   });
 

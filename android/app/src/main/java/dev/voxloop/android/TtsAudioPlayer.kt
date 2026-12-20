@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +44,10 @@ class TtsAudioPlayer(
         val fileRef: AtomicReference<File?> = AtomicReference(null),
     )
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, err ->
+        Log.e(TAG, "Uncaught coroutine error in TtsAudioPlayer", err)
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     private val activeClipStopper = AtomicReference<(() -> Unit)?>(null)
     private val prefetchedByMessage = ConcurrentHashMap<String, PrefetchEntry>()
 

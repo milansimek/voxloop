@@ -116,4 +116,20 @@ class VoxLoopStateBusTest {
             blockedWithExplicitError.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
         )
     }
+
+    @Test
+    fun stateBusUpdateIsAtomicAcrossConcurrentWriters() {
+        VoxLoopStateBus.reset()
+        val threads = (1..4).map {
+            Thread {
+                repeat(250) {
+                    VoxLoopStateBus.update { st -> st.copy(unreadCount = st.unreadCount + 1) }
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(5_000L) }
+        assertEquals(1_000, VoxLoopStateBus.state.value.unreadCount)
+        VoxLoopStateBus.reset()
+    }
 }

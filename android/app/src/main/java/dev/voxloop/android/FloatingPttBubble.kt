@@ -38,6 +38,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,8 +65,11 @@ class FloatingPttBubble(
     private val hasPendingScreenshotAttachment: () -> Boolean = { false },
     private val onOpenPopoverUrl: (label: String, url: String) -> Unit = { _, _ -> },
 ) {
-    private val windowManager = context.getSystemService(WindowManager::class.java)
+    private val windowManager: WindowManager? = context.getSystemService(WindowManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val uiErrorHandler = CoroutineExceptionHandler { _, err ->
+        Log.e(TAG, "Uncaught UI coroutine error in FloatingPttBubble", err)
+    }
 
     private var bubbleView: FloatingBubbleButtonView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
@@ -120,6 +124,7 @@ class FloatingPttBubble(
 
     fun show(): Boolean {
         if (bubbleView != null) return true
+        val wm = windowManager ?: return false
         if (!Settings.canDrawOverlays(context)) return false
 
         val bounds = currentScreenBounds()
@@ -144,7 +149,7 @@ class FloatingPttBubble(
         view.updateFromState(VoxLoopStateBus.state.value)
 
         return try {
-            windowManager.addView(view, params)
+            wm.addView(view, params)
             bubbleView = view
             layoutParams = params
             startObservingState(view)
@@ -182,13 +187,7 @@ class FloatingPttBubble(
         layoutParams = null
         if (view != null) {
             view.stopAnimations()
-            try {
-                windowManager.removeViewImmediate(view)
-            } catch (_: IllegalArgumentException) {
-                // Already detached.
-            } catch (err: Exception) {
-                Log.w(TAG, "Error detaching PTT bubble", err)
-            }
+            safeRemoveOverlayView(view, "PTT bubble")
         }
     }
 
@@ -215,6 +214,7 @@ class FloatingPttBubble(
 
     fun showReplyPopover(message: BubblePopoverMessage, expectAudio: Boolean) {
         if (!isAttached || !prefs.floatingBubbleEnabled || !prefs.bubbleReplyPopoverEnabled) return
+        val wm = windowManager ?: return
         if (isManualRecordingActive()) return
         if (!Settings.canDrawOverlays(context)) return
         if (message.spokenText.isBlank()) return
@@ -272,7 +272,7 @@ class FloatingPttBubble(
                 y = placement.y
             }
             try {
-                windowManager.addView(card, params)
+                wm.addView(card, params)
                 popoverView = card
                 popoverParams = params
             } catch (err: SecurityException) {
@@ -348,17 +348,29 @@ class FloatingPttBubble(
     }
 
     private fun detachPopoverView() {
+        mainHandler.removeCallbacks(popoverAutoDismissRunnable)
         val view = popoverView
         popoverView = null
         popoverParams = null
         if (view != null) {
-            try {
-                windowManager.removeViewImmediate(view)
-            } catch (_: IllegalArgumentException) {
-                // Already detached.
-            } catch (err: Exception) {
-                Log.w(TAG, "Error detaching reply popover", err)
-            }
+            safeRemoveOverlayView(view, "reply popover")
+        }
+    }
+
+    private fun safeRemoveOverlayView(view: View, label: String) {
+        val wm = windowManager ?: return
+        try {
+            wm.removeViewImmediate(view)
+        } catch (_: IllegalArgumentException) {
+            // Already detached.
+        } catch (err: Exception) {
+            Log.w(TAG, "removeViewImmediate failed for $label; falling back to removeView", err)
+            runCatching { wm.removeView(view) }
+                .onFailure { fallbackErr ->
+                    if (fallbackErr !is IllegalArgumentException) {
+                        Log.w(TAG, "Error detaching $label", fallbackErr)
+                    }
+                }
         }
     }
 
@@ -379,6 +391,7 @@ class FloatingPttBubble(
     private fun updatePopoverPosition() {
         val card = popoverView ?: return
         val pParams = popoverParams ?: return
+        if (!card.isAttachedToWindow) return
         val bounds = currentScreenBounds()
         val maxWidthPx = computePopoverMaxWidthPx(bounds)
         card.updateMaxWidth(maxWidthPx)
@@ -440,8 +453,9 @@ class FloatingPttBubble(
     }
 
     private fun safeUpdatePopoverLayout(view: View, params: WindowManager.LayoutParams) {
+        val wm = windowManager ?: return
         try {
-            windowManager.updateViewLayout(view, params)
+            wm.updateViewLayout(view, params)
         } catch (err: SecurityException) {
             Log.w(TAG, "Overlay permission revoked during popover update", err)
             dismissReplyPopover(messageId = null)
@@ -450,6 +464,9 @@ class FloatingPttBubble(
             dismissReplyPopover(messageId = null)
         } catch (_: IllegalArgumentException) {
             // Already detached.
+        } catch (err: Exception) {
+            Log.w(TAG, "Unexpected error during popover layout update", err)
+            dismissReplyPopover(messageId = null)
         }
     }
 
@@ -580,8 +597,12 @@ class FloatingPttBubble(
         cancelView.scaleX = 0.78f
         cancelView.scaleY = 0.78f
 
+        val wm = windowManager ?: run {
+            cancelButtonPlacement = null
+            return
+        }
         try {
-            windowManager.addView(cancelView, params)
+            wm.addView(cancelView, params)
             cancelButtonView = cancelView
             cancelButtonParams = params
             cancelView.animate()
@@ -611,13 +632,7 @@ class FloatingPttBubble(
         if (view != null) {
             view.animate().cancel()
             view.stopAnimations()
-            try {
-                windowManager.removeViewImmediate(view)
-            } catch (_: IllegalArgumentException) {
-                // Already detached.
-            } catch (err: Exception) {
-                Log.w(TAG, "Error detaching cancel button", err)
-            }
+            safeRemoveOverlayView(view, "cancel button")
         }
     }
 
@@ -702,8 +717,12 @@ class FloatingPttBubble(
         cameraView.scaleX = 0.78f
         cameraView.scaleY = 0.78f
 
+        val wm = windowManager ?: run {
+            cameraButtonPlacement = null
+            return
+        }
         try {
-            windowManager.addView(cameraView, params)
+            wm.addView(cameraView, params)
             cameraButtonView = cameraView
             cameraButtonParams = params
             cameraView.animate()
@@ -733,13 +752,7 @@ class FloatingPttBubble(
         if (view != null) {
             view.animate().cancel()
             view.stopAnimations()
-            try {
-                windowManager.removeViewImmediate(view)
-            } catch (_: IllegalArgumentException) {
-                // Already detached.
-            } catch (err: Exception) {
-                Log.w(TAG, "Error detaching camera button", err)
-            }
+            safeRemoveOverlayView(view, "camera button")
         }
     }
 
@@ -779,8 +792,9 @@ class FloatingPttBubble(
     }
 
     private fun safeUpdateCancelLayout(view: View, params: WindowManager.LayoutParams) {
+        val wm = windowManager ?: return
         try {
-            windowManager.updateViewLayout(view, params)
+            wm.updateViewLayout(view, params)
         } catch (err: SecurityException) {
             Log.w(TAG, "Overlay permission revoked during cancel button update", err)
             hideCancelButton()
@@ -789,12 +803,16 @@ class FloatingPttBubble(
             hideCancelButton()
         } catch (_: IllegalArgumentException) {
             // Already detached.
+        } catch (err: Exception) {
+            Log.w(TAG, "Unexpected error during cancel button layout update", err)
+            hideCancelButton()
         }
     }
 
     private fun safeUpdateCameraLayout(view: View, params: WindowManager.LayoutParams) {
+        val wm = windowManager ?: return
         try {
-            windowManager.updateViewLayout(view, params)
+            wm.updateViewLayout(view, params)
         } catch (err: SecurityException) {
             Log.w(TAG, "Overlay permission revoked during camera button update", err)
             hideCameraButton()
@@ -803,6 +821,9 @@ class FloatingPttBubble(
             hideCameraButton()
         } catch (_: IllegalArgumentException) {
             // Already detached.
+        } catch (err: Exception) {
+            Log.w(TAG, "Unexpected error during camera button layout update", err)
+            hideCameraButton()
         }
     }
 
@@ -981,8 +1002,9 @@ class FloatingPttBubble(
     }
 
     private fun safeUpdateLayout(view: View, params: WindowManager.LayoutParams) {
+        val wm = windowManager ?: return
         try {
-            windowManager.updateViewLayout(view, params)
+            wm.updateViewLayout(view, params)
         } catch (err: SecurityException) {
             Log.w(TAG, "Overlay permission revoked during layout update", err)
             hide()
@@ -991,13 +1013,16 @@ class FloatingPttBubble(
             hide()
         } catch (_: IllegalArgumentException) {
             // View already detached.
+        } catch (err: Exception) {
+            Log.w(TAG, "Unexpected error during bubble layout update", err)
+            hide()
         }
     }
 
     private fun startObservingState(view: FloatingBubbleButtonView) {
         stateCollectJob?.cancel()
         uiScope?.cancel()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + uiErrorHandler)
         uiScope = scope
         stateCollectJob = scope.launch {
             VoxLoopStateBus.state.collect { state ->
@@ -1072,33 +1097,36 @@ class FloatingPttBubble(
     )
 
     private fun currentScreenBounds(): ScreenBounds {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val metrics = windowManager.currentWindowMetrics
-            val bounds = metrics.bounds
-            val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
-                WindowInsets.Type.statusBars() or
-                    WindowInsets.Type.navigationBars() or
-                    WindowInsets.Type.displayCutout(),
-            )
-            ScreenBounds(
-                width = bounds.width().coerceAtLeast(windowSizePx),
-                height = bounds.height().coerceAtLeast(windowSizePx),
-                leftInset = insets.left,
-                topInset = insets.top,
-                rightInset = insets.right,
-                bottomInset = insets.bottom,
-            )
-        } else {
-            val dm = context.resources.displayMetrics
-            ScreenBounds(
-                width = dm.widthPixels.coerceAtLeast(windowSizePx),
-                height = dm.heightPixels.coerceAtLeast(windowSizePx),
-                leftInset = 0,
-                topInset = dpToPx(24f),
-                rightInset = 0,
-                bottomInset = dpToPx(24f),
-            )
+        val wm = windowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+            val resolved = runCatching {
+                val metrics = wm.currentWindowMetrics
+                val bounds = metrics.bounds
+                val insets = metrics.windowInsets.getInsetsIgnoringVisibility(
+                    WindowInsets.Type.statusBars() or
+                        WindowInsets.Type.navigationBars() or
+                        WindowInsets.Type.displayCutout(),
+                )
+                ScreenBounds(
+                    width = bounds.width().coerceAtLeast(windowSizePx),
+                    height = bounds.height().coerceAtLeast(windowSizePx),
+                    leftInset = insets.left,
+                    topInset = insets.top,
+                    rightInset = insets.right,
+                    bottomInset = insets.bottom,
+                )
+            }.getOrNull()
+            if (resolved != null) return resolved
         }
+        val dm = context.resources.displayMetrics
+        return ScreenBounds(
+            width = dm.widthPixels.coerceAtLeast(windowSizePx),
+            height = dm.heightPixels.coerceAtLeast(windowSizePx),
+            leftInset = 0,
+            topInset = dpToPx(24f),
+            rightInset = 0,
+            bottomInset = dpToPx(24f),
+        )
     }
 
     private fun dpToPx(dp: Float): Int = dpToPxFloat(dp).roundToInt()
@@ -1485,7 +1513,7 @@ private class FloatingBubbleButtonView(
         targetMicLevel = if (nextMode == BubbleVisualMode.RECORDING_MANUAL ||
             nextMode == BubbleVisualMode.RECORDING_VAD
         ) {
-            state.micLevel.coerceIn(0f, 1f)
+            if (state.micLevel.isFinite()) state.micLevel.coerceIn(0f, 1f) else 0f
         } else {
             0f
         }
@@ -1525,9 +1553,11 @@ private class FloatingBubbleButtonView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
         val cx = width / 2f
         val cy = height / 2f
         val radius = min(buttonDiameterPx / 2f, (min(width, height) / 2f) - haloPaddingPx)
+        if (radius <= 0f) return
         val wave = (0.5f + 0.5f * sin(animPhase * 2.0 * PI)).toFloat()
 
         // Subtle grounded drop shadow beneath the hardware button
@@ -1773,11 +1803,13 @@ private class CancelBubbleButtonView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
         val cx = width / 2f
         val cy = height / 2f
         val scale = 1f + (ACTIVE_SCALE - 1f) * highlightProgress
         val baseRadius = min(buttonDiameterPx / 2f, (min(width, height) / 2f) - paddingPx)
         val radius = baseRadius * scale
+        if (radius <= 0f) return
 
         canvas.drawCircle(cx, cy + 1.5f * density, radius, shadowPaint)
 
@@ -1907,11 +1939,13 @@ private class CameraBubbleButtonView(
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (width <= 0 || height <= 0) return
         val cx = width / 2f
         val cy = height / 2f
         val scale = 1f + (ACTIVE_SCALE - 1f) * highlightProgress
         val baseRadius = min(buttonDiameterPx / 2f, (min(width, height) / 2f) - paddingPx)
         val radius = baseRadius * scale
+        if (radius <= 0f) return
 
         canvas.drawCircle(cx, cy + 1.2f * density, radius, shadowPaint)
 

@@ -169,6 +169,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashReporter.install(this)
         setContentView(R.layout.activity_main)
 
         prefs = VoxLoopPrefs(this)
@@ -857,8 +858,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
-        val pm = getSystemService(PowerManager::class.java)
-        return pm.isIgnoringBatteryOptimizations(packageName)
+        val pm = getSystemService(PowerManager::class.java) ?: return false
+        return runCatching { pm.isIgnoringBatteryOptimizations(packageName) }.getOrDefault(false)
     }
 
     private fun requestNotificationsIfNeeded() {

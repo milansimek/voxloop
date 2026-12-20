@@ -462,15 +462,17 @@ class ContinuousVadRecorder(
                             override fun onRecordingConfigChanged(
                                 configs: List<AudioRecordingConfiguration>?,
                             ) {
-                                if (!sessionGuard.isSessionActive(mySessionId)) return
-                                val matching = configs?.firstOrNull {
-                                    it.clientAudioSessionId == audioSessionId
+                                runCatching {
+                                    if (!sessionGuard.isSessionActive(mySessionId)) return
+                                    val matching = configs?.firstOrNull {
+                                        it.clientAudioSessionId == audioSessionId
+                                    }
+                                    clientSilenceMonitor.onSessionPresenceUpdated(
+                                        sessionPresent = matching != null,
+                                        silenced = matching?.isClientSilenced == true,
+                                        nowMs = SystemClock.elapsedRealtime(),
+                                    )
                                 }
-                                clientSilenceMonitor.onSessionPresenceUpdated(
-                                    sessionPresent = matching != null,
-                                    silenced = matching?.isClientSilenced == true,
-                                    nowMs = SystemClock.elapsedRealtime(),
-                                )
                             }
                         }
                     } else {
@@ -679,6 +681,13 @@ class ContinuousVadRecorder(
                         Log.w(TAG, "Audio capture loop failed", err)
                         interruptionReason = INTERRUPTED_REASON
                     }
+                } catch (err: OutOfMemoryError) {
+                    vad.reset()
+                    if (sessionGuard.isSessionActive(mySessionId)) {
+                        lastInterruptionDetail = "oom"
+                        Log.w(TAG, "Audio capture loop ran out of memory", err)
+                        interruptionReason = INTERRUPTED_REASON
+                    }
                 } finally {
                     if (recordingCallback != null) {
                         runCatching {
@@ -696,7 +705,8 @@ class ContinuousVadRecorder(
                             workerThread = null
                         }
                         lastVadPhase = VadPhase.IDLE
-                        onStateUpdate(VadPhase.IDLE, 0f)
+                        runCatching { onStateUpdate(VadPhase.IDLE, 0f) }
+                            .onFailure { Log.w(TAG, "onStateUpdate failed during VAD teardown", it) }
                     }
                     shouldNotifyInterrupted = finishResult.ownedCurrentSession &&
                         !finishResult.wasStoppedByCaller &&
@@ -705,7 +715,8 @@ class ContinuousVadRecorder(
 
                 val interrupted = interruptionReason
                 if (shouldNotifyInterrupted && interrupted != null) {
-                    onInterrupted(interrupted)
+                    runCatching { onInterrupted(interrupted) }
+                        .onFailure { Log.w(TAG, "onInterrupted callback failed", it) }
                 }
             },
             "voxloop-vad-recorder",
@@ -920,6 +931,15 @@ class ManualPttRecorder(
                         Log.w(TAG, "Manual PTT capture loop failed", err)
                         errorToReport = "Microphone error: ${err.message ?: "capture failed"}"
                     }
+                } catch (err: OutOfMemoryError) {
+                    synchronized(chunksLock) {
+                        capturedChunks.clear()
+                        capturedSampleCount = 0
+                    }
+                    if (running.get()) {
+                        Log.w(TAG, "Manual PTT capture ran out of memory", err)
+                        errorToReport = "Microphone error: out of memory"
+                    }
                 } finally {
                     running.set(false)
                     runCatching { record.stop() }
@@ -927,15 +947,15 @@ class ManualPttRecorder(
                     if (activeRecord === record) {
                         activeRecord = null
                     }
-                    onLevelUpdate(0f)
+                    runCatching { onLevelUpdate(0f) }
                 }
 
                 if (errorToReport != null) {
-                    onError(errorToReport)
+                    runCatching { onError(errorToReport) }
                 } else if (reachedCap) {
                     val pcm = drainCapturedPcm()
                     if (pcm.isNotEmpty()) {
-                        onMaxDurationReached(pcm)
+                        runCatching { onMaxDurationReached(pcm) }
                     }
                 }
             },

@@ -33,14 +33,14 @@ object WavEncoder {
             sumSq += n * n
         }
         val rms = sqrt(sumSq / samples.size).toFloat()
-        if (rms <= QUIET_RMS_MIN || rms >= QUIET_RMS_BOOST_CEILING || maxAbs <= 0) {
+        if (!rms.isFinite() || rms <= QUIET_RMS_MIN || rms >= QUIET_RMS_BOOST_CEILING || maxAbs <= 0) {
             return samples
         }
         val peakNorm = maxAbs / 32768.0f
         val desiredGain = TARGET_UPLOAD_RMS / rms
         val peakSafeGain = MAX_UPLOAD_PEAK / peakNorm
         val gain = min(MAX_UPLOAD_GAIN, min(desiredGain, peakSafeGain))
-        if (gain <= 1.05f) {
+        if (!gain.isFinite() || gain <= 1.05f) {
             return samples
         }
         return ShortArray(samples.size) { i ->
@@ -56,9 +56,10 @@ object WavEncoder {
         sampleRate: Int = DEFAULT_SAMPLE_RATE,
     ): ByteArray {
         val leveled = normalizeQuietSpeech(samples)
+        val safeSampleRate = sampleRate.coerceAtLeast(1)
         val dataSize = leveled.size * 2
         val totalSize = WAV_HEADER_BYTES + dataSize
-        val byteRate = sampleRate * CHANNELS_MONO * (BITS_PER_SAMPLE_16 / 8)
+        val byteRate = safeSampleRate * CHANNELS_MONO * (BITS_PER_SAMPLE_16 / 8)
         val blockAlign = (CHANNELS_MONO * (BITS_PER_SAMPLE_16 / 8)).toShort()
 
         val buffer = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
@@ -82,7 +83,7 @@ object WavEncoder {
         buffer.putInt(16) // PCM sub-chunk size
         buffer.putShort(1) // AudioFormat = 1 (PCM)
         buffer.putShort(CHANNELS_MONO.toShort())
-        buffer.putInt(sampleRate)
+        buffer.putInt(safeSampleRate)
         buffer.putInt(byteRate)
         buffer.putShort(blockAlign)
         buffer.putShort(BITS_PER_SAMPLE_16.toShort())

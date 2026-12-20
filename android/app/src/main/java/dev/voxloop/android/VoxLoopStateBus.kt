@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class VoxLoopServiceState(
@@ -191,7 +192,7 @@ object VoxLoopStateBus {
     }
 
     fun update(transform: (VoxLoopServiceState) -> VoxLoopServiceState) {
-        _state.value = transform(_state.value)
+        _state.update(transform)
     }
 
     fun reset() {

@@ -231,4 +231,53 @@ class VadStateMachineTest {
         assertEquals(VadPhase.IDLE, vad.currentPhase)
         assertEquals(0f, vad.currentLastFrameRms, 0.0001f)
     }
+
+    @Test
+    fun concurrentProcessFrameSetTtsPlayingAndResetNeverThrows() {
+        val vad = VadStateMachine(silenceTimeoutMs = 400L, sensitivity = VadSensitivity.MEDIUM)
+        val speech = toneFrame(0.25)
+        val silence = silenceFrame()
+        val failure = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+
+        val audioThread = Thread {
+            try {
+                var now = 1_000L
+                repeat(2_000) { idx ->
+                    val frame = if (idx % 40 < 20) speech else silence
+                    val res = vad.processFrame(frame, now)
+                    assertTrue("micLevel must always be finite", res.micLevel.isFinite())
+                    now += VadStateMachine.FRAME_DURATION_MS
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+        val controlThread = Thread {
+            try {
+                var now = 1_000L
+                repeat(500) { idx ->
+                    when (idx % 5) {
+                        0 -> vad.setTtsPlaying(true, now)
+                        1 -> vad.setTtsPlaying(false, now)
+                        2 -> vad.flushPendingUtterance()
+                        3 -> vad.reset()
+                        else -> {
+                            vad.isEchoGated(now)
+                            vad.isSpeaking()
+                        }
+                    }
+                    now += 40L
+                }
+            } catch (t: Throwable) {
+                failure.compareAndSet(null, t)
+            }
+        }
+
+        audioThread.start()
+        controlThread.start()
+        audioThread.join(5_000L)
+        controlThread.join(5_000L)
+
+        assertNull("Concurrent VadStateMachine access threw: ${failure.get()}", failure.get())
+    }
 }

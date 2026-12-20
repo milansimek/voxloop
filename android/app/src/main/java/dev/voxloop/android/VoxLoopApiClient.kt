@@ -99,11 +99,11 @@ class VoxLoopApiClient {
         appVersion: String = BuildConfig.VERSION_NAME,
         versionCode: Int = BuildConfig.VERSION_CODE,
         fields: Map<String, Any?> = emptyMap(),
-    ) {
+    ): Boolean {
         if (!UrlValidator.isSafeHttpUrl(serverUrl) || deviceId.isBlank() || event.isBlank()) {
-            return
+            return false
         }
-        runCatching {
+        return runCatching {
             val fieldsJson = JSONObject()
             for ((key, value) in fields) {
                 if (value == null) continue
@@ -124,8 +124,8 @@ class VoxLoopApiClient {
             val req = requestBuilder(url, token)
                 .post(payload.toString().toRequestBody(MEDIA_JSON))
                 .build()
-            diagnosticsClient.newCall(req).execute().use { _ -> }
-        }
+            diagnosticsClient.newCall(req).execute().use { resp -> resp.isSuccessful }
+        }.getOrDefault(false)
     }
 
     fun claimActiveSpeaker(

@@ -30,6 +30,7 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -93,10 +94,21 @@ class VoxLoopForegroundService : Service() {
     private lateinit var notificationManager: NotificationManager
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, err ->
+        Log.e(TAG, "Uncaught coroutine error in VoxLoopForegroundService", err)
+        emitDiagnosticAsync(
+            event = "coroutine_error",
+            fields = mapOf(
+                "error" to (err.message?.take(240) ?: err.javaClass.simpleName),
+                "exception" to err.javaClass.name,
+            ),
+        )
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     private val audioControlExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "voxloop-audio-ctrl").apply { isDaemon = true }
     }
+    private val crashReportUploadInFlight = AtomicBoolean(false)
     private val foregroundPromoteLock = Any()
     @Volatile private var hasStartedForeground = false
     @Volatile private var micForegroundBlocked = false
@@ -134,7 +146,7 @@ class VoxLoopForegroundService : Service() {
     @Volatile private var lastKnownActiveSpeakerId = ""
 
     private val userSpeakingLock = Any()
-    private var vadSpeaking = false
+    @Volatile private var vadSpeaking = false
     private var manualRecording = false
     private var activeTranscriptions = 0
     @Volatile private var activeRecordingStartedElapsedMs: Long = 0L
@@ -148,6 +160,7 @@ class VoxLoopForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashReporter.install(this)
         activeInstance = this
         prefs = VoxLoopPrefs(this)
         apiClient = VoxLoopApiClient()
@@ -431,6 +444,7 @@ class VoxLoopForegroundService : Service() {
                 "micForegroundBlocked" to micForegroundBlocked,
             ),
         )
+        flushPendingCrashReportIfNeeded()
 
         VoxLoopStateBus.update {
             it.copy(
@@ -501,6 +515,7 @@ class VoxLoopForegroundService : Service() {
             activeInstance = null
         }
         serviceDestroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         hasStartedForeground = false
         micForegroundBlocked = false
         cancelVadHeartbeat()
@@ -1028,12 +1043,28 @@ class VoxLoopForegroundService : Service() {
 
     private fun runOnAudioExecutor(task: () -> Unit) {
         if (audioControlExecutor.isShutdown) return
-        runCatching { audioControlExecutor.execute(task) }
+        runCatching {
+            audioControlExecutor.execute {
+                try {
+                    task()
+                } catch (err: Exception) {
+                    Log.e(TAG, "Audio control task failed", err)
+                }
+            }
+        }
     }
 
     private fun submitOnAudioExecutor(task: () -> Unit): Future<*>? {
         if (audioControlExecutor.isShutdown) return null
-        return runCatching { audioControlExecutor.submit(task) }.getOrNull()
+        return runCatching {
+            audioControlExecutor.submit {
+                try {
+                    task()
+                } catch (err: Exception) {
+                    Log.e(TAG, "Audio control submitted task failed", err)
+                }
+            }
+        }.getOrNull()
     }
 
     private fun scheduleVadReopenSettleLocked(delayMs: Long) {
@@ -1074,6 +1105,7 @@ class VoxLoopForegroundService : Service() {
 
     private fun syncFloatingBubble() {
         mainHandler.post {
+            if (serviceDestroyed) return@post
             val shouldShow = prefs.isConfigured() &&
                 prefs.floatingBubbleEnabled &&
                 Settings.canDrawOverlays(this)
@@ -1158,7 +1190,8 @@ class VoxLoopForegroundService : Service() {
                         )
                     }
                 }
-                notificationManager.notify(LIVE_NOTIFICATION_ID, notification)
+                runCatching { notificationManager.notify(LIVE_NOTIFICATION_ID, notification) }
+                    .onFailure { Log.w(TAG, "Failed updating live foreground notification", it) }
                 true
             }
             ForegroundPromotionAction.START_WITH_MICROPHONE -> {
@@ -1181,10 +1214,8 @@ class VoxLoopForegroundService : Service() {
                         }
                     }
                     true
-                } catch (err: SecurityException) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                        (fgType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
-                    ) {
+                } catch (err: Exception) {
+                    if (err is SecurityException || err is IllegalStateException) {
                         Log.w(TAG, "Microphone foreground type blocked; falling back to MEDIA_PLAYBACK", err)
                         micForegroundBlocked = true
                         emitDiagnosticAsync(
@@ -1203,13 +1234,22 @@ class VoxLoopForegroundService : Service() {
                             )
                         }
                         val blockedNotification = buildLiveNotification(VoxLoopStateBus.state.value)
-                        ServiceCompat.startForeground(
-                            this,
-                            LIVE_NOTIFICATION_ID,
-                            blockedNotification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                        )
-                        hasStartedForeground = true
+                        val fallbackType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                        } else {
+                            0
+                        }
+                        runCatching {
+                            ServiceCompat.startForeground(
+                                this,
+                                LIVE_NOTIFICATION_ID,
+                                blockedNotification,
+                                fallbackType,
+                            )
+                            hasStartedForeground = true
+                        }.onFailure { fallbackErr ->
+                            Log.w(TAG, "Fallback MEDIA_PLAYBACK startForeground also blocked", fallbackErr)
+                        }
                         false
                     } else {
                         throw err
@@ -1222,9 +1262,14 @@ class VoxLoopForegroundService : Service() {
                 } else {
                     0
                 }
-                ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, notification, fgType)
-                hasStartedForeground = true
-                if (micForegroundBlocked) {
+                val promoted = runCatching {
+                    ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, notification, fgType)
+                    hasStartedForeground = true
+                    true
+                }.onFailure { err ->
+                    Log.w(TAG, "MEDIA_PLAYBACK startForeground blocked ($trigger)", err)
+                }.getOrDefault(false)
+                if (promoted && micForegroundBlocked) {
                     micForegroundBlocked = false
                     VoxLoopStateBus.update { st ->
                         st.copy(
@@ -1621,6 +1666,7 @@ class VoxLoopForegroundService : Service() {
                     maybeUpdateNotification(force = true)
 
                     scope.launch {
+                        flushPendingCrashReportIfNeeded()
                         runCatching {
                             apiClient.registerDevice(
                                 serverUrl = serverUrl,
@@ -2248,7 +2294,8 @@ class VoxLoopForegroundService : Service() {
             .setContentIntent(pendingIntent)
             .build()
 
-        notificationManager.notify(notifId, notification)
+        runCatching { notificationManager.notify(notifId, notification) }
+            .onFailure { Log.w(TAG, "Failed posting open_url notification", it) }
     }
 
     private suspend fun handleCapturedUtterance(
@@ -2636,11 +2683,16 @@ class VoxLoopForegroundService : Service() {
     }
 
     private fun maybeUpdateNotification(force: Boolean = false) {
+        if (serviceDestroyed || !::notificationManager.isInitialized) return
         val state = VoxLoopStateBus.state.value
         val summary = state.statusSummary()
         if (!force && summary == lastNotificationSummary) return
         lastNotificationSummary = summary
-        notificationManager.notify(LIVE_NOTIFICATION_ID, buildLiveNotification(state))
+        runCatching {
+            notificationManager.notify(LIVE_NOTIFICATION_ID, buildLiveNotification(state))
+        }.onFailure { err ->
+            Log.w(TAG, "Failed updating live notification", err)
+        }
     }
 
     private fun buildLiveNotification(state: VoxLoopServiceState): Notification {
@@ -2717,10 +2769,14 @@ class VoxLoopForegroundService : Service() {
 
     private fun acquireWakeLock() {
         if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(PowerManager::class.java)
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
-            setReferenceCounted(false)
-            acquire()
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        runCatching {
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed acquiring partial wake lock", err)
         }
     }
 
@@ -2758,6 +2814,37 @@ class VoxLoopForegroundService : Service() {
     private fun clearPendingPopovers() {
         synchronized(pendingPopoverLock) {
             pendingPopoverMessages.clear()
+        }
+    }
+
+    private fun flushPendingCrashReportIfNeeded() {
+        if (serviceDestroyed || !::prefs.isInitialized || !::apiClient.isInitialized) return
+        if (!prefs.isConfigured()) return
+        val pendingReport = CrashReporter.peekPendingReport(this) ?: return
+        if (!crashReportUploadInFlight.compareAndSet(false, true)) return
+        val serverUrl = prefs.serverUrl
+        val token = prefs.token
+        val deviceId = prefs.deviceId
+        scope.launch {
+            try {
+                val uploaded = apiClient.postDiagnostics(
+                    serverUrl = serverUrl,
+                    token = token,
+                    deviceId = deviceId,
+                    event = "app_crash",
+                    appVersion = BuildConfig.VERSION_NAME,
+                    versionCode = BuildConfig.VERSION_CODE,
+                    fields = mapOf("crash" to pendingReport),
+                )
+                if (uploaded) {
+                    CrashReporter.clearPendingReportIfMatches(
+                        this@VoxLoopForegroundService,
+                        pendingReport,
+                    )
+                }
+            } finally {
+                crashReportUploadInFlight.set(false)
+            }
         }
     }
 
@@ -2900,14 +2987,23 @@ class VoxLoopForegroundService : Service() {
         }
 
         fun setWebMicActive(context: Context, active: Boolean) {
-            if (!VoxLoopStateBus.state.value.serviceRunning && activeInstance == null) {
+            val runningInstance = activeInstance
+            if (runningInstance != null) {
+                runningInstance.updateWebMicActiveState(
+                    active = active,
+                    awaitCompletionMs = 0L,
+                    resumeVadIfNeeded = !active,
+                )
+                return
+            }
+            if (!VoxLoopStateBus.state.value.serviceRunning) {
                 return
             }
             val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
                 action = ACTION_SET_WEB_MIC_ACTIVE
                 putExtra(EXTRA_WEB_MIC_ACTIVE, active)
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "setWebMicActive($active)")
         }
 
         fun startOrUpdate(
@@ -2921,7 +3017,7 @@ class VoxLoopForegroundService : Service() {
                     putExtra(EXTRA_CLAIM_ACTIVE_SPEAKER, true)
                 }
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "startOrUpdate($action)")
         }
 
         fun setListening(context: Context, enabled: Boolean) {
@@ -2929,7 +3025,7 @@ class VoxLoopForegroundService : Service() {
                 action = ACTION_SET_LISTENING
                 putExtra(EXTRA_ENABLED, enabled)
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "setListening($enabled)")
         }
 
         fun setFloatingBubble(context: Context, enabled: Boolean) {
@@ -2937,7 +3033,7 @@ class VoxLoopForegroundService : Service() {
                 action = ACTION_SET_FLOATING_BUBBLE
                 putExtra(EXTRA_ENABLED, enabled)
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "setFloatingBubble($enabled)")
         }
 
         fun startSharedFileRecording(
@@ -2960,7 +3056,7 @@ class VoxLoopForegroundService : Service() {
                 }
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "startSharedFileRecording")
         }
 
         fun startSharedTextRecording(
@@ -2974,14 +3070,30 @@ class VoxLoopForegroundService : Service() {
                 action = ACTION_START_SHARED_RECORDING
                 putExtra(EXTRA_SHARED_TEXT_PREFIX, formattedPrefix)
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "startSharedTextRecording")
         }
 
         fun stopManualRecordingAndSend(context: Context) {
             val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
                 action = ACTION_STOP_MANUAL_RECORDING_AND_SEND
             }
-            ContextCompat.startForegroundService(context, intent)
+            safeStartForegroundService(context, intent, "stopManualRecordingAndSend")
+        }
+
+        private fun safeStartForegroundService(context: Context, intent: Intent, reason: String) {
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (err: Exception) {
+                if (err is IllegalStateException || err is SecurityException) {
+                    Log.w(TAG, "startForegroundService blocked ($reason); attempting startService fallback", err)
+                    runCatching { context.startService(intent) }
+                        .onFailure { fallbackErr ->
+                            Log.w(TAG, "startService fallback also blocked ($reason)", fallbackErr)
+                        }
+                } else {
+                    throw err
+                }
+            }
         }
 
         fun stop(context: Context) {

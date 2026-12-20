@@ -32,6 +32,7 @@ class VadStateMachine(
     @Volatile var silenceTimeoutMs: Long = VoxLoopPrefs.DEFAULT_SILENCE_TIMEOUT_MS,
     @Volatile var sensitivity: VadSensitivity = VadSensitivity.MEDIUM,
 ) {
+    private val stateLock = Any()
     private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAME_COUNT + 2)
     private val onsetFrames = ArrayList<ShortArray>(ONSET_CONFIRM_FRAMES + 2)
     private val utteranceFrames = ArrayList<ShortArray>(256)
@@ -40,7 +41,7 @@ class VadStateMachine(
     @Volatile private var lastOnsetThreshold = max(sensitivity.minRms, INITIAL_NOISE_FLOOR * sensitivity.noiseMultiplier)
     @Volatile private var lastFrameRms = 0f
     @Volatile private var lastPhase = VadPhase.IDLE
-    private var speaking = false
+    @Volatile private var speaking = false
     private var onsetConsecutiveActive = 0
     private var trailingSilenceMs = 0L
     private var utteranceDurationMs = 0L
@@ -62,22 +63,36 @@ class VadStateMachine(
         get() = lastPhase
 
     fun setTtsPlaying(playing: Boolean, nowMs: Long) {
-        if (playing) {
-            ttsPlaying = true
-        } else if (ttsPlaying) {
-            ttsPlaying = false
-            ttsEndedAtMs = nowMs
+        synchronized(stateLock) {
+            if (playing) {
+                ttsPlaying = true
+            } else if (ttsPlaying) {
+                // Record cooldown timestamp before clearing ttsPlaying so concurrent readers
+                // never observe an un-gated gap immediately after playback ends.
+                ttsEndedAtMs = nowMs
+                ttsPlaying = false
+            }
         }
     }
 
-    fun isEchoGated(nowMs: Long): Boolean {
+    fun isEchoGated(nowMs: Long): Boolean = synchronized(stateLock) {
+        isEchoGatedLocked(nowMs)
+    }
+
+    private fun isEchoGatedLocked(nowMs: Long): Boolean {
         if (ttsPlaying) return true
         return ttsEndedAtMs > 0L && (nowMs - ttsEndedAtMs) < TTS_ECHO_COOLDOWN_MS
     }
 
-    fun isSpeaking(): Boolean = speaking
+    fun isSpeaking(): Boolean = synchronized(stateLock) { speaking }
 
     fun reset() {
+        synchronized(stateLock) {
+            resetLocked()
+        }
+    }
+
+    private fun resetLocked() {
         preRollFrames.clear()
         onsetFrames.clear()
         utteranceFrames.clear()
@@ -98,29 +113,33 @@ class VadStateMachine(
      * captured speech, then resets the VAD state machine. Returns null when not speaking or
      * when the captured speech is shorter than [MIN_UTTERANCE_MS].
      */
-    fun flushPendingUtterance(): ShortArray? {
+    fun flushPendingUtterance(): ShortArray? = synchronized(stateLock) {
+        flushPendingUtteranceLocked()
+    }
+
+    private fun flushPendingUtteranceLocked(): ShortArray? {
         if (!speaking || utteranceFrames.isEmpty()) {
             return null
         }
         val shouldEmit = utteranceDurationMs >= MIN_UTTERANCE_MS && speechDurationMs >= MIN_UTTERANCE_MS
         val completed = if (shouldEmit) {
-            finalizeUtterance(trimTrailingSilence = true)
+            finalizeUtteranceLocked(trimTrailingSilence = true)
         } else {
             null
         }
-        reset()
+        resetLocked()
         return completed
     }
 
-    fun processFrame(frame: ShortArray, nowMs: Long): VadFrameResult {
-        if (isEchoGated(nowMs)) {
-            val flushed = if (speaking) flushPendingUtterance() else null
+    fun processFrame(frame: ShortArray, nowMs: Long): VadFrameResult = synchronized(stateLock) {
+        if (isEchoGatedLocked(nowMs)) {
+            val flushed = if (speaking) flushPendingUtteranceLocked() else null
             if (flushed == null && (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty())) {
-                reset()
+                resetLocked()
             }
             lastFrameRms = 0f
             lastPhase = VadPhase.ECHO_GATED
-            return VadFrameResult(
+            return@synchronized VadFrameResult(
                 phase = VadPhase.ECHO_GATED,
                 micLevel = 0f,
                 completedUtterancePcm = flushed,
@@ -157,22 +176,22 @@ class VadStateMachine(
                     onsetConsecutiveActive = 0
                     utteranceDurationMs = utteranceFrames.size * FRAME_DURATION_MS
                     lastPhase = VadPhase.SPEAKING
-                    return VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
+                    return@synchronized VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
                 }
             } else {
                 // Brief click/tap failed onset confirmation — fold frames into pre-roll & update noise floor.
                 if (onsetFrames.isNotEmpty()) {
                     for (stale in onsetFrames) {
-                        pushPreRoll(stale)
+                        pushPreRollLocked(stale)
                     }
                     onsetFrames.clear()
                     onsetConsecutiveActive = 0
                 }
-                pushPreRoll(frameCopy)
-                updateNoiseFloor(rms)
+                pushPreRollLocked(frameCopy)
+                updateNoiseFloorLocked(rms)
             }
             lastPhase = VadPhase.LISTENING
-            return VadFrameResult(phase = VadPhase.LISTENING, micLevel = normalizedLevel)
+            return@synchronized VadFrameResult(phase = VadPhase.LISTENING, micLevel = normalizedLevel)
         }
 
         // Currently capturing active speech.
@@ -190,10 +209,10 @@ class VadStateMachine(
         val hitMaxDuration = utteranceDurationMs >= MAX_UTTERANCE_MS
 
         if (hitSilenceEnd || hitMaxDuration) {
-            val completed = finalizeUtterance(trimTrailingSilence = hitSilenceEnd)
-            reset()
+            val completed = finalizeUtteranceLocked(trimTrailingSilence = hitSilenceEnd)
+            resetLocked()
             lastPhase = VadPhase.LISTENING
-            return VadFrameResult(
+            return@synchronized VadFrameResult(
                 phase = VadPhase.LISTENING,
                 micLevel = normalizedLevel,
                 completedUtterancePcm = completed,
@@ -201,28 +220,32 @@ class VadStateMachine(
         }
 
         lastPhase = VadPhase.SPEAKING
-        return VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
+        VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
     }
 
-    private fun pushPreRoll(frame: ShortArray) {
+    private fun pushPreRollLocked(frame: ShortArray) {
         if (preRollFrames.size >= PRE_ROLL_FRAME_COUNT) {
             preRollFrames.removeFirst()
         }
         preRollFrames.addLast(frame)
     }
 
-    private fun updateNoiseFloor(rms: Float) {
+    private fun updateNoiseFloorLocked(rms: Float) {
+        if (!rms.isFinite()) return
         val alpha = if (rms < noiseFloorRms) NOISE_ALPHA_DOWN else NOISE_ALPHA_UP
         val next = noiseFloorRms + alpha * (rms - noiseFloorRms)
         noiseFloorRms = next.coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
     }
 
-    private fun finalizeUtterance(trimTrailingSilence: Boolean): ShortArray {
-        var keepFrames = utteranceFrames.size
+    private fun finalizeUtteranceLocked(trimTrailingSilence: Boolean): ShortArray {
+        val totalFrames = utteranceFrames.size
+        if (totalFrames == 0) return ShortArray(0)
+        var keepFrames = totalFrames
         if (trimTrailingSilence && trailingSilenceMs > TAIL_KEEP_MS) {
             val excessFrames = ((trailingSilenceMs - TAIL_KEEP_MS) / FRAME_DURATION_MS).toInt()
-            keepFrames = max(ONSET_CONFIRM_FRAMES, utteranceFrames.size - excessFrames)
+            keepFrames = max(ONSET_CONFIRM_FRAMES, totalFrames - excessFrames)
         }
+        keepFrames = keepFrames.coerceIn(0, totalFrames)
         var totalSamples = 0
         for (i in 0 until keepFrames) {
             totalSamples += utteranceFrames[i].size
@@ -264,11 +287,14 @@ class VadStateMachine(
                 val normalized = sample / 32768.0
                 sumSq += normalized * normalized
             }
-            return sqrt(sumSq / frame.size).toFloat()
+            val rms = sqrt(sumSq / frame.size).toFloat()
+            return if (rms.isFinite()) rms else 0f
         }
 
         private fun normalizeMicLevel(rms: Float, threshold: Float): Float {
-            val ceiling = max(threshold * 4.5f, 0.06f)
+            if (!rms.isFinite()) return 0f
+            val safeThreshold = if (threshold.isFinite()) threshold else 0f
+            val ceiling = max(safeThreshold * 4.5f, 0.06f)
             return min(1f, max(0f, rms / ceiling))
         }
     }

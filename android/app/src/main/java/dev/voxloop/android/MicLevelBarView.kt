@@ -27,7 +27,8 @@ class MicLevelBarView @JvmOverloads constructor(
     private var barColor: Int = ContextCompat.getColor(context, R.color.vi_faint)
 
     fun update(level: Float, colorRes: Int) {
-        val clamped = min(1f, max(0f, level))
+        val safeLevel = if (level.isFinite()) level else 0f
+        val clamped = min(1f, max(0f, safeLevel))
         smoothedLevel = if (clamped > smoothedLevel) {
             smoothedLevel * 0.35f + clamped * 0.65f
         } else {

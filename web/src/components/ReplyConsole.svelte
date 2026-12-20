@@ -24,11 +24,13 @@
     ptt,
     vad,
     audio,
+    compactChat = false,
   }: {
     store: VoxLoopStore;
     ptt: PttController;
     vad: ContinuousVadEngine;
     audio: AudioQueue;
+    compactChat?: boolean;
   } = $props();
 
   let draftText = $state('');
@@ -239,18 +241,32 @@
     return out;
   });
 
+  const showModeSeg = $derived(
+    store.canReplyToActive && (!compactChat || store.activeMessage?.mode === 'ask'),
+  );
+  const showDispatchBanner = $derived(!store.canReplyToActive && !compactChat);
+  const showStickyBar = $derived(
+    Boolean(store.stickyTarget) && !(compactChat && store.activeThreadPeer),
+  );
+
   const pttLabel = $derived.by(() => {
     if (!store.canCompose) {
-      return 'Configure server URL in settings';
+      return compactChat ? 'Configure server' : 'Configure server URL in settings';
     }
     if (ptt.phase === 'recording') {
+      if (compactChat) {
+        return ptt.toggleLocked ? 'Stop' : 'Release';
+      }
       return ptt.toggleLocked ? 'Tap to finish' : 'Release to transcribe';
     }
     if (ptt.phase === 'transcribing') {
       return 'Transcribing…';
     }
     if (ptt.phase === 'matching') {
-      return 'Matching agent…';
+      return compactChat ? 'Matching…' : 'Matching agent…';
+    }
+    if (compactChat) {
+      return 'Hold to talk';
     }
     return store.composerMode === 'dispatch' ? 'Hold to send to agent' : 'Hold to talk';
   });
@@ -479,7 +495,426 @@
   }
 </script>
 
-<section class="vi-composer" aria-label="Reply and dispatch console">
+{#snippet pttButtons()}
+  <button
+    type="button"
+    class="vi-ptt-btn"
+    data-state={ptt.phase}
+    disabled={!store.canCompose || ptt.phase === 'transcribing' || ptt.phase === 'matching' || store.replyBusy}
+    aria-pressed={ptt.phase === 'recording'}
+    onpointerdown={(ev) => void ptt.onPointerDown(ev)}
+    onpointerup={() => ptt.onPointerUp()}
+    onpointercancel={() => ptt.onPointerCancel()}
+    oncontextmenu={(ev) => ev.preventDefault()}
+  >
+    {#if ptt.phase === 'recording'}
+      <span class="vi-vu" aria-hidden="true">
+        {#each ptt.vuBars as level}
+          <i style="height: {Math.round(level * 16)}px"></i>
+        {/each}
+      </span>
+      <span class="vi-ptt-label">{pttLabel}</span>
+      <span class="vi-rec-time">{formatTime(ptt.recordingMs / 1000)}</span>
+    {:else}
+      <svg
+        width="15"
+        height="15"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.1"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="9" y="2" width="6" height="12" rx="3" />
+        <path d="M5 10a7 7 0 0 0 14 0" />
+        <line x1="12" y1="17" x2="12" y2="21" />
+      </svg>
+      <span class="vi-ptt-label">{pttLabel}</span>
+      {#if store.canCompose && ptt.phase === 'idle' && store.desktopRuntime}
+        <span class="vi-ptt-kbd">{store.settings.pttKey}</span>
+      {/if}
+    {/if}
+  </button>
+
+  {#if ptt.phase === 'recording'}
+    <button
+      type="button"
+      class="vi-ptt-cancel"
+      onclick={() => ptt.cancelRecording()}
+    >
+      Cancel
+    </button>
+  {:else if !store.nativeAndroidRuntime}
+    <button
+      type="button"
+      class="vi-hf-btn"
+      data-active={vad.active}
+      data-phase={vad.phase}
+      disabled={!store.canCompose}
+      aria-pressed={vad.active}
+      title={vad.active
+        ? 'Stop continuous Hands-Free listening'
+        : 'Start continuous Hands-Free listening (auto-sends on pause)'}
+      onclick={handleToggleHandsFree}
+    >
+      {#if vad.active}
+        <span
+          class="vi-hf-dot"
+          data-tone={handsFreeStatus.tone}
+          style={`transform: scale(${(1 + vad.micLevel * 0.45).toFixed(2)})`}
+          aria-hidden="true"
+        ></span>
+        <span>Live</span>
+      {:else}
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M2 10v4" />
+          <path d="M6 6v12" />
+          <path d="M10 3v18" />
+          <path d="M14 8v8" />
+          <path d="M18 5v14" />
+          <path d="M22 10v4" />
+        </svg>
+        <span class="vi-hf-label">Hands-Free</span>
+      {/if}
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet attachControl()}
+  <div class="vi-attach-wrap" bind:this={attachWrapEl}>
+    <button
+      type="button"
+      class="vi-attach-btn"
+      data-open={attachMenuOpen ? 'true' : undefined}
+      data-has-items={store.pendingAttachments.length > 0 ? 'true' : undefined}
+      disabled={!store.canCompose || store.replyBusy || isBusyPhase || attachBusy || attachAtLimit}
+      aria-label={store.desktopRuntime ? 'Capture screenshot or attach file' : 'Attach file or image'}
+      aria-haspopup={store.desktopRuntime ? 'menu' : undefined}
+      aria-expanded={store.desktopRuntime ? attachMenuOpen : undefined}
+      title={attachAtLimit
+        ? `Maximum ${MAX_PENDING_ATTACHMENTS} attachments added`
+        : store.desktopRuntime
+          ? 'Capture screenshot or attach file (or Ctrl+V)'
+          : 'Attach file or image (or paste with Ctrl+V)'}
+      onclick={handleAttachButtonClick}
+    >
+      {#if store.desktopRuntime}
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+          <circle cx="12" cy="13" r="4" />
+        </svg>
+      {:else}
+        <svg
+          width="15"
+          height="15"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+        </svg>
+      {/if}
+      {#if store.pendingAttachments.length > 0}
+        <span class="vi-attach-count">{store.pendingAttachments.length}</span>
+      {/if}
+    </button>
+
+    {#if store.desktopRuntime && attachMenuOpen}
+      <div class="vi-attach-popover" role="menu" aria-label="Screenshot and file options">
+        <button
+          type="button"
+          role="menuitem"
+          class="vi-attach-menu-item"
+          onclick={() => void handleDesktopCapture('active_window')}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="3" y1="9" x2="21" y2="9" />
+          </svg>
+          <span class="vi-attach-menu-label">Active Window</span>
+          <span class="vi-attach-menu-tag">Default</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="vi-attach-menu-item"
+          onclick={() => void handleDesktopCapture('current_monitor')}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="14" rx="2" />
+            <line x1="8" y1="21" x2="16" y2="21" />
+            <line x1="12" y1="17" x2="12" y2="21" />
+          </svg>
+          <span class="vi-attach-menu-label">Current Monitor</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="vi-attach-menu-item"
+          onclick={() => void handleDesktopCapture('region')}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 9V5a1 1 0 0 1 1-1h4" />
+            <path d="M15 4h4a1 1 0 0 1 1 1v4" />
+            <path d="M20 15v4a1 1 0 0 1-1 1h-4" />
+            <path d="M9 20H5a1 1 0 0 1-1-1v-4" />
+          </svg>
+          <span class="vi-attach-menu-label">Select Region</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="vi-attach-menu-item"
+          onclick={() => void handleDesktopCapture('clipboard')}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="2" width="6" height="4" rx="1" />
+            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+          </svg>
+          <span class="vi-attach-menu-label">From Clipboard</span>
+        </button>
+
+        <div class="vi-attach-menu-sep" role="separator"></div>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="vi-attach-menu-item"
+          onclick={triggerFilePicker}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+          </svg>
+          <span class="vi-attach-menu-label">Choose file…</span>
+        </button>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet statusAndAttachments()}
+  {#if !store.nativeAndroidRuntime && (vad.active || store.handsFreeNotice)}
+    <div class="vi-hf-bar" data-tone={handsFreeStatus.tone} role="status" aria-live="polite">
+      <div class="vi-hf-bar-left">
+        <span
+          class="vi-hf-dot"
+          data-tone={handsFreeStatus.tone}
+          style={`transform: scale(${(1 + vad.micLevel * 0.4).toFixed(2)})`}
+          aria-hidden="true"
+        ></span>
+        <span class="vi-hf-status-text">{handsFreeStatus.label}</span>
+      </div>
+      <div class="vi-hf-bar-right">
+        {#if store.stickyTarget}
+          <span
+            class="vi-sticky-pill"
+            title={`60s conversation lock: follow-ups go to ${store.stickyTarget.label}`}
+          >
+            <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
+            <button
+              type="button"
+              class="vi-sticky-clear"
+              aria-label={`Clear 60s conversation lock for ${store.stickyTarget.label}`}
+              title="Clear 60s conversation lock"
+              onclick={() => store.clearStickyTarget()}
+            >
+              ×
+            </button>
+          </span>
+        {/if}
+        {#if audio.waitingForUserSpeech}
+          <span
+            class="vi-hf-held-pill"
+            title="Agent audio is queued and will play once you finish speaking"
+          >
+            Holding {audio.deferredCount}
+          </span>
+        {/if}
+        {#if voiceLockActive}
+          <span class="vi-hf-lock-pill" title="Speaker voice lock active (only your voice)">
+            Only my voice
+          </span>
+        {/if}
+        {#if vad.active && (vad.phase === 'listening' || vad.phase === 'speaking')}
+          <span class="vi-hf-meter" aria-hidden="true">
+            {#each handsFreeBars as h}
+              <i style={`height: ${Math.round(h * 12)}px`}></i>
+            {/each}
+          </span>
+        {/if}
+      </div>
+    </div>
+  {:else if showStickyBar && store.stickyTarget}
+    <div class="vi-sticky-bar" role="status" aria-live="polite">
+      <span
+        class="vi-sticky-pill"
+        title={`60s conversation lock: follow-ups go to ${store.stickyTarget.label}`}
+      >
+        <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
+        <button
+          type="button"
+          class="vi-sticky-clear"
+          aria-label={`Clear 60s conversation lock for ${store.stickyTarget.label}`}
+          title="Clear 60s conversation lock"
+          onclick={() => store.clearStickyTarget()}
+        >
+          ×
+        </button>
+      </span>
+      <span class="vi-sticky-bar-hint">60s follow-up lock</span>
+    </div>
+  {/if}
+
+  {#if ptt.error}
+    <div class="vi-inline-error" role="alert">{ptt.error}</div>
+  {:else if vad.error}
+    <div class="vi-inline-error" role="alert">{vad.error}</div>
+  {/if}
+
+  {#if store.pendingAttachments.length > 0 || attachBusy}
+    <div class="vi-attach-strip" role="region" aria-label="Pending attachments">
+      {#each store.pendingAttachments as att (att.id)}
+        {@const attSrc = resolveAttachmentUrl(store.baseUrl, att.url)}
+        {#if isImageAttachment(att)}
+          <div class="vi-attach-item">
+            <button
+              type="button"
+              class="vi-attach-thumb-btn"
+              title={`View ${attachmentDisplayName(att)} (${formatAttachmentBadge(att)})`}
+              onclick={() => store.openLightbox(att)}
+            >
+              {#if attSrc}
+                <img
+                  src={attSrc}
+                  alt={`Attachment ${attachmentDisplayName(att)}`}
+                  class="vi-attach-thumb"
+                />
+              {/if}
+              <span class="vi-attach-dims">{formatAttachmentBadge(att)}</span>
+            </button>
+            <button
+              type="button"
+              class="vi-attach-remove"
+              aria-label={`Remove ${attachmentDisplayName(att)}`}
+              title="Remove attachment"
+              onclick={() => store.removePendingAttachment(att.id)}
+            >
+              ×
+            </button>
+          </div>
+        {:else}
+          {@const displayName = attachmentDisplayName(att)}
+          {@const typeBadge = attachmentTypeBadge(att)}
+          <div
+            class="vi-attach-file-chip"
+            title={`${displayName}${att.bytes > 0 ? ` · ${formatAttachmentBytes(att.bytes)}` : ''}`}
+          >
+            {#if attSrc}
+              <a
+                href={attSrc}
+                target="_blank"
+                rel="noopener noreferrer"
+                class="vi-attach-file-link"
+                onclick={(ev) => {
+                  if (isTauri()) {
+                    ev.preventDefault();
+                    void openExternalUrl(attSrc);
+                  }
+                }}
+              >
+                <span class="vi-attach-file-icon" aria-hidden="true">
+                  <AttachmentIcon kind={attachmentVisualKind(att)} size={15} />
+                </span>
+                <span class="vi-attach-file-info">
+                  <span class="vi-attach-file-name">{displayName}</span>
+                  <span class="vi-attach-file-meta">
+                    <span class="vi-attach-file-ext">{typeBadge}</span>
+                    {#if att.bytes > 0}
+                      <span>· {formatAttachmentBytes(att.bytes)}</span>
+                    {/if}
+                  </span>
+                </span>
+              </a>
+            {:else}
+              <div class="vi-attach-file-link">
+                <span class="vi-attach-file-icon" aria-hidden="true">
+                  <AttachmentIcon kind={attachmentVisualKind(att)} size={15} />
+                </span>
+                <span class="vi-attach-file-info">
+                  <span class="vi-attach-file-name">{displayName}</span>
+                  <span class="vi-attach-file-meta">
+                    <span class="vi-attach-file-ext">{typeBadge}</span>
+                    {#if att.bytes > 0}
+                      <span>· {formatAttachmentBytes(att.bytes)}</span>
+                    {/if}
+                  </span>
+                </span>
+              </div>
+            {/if}
+            <button
+              type="button"
+              class="vi-attach-file-remove"
+              aria-label={`Remove ${displayName}`}
+              title="Remove attachment"
+              onclick={() => store.removePendingAttachment(att.id)}
+            >
+              ×
+            </button>
+          </div>
+        {/if}
+      {/each}
+
+      {#if attachBusy}
+        <div class="vi-attach-loading" role="status" aria-live="polite">
+          <span class="vi-attach-spinner" aria-hidden="true"></span>
+          <span>{store.capturingScreenshot ? 'Capturing…' : 'Uploading…'}</span>
+        </div>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+<section
+  class="vi-composer"
+  data-chat-compact={compactChat ? 'true' : undefined}
+  aria-label="Reply and dispatch console"
+>
+  <input
+    bind:this={fileInputEl}
+    type="file"
+    multiple
+    hidden
+    onchange={(ev) => void handleFileInputChange(ev)}
+  />
   {#if ptt.phase === 'preview'}
     <div class="vi-preview" role="region" aria-label="Transcript preview">
       <div class="vi-preview-head">
@@ -616,7 +1051,7 @@
     </div>
   {/if}
 
-  {#if store.canReplyToActive}
+  {#if showModeSeg}
     <div class="vi-mode-seg" role="group" aria-label="Composer mode">
       <button
         type="button"
@@ -635,7 +1070,7 @@
         Send to agent
       </button>
     </div>
-  {:else}
+  {:else if showDispatchBanner}
     <div class="vi-dispatch-banner" role="status" aria-live="polite">
       <div class="vi-dispatch-banner-info">
         <span class="vi-dispatch-label">Send to agent</span>
@@ -699,433 +1134,58 @@
     {/if}
   {/if}
 
-  <div class="vi-ptt-row">
-    <button
-      type="button"
-      class="vi-ptt-btn"
-      data-state={ptt.phase}
-      disabled={!store.canCompose || ptt.phase === 'transcribing' || ptt.phase === 'matching' || store.replyBusy}
-      aria-pressed={ptt.phase === 'recording'}
-      onpointerdown={(ev) => void ptt.onPointerDown(ev)}
-      onpointerup={() => ptt.onPointerUp()}
-      onpointercancel={() => ptt.onPointerCancel()}
-      oncontextmenu={(ev) => ev.preventDefault()}
-    >
-      {#if ptt.phase === 'recording'}
-        <span class="vi-vu" aria-hidden="true">
-          {#each ptt.vuBars as level}
-            <i style="height: {Math.round(level * 16)}px"></i>
-          {/each}
-        </span>
-        <span>{pttLabel}</span>
-        <span class="vi-rec-time">{formatTime(ptt.recordingMs / 1000)}</span>
-      {:else}
-        <svg
-          width="15"
-          height="15"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2.1"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-        >
-          <rect x="9" y="2" width="6" height="12" rx="3" />
-          <path d="M5 10a7 7 0 0 0 14 0" />
-          <line x1="12" y1="17" x2="12" y2="21" />
-        </svg>
-        <span class="vi-ptt-label">{pttLabel}</span>
-        {#if store.canCompose && ptt.phase === 'idle' && store.desktopRuntime}
-          <span class="vi-ptt-kbd">{store.settings.pttKey}</span>
-        {/if}
-      {/if}
-    </button>
+  {#if compactChat}
+    {@render statusAndAttachments()}
 
-    {#if ptt.phase === 'recording'}
-      <button
-        type="button"
-        class="vi-ptt-cancel"
-        onclick={() => ptt.cancelRecording()}
-      >
-        Cancel
-      </button>
-    {:else if !store.nativeAndroidRuntime}
-      <button
-        type="button"
-        class="vi-hf-btn"
-        data-active={vad.active}
-        data-phase={vad.phase}
-        disabled={!store.canCompose}
-        aria-pressed={vad.active}
-        title={vad.active
-          ? 'Stop continuous Hands-Free listening'
-          : 'Start continuous Hands-Free listening (auto-sends on pause)'}
-        onclick={handleToggleHandsFree}
-      >
-        {#if vad.active}
-          <span
-            class="vi-hf-dot"
-            data-tone={handsFreeStatus.tone}
-            style={`transform: scale(${(1 + vad.micLevel * 0.45).toFixed(2)})`}
-            aria-hidden="true"
-          ></span>
-          <span>Live</span>
-        {:else}
-          <svg
-            width="14"
-            height="14"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M2 10v4" />
-            <path d="M6 6v12" />
-            <path d="M10 3v18" />
-            <path d="M14 8v8" />
-            <path d="M18 5v14" />
-            <path d="M22 10v4" />
-          </svg>
-          <span>Hands-Free</span>
-        {/if}
-      </button>
-    {/if}
-  </div>
+    <form class="vi-composer-bar" onsubmit={submitText}>
+      {@render attachControl()}
 
-  {#if !store.nativeAndroidRuntime && (vad.active || store.handsFreeNotice)}
-    <div class="vi-hf-bar" data-tone={handsFreeStatus.tone} role="status" aria-live="polite">
-      <div class="vi-hf-bar-left">
-        <span
-          class="vi-hf-dot"
-          data-tone={handsFreeStatus.tone}
-          style={`transform: scale(${(1 + vad.micLevel * 0.4).toFixed(2)})`}
-          aria-hidden="true"
-        ></span>
-        <span class="vi-hf-status-text">{handsFreeStatus.label}</span>
+      <input
+        type="text"
+        class="vi-text-input"
+        bind:value={draftText}
+        disabled={!store.canCompose || store.replyBusy || isBusyPhase}
+        placeholder={textPlaceholder}
+        aria-label={store.composerMode === 'dispatch' ? 'Type a message to send to an agent' : 'Type a silent reply'}
+      />
+
+      <div class="vi-ptt-group">
+        {@render pttButtons()}
       </div>
-      <div class="vi-hf-bar-right">
-        {#if store.stickyTarget}
-          <span
-            class="vi-sticky-pill"
-            title={`60s conversation lock: follow-ups go to ${store.stickyTarget.label}`}
-          >
-            <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
-            <button
-              type="button"
-              class="vi-sticky-clear"
-              aria-label={`Clear 60s conversation lock for ${store.stickyTarget.label}`}
-              title="Clear 60s conversation lock"
-              onclick={() => store.clearStickyTarget()}
-            >
-              ×
-            </button>
-          </span>
-        {/if}
-        {#if audio.waitingForUserSpeech}
-          <span
-            class="vi-hf-held-pill"
-            title="Agent audio is queued and will play once you finish speaking"
-          >
-            Holding {audio.deferredCount}
-          </span>
-        {/if}
-        {#if voiceLockActive}
-          <span class="vi-hf-lock-pill" title="Speaker voice lock active (only your voice)">
-            Only my voice
-          </span>
-        {/if}
-        {#if vad.active && (vad.phase === 'listening' || vad.phase === 'speaking')}
-          <span class="vi-hf-meter" aria-hidden="true">
-            {#each handsFreeBars as h}
-              <i style={`height: ${Math.round(h * 12)}px`}></i>
-            {/each}
-          </span>
-        {/if}
-      </div>
-    </div>
-  {:else if store.stickyTarget}
-    <div class="vi-sticky-bar" role="status" aria-live="polite">
-      <span
-        class="vi-sticky-pill"
-        title={`60s conversation lock: follow-ups go to ${store.stickyTarget.label}`}
-      >
-        <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
-        <button
-          type="button"
-          class="vi-sticky-clear"
-          aria-label={`Clear 60s conversation lock for ${store.stickyTarget.label}`}
-          title="Clear 60s conversation lock"
-          onclick={() => store.clearStickyTarget()}
-        >
-          ×
-        </button>
-      </span>
-      <span class="vi-sticky-bar-hint">60s follow-up lock</span>
-    </div>
-  {/if}
 
-  {#if ptt.error}
-    <div class="vi-inline-error" role="alert">{ptt.error}</div>
-  {:else if vad.error}
-    <div class="vi-inline-error" role="alert">{vad.error}</div>
-  {/if}
-
-  {#if store.pendingAttachments.length > 0 || attachBusy}
-    <div class="vi-attach-strip" role="region" aria-label="Pending attachments">
-      {#each store.pendingAttachments as att (att.id)}
-        {@const attSrc = resolveAttachmentUrl(store.baseUrl, att.url)}
-        {#if isImageAttachment(att)}
-          <div class="vi-attach-item">
-            <button
-              type="button"
-              class="vi-attach-thumb-btn"
-              title={`View ${attachmentDisplayName(att)} (${formatAttachmentBadge(att)})`}
-              onclick={() => store.openLightbox(att)}
-            >
-              {#if attSrc}
-                <img
-                  src={attSrc}
-                  alt={`Attachment ${attachmentDisplayName(att)}`}
-                  class="vi-attach-thumb"
-                />
-              {/if}
-              <span class="vi-attach-dims">{formatAttachmentBadge(att)}</span>
-            </button>
-            <button
-              type="button"
-              class="vi-attach-remove"
-              aria-label={`Remove ${attachmentDisplayName(att)}`}
-              title="Remove attachment"
-              onclick={() => store.removePendingAttachment(att.id)}
-            >
-              ×
-            </button>
-          </div>
-        {:else}
-          {@const displayName = attachmentDisplayName(att)}
-          {@const typeBadge = attachmentTypeBadge(att)}
-          <div
-            class="vi-attach-file-chip"
-            title={`${displayName}${att.bytes > 0 ? ` · ${formatAttachmentBytes(att.bytes)}` : ''}`}
-          >
-            {#if attSrc}
-              <a
-                href={attSrc}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="vi-attach-file-link"
-                onclick={(ev) => {
-                  if (isTauri()) {
-                    ev.preventDefault();
-                    void openExternalUrl(attSrc);
-                  }
-                }}
-              >
-                <span class="vi-attach-file-icon" aria-hidden="true">
-                  <AttachmentIcon kind={attachmentVisualKind(att)} size={15} />
-                </span>
-                <span class="vi-attach-file-info">
-                  <span class="vi-attach-file-name">{displayName}</span>
-                  <span class="vi-attach-file-meta">
-                    <span class="vi-attach-file-ext">{typeBadge}</span>
-                    {#if att.bytes > 0}
-                      <span>· {formatAttachmentBytes(att.bytes)}</span>
-                    {/if}
-                  </span>
-                </span>
-              </a>
-            {:else}
-              <div class="vi-attach-file-link">
-                <span class="vi-attach-file-icon" aria-hidden="true">
-                  <AttachmentIcon kind={attachmentVisualKind(att)} size={15} />
-                </span>
-                <span class="vi-attach-file-info">
-                  <span class="vi-attach-file-name">{displayName}</span>
-                  <span class="vi-attach-file-meta">
-                    <span class="vi-attach-file-ext">{typeBadge}</span>
-                    {#if att.bytes > 0}
-                      <span>· {formatAttachmentBytes(att.bytes)}</span>
-                    {/if}
-                  </span>
-                </span>
-              </div>
-            {/if}
-            <button
-              type="button"
-              class="vi-attach-file-remove"
-              aria-label={`Remove ${displayName}`}
-              title="Remove attachment"
-              onclick={() => store.removePendingAttachment(att.id)}
-            >
-              ×
-            </button>
-          </div>
-        {/if}
-      {/each}
-
-      {#if attachBusy}
-        <div class="vi-attach-loading" role="status" aria-live="polite">
-          <span class="vi-attach-spinner" aria-hidden="true"></span>
-          <span>{store.capturingScreenshot ? 'Capturing…' : 'Uploading…'}</span>
-        </div>
-      {/if}
-    </div>
-  {/if}
-
-  <form class="vi-text-form" onsubmit={submitText}>
-    <input
-      bind:this={fileInputEl}
-      type="file"
-      multiple
-      hidden
-      onchange={(ev) => void handleFileInputChange(ev)}
-    />
-
-    <div class="vi-attach-wrap" bind:this={attachWrapEl}>
       <button
-        type="button"
-        class="vi-attach-btn"
-        data-open={attachMenuOpen ? 'true' : undefined}
-        data-has-items={store.pendingAttachments.length > 0 ? 'true' : undefined}
-        disabled={!store.canCompose || store.replyBusy || isBusyPhase || attachBusy || attachAtLimit}
-        aria-label={store.desktopRuntime ? 'Capture screenshot or attach file' : 'Attach file or image'}
-        aria-haspopup={store.desktopRuntime ? 'menu' : undefined}
-        aria-expanded={store.desktopRuntime ? attachMenuOpen : undefined}
-        title={attachAtLimit
-          ? `Maximum ${MAX_PENDING_ATTACHMENTS} attachments added`
-          : store.desktopRuntime
-            ? 'Capture screenshot or attach file (or Ctrl+V)'
-            : 'Attach file or image (or paste with Ctrl+V)'}
-        onclick={handleAttachButtonClick}
+        type="submit"
+        class="vi-text-send"
+        disabled={!canSubmitText}
       >
-        {#if store.desktopRuntime}
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-            <circle cx="12" cy="13" r="4" />
-          </svg>
-        {:else}
-          <svg
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-          </svg>
-        {/if}
-        {#if store.pendingAttachments.length > 0}
-          <span class="vi-attach-count">{store.pendingAttachments.length}</span>
-        {/if}
+        Send
       </button>
-
-      {#if store.desktopRuntime && attachMenuOpen}
-        <div class="vi-attach-popover" role="menu" aria-label="Screenshot and file options">
-          <button
-            type="button"
-            role="menuitem"
-            class="vi-attach-menu-item"
-            onclick={() => void handleDesktopCapture('active_window')}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="16" rx="2" />
-              <line x1="3" y1="9" x2="21" y2="9" />
-            </svg>
-            <span class="vi-attach-menu-label">Active Window</span>
-            <span class="vi-attach-menu-tag">Default</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            class="vi-attach-menu-item"
-            onclick={() => void handleDesktopCapture('current_monitor')}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="3" width="20" height="14" rx="2" />
-              <line x1="8" y1="21" x2="16" y2="21" />
-              <line x1="12" y1="17" x2="12" y2="21" />
-            </svg>
-            <span class="vi-attach-menu-label">Current Monitor</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            class="vi-attach-menu-item"
-            onclick={() => void handleDesktopCapture('region')}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 9V5a1 1 0 0 1 1-1h4" />
-              <path d="M15 4h4a1 1 0 0 1 1 1v4" />
-              <path d="M20 15v4a1 1 0 0 1-1 1h-4" />
-              <path d="M9 20H5a1 1 0 0 1-1-1v-4" />
-            </svg>
-            <span class="vi-attach-menu-label">Select Region</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            class="vi-attach-menu-item"
-            onclick={() => void handleDesktopCapture('clipboard')}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="9" y="2" width="6" height="4" rx="1" />
-              <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
-            </svg>
-            <span class="vi-attach-menu-label">From Clipboard</span>
-          </button>
-
-          <div class="vi-attach-menu-sep" role="separator"></div>
-
-          <button
-            type="button"
-            role="menuitem"
-            class="vi-attach-menu-item"
-            onclick={triggerFilePicker}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-            </svg>
-            <span class="vi-attach-menu-label">Choose file…</span>
-          </button>
-        </div>
-      {/if}
+    </form>
+  {:else}
+    <div class="vi-ptt-row">
+      {@render pttButtons()}
     </div>
 
-    <input
-      type="text"
-      class="vi-text-input"
-      bind:value={draftText}
-      disabled={!store.canCompose || store.replyBusy || isBusyPhase}
-      placeholder={textPlaceholder}
-      aria-label={store.composerMode === 'dispatch' ? 'Type a message to send to an agent' : 'Type a silent reply'}
-    />
-    <button
-      type="submit"
-      class="vi-text-send"
-      disabled={!canSubmitText}
-    >
-      Send
-    </button>
-  </form>
+    {@render statusAndAttachments()}
+
+    <form class="vi-text-form" onsubmit={submitText}>
+      {@render attachControl()}
+
+      <input
+        type="text"
+        class="vi-text-input"
+        bind:value={draftText}
+        disabled={!store.canCompose || store.replyBusy || isBusyPhase}
+        placeholder={textPlaceholder}
+        aria-label={store.composerMode === 'dispatch' ? 'Type a message to send to an agent' : 'Type a silent reply'}
+      />
+      <button
+        type="submit"
+        class="vi-text-send"
+        disabled={!canSubmitText}
+      >
+        Send
+      </button>
+    </form>
+  {/if}
 </section>

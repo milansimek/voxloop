@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import type { AudioQueue } from '../lib/audio.svelte';
   import {
     buildSessionHistoryOptions,
@@ -12,9 +13,11 @@
   let {
     store,
     audio,
+    composer,
   }: {
     store: VoxLoopStore;
     audio: AudioQueue;
+    composer?: Snippet;
   } = $props();
 
   const SPLIT_MEDIA_QUERY = '(min-width: 580px)';
@@ -454,6 +457,12 @@
           </p>
         </div>
       {/if}
+    </div>
+  {/if}
+
+  {#if composer}
+    <div class="vi-conv-composer">
+      {@render composer()}
     </div>
   {/if}
 </section>

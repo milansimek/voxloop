@@ -1238,10 +1238,11 @@
       </div>
     {:else if store.viewMode === 'chat'}
       <div class="vi-main-workspace vi-chat-workspace" data-view="chat">
-        <ConversationsView {store} {audio} />
-        <div class="vi-workspace-composer">
-          <ReplyConsole {store} {ptt} {vad} {audio} />
-        </div>
+        <ConversationsView {store} {audio}>
+          {#snippet composer()}
+            <ReplyConsole {store} {ptt} {vad} {audio} compactChat={true} />
+          {/snippet}
+        </ConversationsView>
       </div>
     {:else}
       <div class="vi-main-workspace" data-tab={store.activeTab}>

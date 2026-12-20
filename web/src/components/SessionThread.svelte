@@ -377,106 +377,60 @@
           {@const progress = isBodyActive ? audio.progress : 0}
           {@const links = safeMessageLinks(msg)}
           {@const isWaiting = msg.status === 'waiting'}
+          {@const hasAudio = Boolean(
+            msg.audio_url || (isCurrentAudio && audio.currentPhase === 'awaiting_body'),
+          )}
+          {@const hasNotifyAck = isWaiting && msg.mode === 'notify'}
+          {@const hasSideRail = hasAudio || hasNotifyAck}
 
           <div class="vi-chat-row agent">
-            <article class="vi-chat-bubble agent" class:is-waiting={isWaiting}>
-              {#if isWaiting}
-                <div class="vi-chat-status-row">
-                  <span class="vi-status-pill {msg.mode === 'ask' ? 'ask' : 'notify'}">
-                    {msg.mode === 'ask' ? 'Waiting for reply' : 'Notification'}
-                  </span>
-                  <span class="vi-chat-time">{formatClock(msg.created_at)}</span>
-                </div>
-              {/if}
+            <article
+              class="vi-chat-bubble agent"
+              class:is-waiting={isWaiting}
+              class:has-side={hasSideRail}
+              class:has-audio={hasAudio}
+            >
+              <div class="vi-chat-main">
+                <div class="vi-chat-text">{msg.spoken_text}</div>
 
-              <div class="vi-chat-text">{msg.spoken_text}</div>
-
-              {#if msg.audio_url || (isCurrentAudio && audio.currentPhase === 'awaiting_body')}
-                <div class="vi-chat-audio" data-playing={isPlaying ? 'true' : undefined}>
-                  <button
-                    type="button"
-                    class="vi-chat-play-btn"
-                    data-playing={isPlaying ? 'true' : undefined}
-                    disabled={!msg.audio_url}
-                    aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
-                    onclick={() => audio.togglePlay(msg)}
-                  >
-                    {#if isPlaying}
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <rect x="6" y="5" width="4.5" height="14" rx="1" />
-                        <rect x="13.5" y="5" width="4.5" height="14" rx="1" />
-                      </svg>
-                    {:else}
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.9-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z" />
-                      </svg>
-                    {/if}
-                  </button>
-
-                  <button
-                    type="button"
-                    class="vi-chat-progress-track"
-                    disabled={!msg.audio_url}
-                    aria-label="Seek voice message"
-                    onclick={(ev) => handleProgressSeek(ev, msg)}
-                  >
-                    <span
-                      class="vi-chat-progress-fill"
-                      style="width: {Math.round(progress * 100)}%"
-                    ></span>
-                  </button>
-
-                  <span class="vi-chat-duration">
-                    {#if isBodyActive && audio.duration > 0}
-                      {formatTime(audio.currentTime)} / {formatTime(audio.duration)}
-                    {:else if totalDurationSec > 0}
-                      {formatTime(totalDurationSec)}
-                    {:else}
-                      Play
-                    {/if}
-                  </span>
-                </div>
-              {/if}
-
-              {#if links.length > 0}
-                <div class="vi-links" role="group" aria-label="Attached links">
-                  {#each links as link}
-                    <a
-                      href={link.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="vi-link-btn"
-                      title={link.url}
-                      onclick={(e) => {
-                        if (isTauri()) {
-                          e.preventDefault();
-                          void openExternalUrl(link.url);
-                        }
-                      }}
-                    >
-                      <svg
-                        class="vi-link-icon"
-                        width="12"
-                        height="12"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.2"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        aria-hidden="true"
+                {#if links.length > 0}
+                  <div class="vi-links" role="group" aria-label="Attached links">
+                    {#each links as link}
+                      <a
+                        href={link.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="vi-link-btn"
+                        title={link.url}
+                        onclick={(e) => {
+                          if (isTauri()) {
+                            e.preventDefault();
+                            void openExternalUrl(link.url);
+                          }
+                        }}
                       >
-                        <line x1="7" y1="17" x2="17" y2="7" />
-                        <polyline points="7 7 17 7 17 17" />
-                      </svg>
-                      <span class="vi-link-label">{link.label}</span>
-                    </a>
-                  {/each}
-                </div>
-              {/if}
+                        <svg
+                          class="vi-link-icon"
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <line x1="7" y1="17" x2="17" y2="7" />
+                          <polyline points="7 7 17 7 17 17" />
+                        </svg>
+                        <span class="vi-link-label">{link.label}</span>
+                      </a>
+                    {/each}
+                  </div>
+                {/if}
 
-              {#if isWaiting && msg.mode === 'ask'}
-                {#if msg.choices.length > 0}
+                {#if isWaiting && msg.mode === 'ask' && msg.choices.length > 0}
                   <div class="vi-choices" role="group" aria-label="Quick reply choices">
                     {#each msg.choices as choice}
                       <button
@@ -490,52 +444,110 @@
                     {/each}
                   </div>
                 {/if}
-                <div class="vi-chat-actions">
+              </div>
+
+              {#if hasSideRail}
+                <div class="vi-chat-side">
+                  {#if hasAudio}
+                    <div class="vi-chat-audio" data-playing={isPlaying ? 'true' : undefined}>
+                      <button
+                        type="button"
+                        class="vi-chat-play-btn"
+                        data-playing={isPlaying ? 'true' : undefined}
+                        disabled={!msg.audio_url}
+                        aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
+                        onclick={() => audio.togglePlay(msg)}
+                      >
+                        {#if isPlaying}
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <rect x="6" y="5" width="4.5" height="14" rx="1" />
+                            <rect x="13.5" y="5" width="4.5" height="14" rx="1" />
+                          </svg>
+                        {:else}
+                          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                            <path d="M8 5.14v13.72a1 1 0 0 0 1.53.85l10.9-6.86a1 1 0 0 0 0-1.7L9.53 4.29A1 1 0 0 0 8 5.14z" />
+                          </svg>
+                        {/if}
+                      </button>
+
+                      <button
+                        type="button"
+                        class="vi-chat-progress-track"
+                        disabled={!msg.audio_url}
+                        aria-label="Seek voice message"
+                        onclick={(ev) => handleProgressSeek(ev, msg)}
+                      >
+                        <span
+                          class="vi-chat-progress-fill"
+                          style="width: {Math.round(progress * 100)}%"
+                        ></span>
+                      </button>
+
+                      <span class="vi-chat-duration">
+                        {#if isBodyActive && audio.duration > 0}
+                          {formatTime(audio.currentTime)} / {formatTime(audio.duration)}
+                        {:else if totalDurationSec > 0}
+                          {formatTime(totalDurationSec)}
+                        {:else}
+                          Play
+                        {/if}
+                      </span>
+                    </div>
+                  {/if}
+
+                  {#if hasNotifyAck}
+                    <div class="vi-chat-actions">
+                      <button
+                        type="button"
+                        class="vi-ack-btn"
+                        disabled={store.replyBusy}
+                        onclick={() => void store.dismissMessage(msg.id)}
+                      >
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <polyline points="20 6 9 17 4 12" />
+                        </svg>
+                        <span>Acknowledge</span>
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              <div class="vi-chat-meta">
+                <span class="vi-chat-time">{formatClock(msg.created_at)}</span>
+                {#if isWaiting}
+                  <span class="vi-chat-sep" aria-hidden="true">·</span>
+                  <span class="vi-chat-status-badge" data-mode={msg.mode}>
+                    {msg.mode === 'ask' ? 'Waiting for reply' : 'Notification'}
+                  </span>
+                {:else if msg.status === 'dismissed'}
+                  <span class="vi-chat-sep" aria-hidden="true">·</span>
+                  <span class="vi-chat-flag">Read</span>
+                {:else if msg.status === 'expired'}
+                  <span class="vi-chat-sep" aria-hidden="true">·</span>
+                  <span class="vi-chat-flag">Expired</span>
+                {/if}
+                {#if isWaiting && msg.mode === 'ask'}
                   <button
                     type="button"
-                    class="vi-discard-btn"
+                    class="vi-discard-btn vi-chat-inline-discard"
                     disabled={store.replyBusy}
                     onclick={() => void store.dismissMessage(msg.id)}
                   >
                     Discard
                   </button>
-                </div>
-              {:else if isWaiting && msg.mode === 'notify'}
-                <div class="vi-chat-actions">
-                  <button
-                    type="button"
-                    class="vi-ack-btn"
-                    disabled={store.replyBusy}
-                    onclick={() => void store.dismissMessage(msg.id)}
-                  >
-                    <svg
-                      width="12"
-                      height="12"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2.2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      aria-hidden="true"
-                    >
-                      <polyline points="20 6 9 17 4 12" />
-                    </svg>
-                    <span>Acknowledge</span>
-                  </button>
-                </div>
-              {/if}
-
-              {#if !isWaiting}
-                <div class="vi-chat-meta">
-                  <span class="vi-chat-time">{formatClock(msg.created_at)}</span>
-                  {#if msg.status === 'dismissed'}
-                    <span class="vi-chat-flag">Read</span>
-                  {:else if msg.status === 'expired'}
-                    <span class="vi-chat-flag">Expired</span>
-                  {/if}
-                </div>
-              {/if}
+                {/if}
+              </div>
             </article>
           </div>
         {:else}

@@ -3,7 +3,14 @@
   import { previewVoicePreset, resolveAudioUrl } from '../lib/api';
   import { countSessionConversationTurns } from '../lib/conversation';
   import {
-    compareCreatedDesc,
+    buildSessionLastActivityMap,
+    formatLastMessageAge,
+    loadSessionsSortMode,
+    saveSessionsSortMode,
+    sortSessions,
+    type SessionSortMode,
+  } from '../lib/sessionSort';
+  import {
     findVoicePreset,
     formatVoiceSpeed,
     type VoxLoopStore,
@@ -40,6 +47,8 @@
     return voice.id.toLowerCase().includes('-chirp3-hd-');
   }
 
+  let sortMode = $state<SessionSortMode>(loadSessionsSortMode());
+  let nowMs = $state(Date.now());
   let expandedPeer = $state<string | null>(null);
   let renamingPeer = $state<string | null>(null);
   let renameDraft = $state('');
@@ -54,15 +63,28 @@
   let playingCacheKey: string | null = null;
   let previewAudio: HTMLAudioElement | null = null;
   let previewSeq = 0;
+  let clockTimer: number | null = null;
   let destroyed = false;
   let lastBaseUrl = '';
 
-  const sortedSessions = $derived.by((): RoutableSession[] => {
-    return [...store.sessions].sort((a, b) => {
-      if (a.listening !== b.listening) return a.listening ? -1 : 1;
-      return compareCreatedDesc(a.last_seen_at, b.last_seen_at);
-    });
-  });
+  const lastActivityByPeer = $derived(
+    buildSessionLastActivityMap(store.messages, store.dispatches),
+  );
+
+  const sortedSessions = $derived(
+    sortSessions(store.sessions, sortMode, {
+      messages: store.messages,
+      dispatches: store.dispatches,
+      nicknames: store.sessionNicknames,
+      lastActivityByPeer,
+    }),
+  );
+
+  function selectSortMode(next: SessionSortMode): void {
+    if (sortMode === next) return;
+    sortMode = next;
+    saveSessionsSortMode(next);
+  }
 
   const mainDefaultLabel = $derived.by((): string => {
     const preset = findVoicePreset(store.voicePresets, store.activeDefaultVoice);
@@ -477,6 +499,10 @@
 
   onMount(() => {
     lastBaseUrl = store.baseUrl;
+    nowMs = Date.now();
+    clockTimer = window.setInterval(() => {
+      nowMs = Date.now();
+    }, 30_000);
     if (store.canCompose) {
       void store.refreshSessions();
       if (store.voicePresets.length === 0 && !store.voicesLoading) {
@@ -488,6 +514,10 @@
   onDestroy(() => {
     destroyed = true;
     previewSeq += 1;
+    if (clockTimer !== null) {
+      window.clearInterval(clockTimer);
+      clockTimer = null;
+    }
     if (previewAudio) {
       previewAudio.removeEventListener('ended', handleEnded);
       previewAudio.removeEventListener('error', handleAudioError);
@@ -510,14 +540,42 @@
         {/if}
       </span>
     </div>
-    <button
-      type="button"
-      class="vi-mini-btn vi-sessions-refresh"
-      disabled={store.sessionsLoading || !store.canCompose}
-      onclick={handleRefresh}
-    >
-      {store.sessionsLoading ? 'Checking…' : 'Refresh'}
-    </button>
+    <div class="vi-sessions-head-controls">
+      <div class="vi-seg vi-sessions-sort-seg" role="group" aria-label="Sort sessions">
+        <button
+          type="button"
+          aria-pressed={sortMode === 'recent'}
+          title="Most recently communicated with first"
+          onclick={() => selectSortMode('recent')}
+        >
+          Recent
+        </button>
+        <button
+          type="button"
+          aria-pressed={sortMode === 'status'}
+          title="Listening sessions first"
+          onclick={() => selectSortMode('status')}
+        >
+          Active
+        </button>
+        <button
+          type="button"
+          aria-pressed={sortMode === 'name'}
+          title="Alphabetical by name"
+          onclick={() => selectSortMode('name')}
+        >
+          A–Z
+        </button>
+      </div>
+      <button
+        type="button"
+        class="vi-mini-btn vi-sessions-refresh"
+        disabled={store.sessionsLoading || !store.canCompose}
+        onclick={handleRefresh}
+      >
+        {store.sessionsLoading ? 'Checking…' : 'Refresh'}
+      </button>
+    </div>
   </div>
 
   {#if sortedSessions.length === 0}
@@ -574,6 +632,8 @@
           store.messages,
           store.dispatches,
         )}
+        {@const lastActivityAt = lastActivityByPeer.get(session.peer.trim()) ?? null}
+        {@const lastActivityLabel = formatLastMessageAge(lastActivityAt, nowMs)}
         {@const hostProject = [session.host, session.project].filter(Boolean).join(' · ')}
 
         <article class="vi-session-card" role="listitem">
@@ -602,6 +662,14 @@
             <code class="vi-session-peer" title={session.peer}>{session.peer}</code>
             {#if hostProject}
               <span class="vi-session-host" title={hostProject}>{hostProject}</span>
+            {/if}
+            {#if lastActivityLabel}
+              <span
+                class="vi-session-activity"
+                title={`Last communication: ${new Date(lastActivityAt ?? '').toLocaleString()}`}
+              >
+                {lastActivityLabel}
+              </span>
             {/if}
           </div>
 

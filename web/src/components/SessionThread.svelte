@@ -49,6 +49,9 @@
   let timelineEl = $state<HTMLDivElement | null>(null);
   let lastScrolledPeer = '';
   let lastTurnCount = 0;
+  let lastTailSignature = '';
+  // Track whether the user is pinned near the bottom BEFORE new messages inflate scrollHeight.
+  let pinnedToBottom = true;
 
   const meta = $derived(
     resolveSessionDisplayMeta(
@@ -80,31 +83,58 @@
     return el.scrollHeight - el.scrollTop - el.clientHeight <= 140;
   }
 
-  $effect(() => {
-    const currentPeer = peer;
-    const count = turns.length;
-    const lastTurn = count > 0 ? turns[count - 1] : null;
-    const peerChanged = currentPeer !== lastScrolledPeer;
-    const grew = count > lastTurnCount;
-    const el = timelineEl;
-    if (!el) return;
+  function handleTimelineScroll(): void {
+    if (!timelineEl) return;
+    pinnedToBottom = isNearBottom(timelineEl);
+  }
 
-    const shouldScroll =
-      peerChanged ||
-      (grew && (isNearBottom(el) || lastTurn?.kind === 'user'));
-
-    lastScrolledPeer = currentPeer;
-    lastTurnCount = count;
-
-    if (!shouldScroll) return;
-
+  function scrollTimelineToBottom(behavior: ScrollBehavior): void {
     void tick().then(() => {
       if (!timelineEl) return;
       timelineEl.scrollTo({
         top: timelineEl.scrollHeight,
-        behavior: peerChanged ? 'instant' : 'smooth',
+        behavior,
+      });
+      // Follow up one animation frame later in case audio controls / wrapping / images expand height.
+      requestAnimationFrame(() => {
+        if (!timelineEl || !pinnedToBottom) return;
+        timelineEl.scrollTo({
+          top: timelineEl.scrollHeight,
+          behavior: 'instant',
+        });
       });
     });
+  }
+
+  $effect(() => {
+    const currentPeer = peer;
+    const count = turns.length;
+    const lastTurn = count > 0 ? turns[count - 1] : null;
+    const tailSignature = lastTurn
+      ? `${lastTurn.key}:${lastTurn.kind}:${lastTurn.timestamp}:${lastTurn.kind === 'agent' ? `${lastTurn.message.status}:${lastTurn.message.reply_text ?? ''}` : lastTurn.text}`
+      : '';
+    const peerChanged = currentPeer !== lastScrolledPeer;
+    const grew = count > lastTurnCount;
+    const tailUpdated = !peerChanged && tailSignature !== lastTailSignature && tailSignature.length > 0;
+    const el = timelineEl;
+    if (!el) return;
+
+    if (peerChanged) {
+      pinnedToBottom = true;
+    }
+
+    const shouldScroll =
+      peerChanged ||
+      ((grew || tailUpdated) && (pinnedToBottom || lastTurn?.kind === 'user'));
+
+    lastScrolledPeer = currentPeer;
+    lastTurnCount = count;
+    lastTailSignature = tailSignature;
+
+    if (!shouldScroll) return;
+
+    pinnedToBottom = true;
+    scrollTimelineToBottom(peerChanged ? 'instant' : 'smooth');
   });
 
   function dayKey(iso: string): string {
@@ -289,6 +319,7 @@
   <div
     class="vi-thread-timeline"
     bind:this={timelineEl}
+    onscroll={handleTimelineScroll}
     role="log"
     aria-live="polite"
     aria-label="Session conversation history"

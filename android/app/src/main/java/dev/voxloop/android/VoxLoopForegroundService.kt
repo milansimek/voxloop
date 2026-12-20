@@ -125,6 +125,8 @@ class VoxLoopForegroundService : Service() {
     private var vadRecoveryJob: Job? = null
     private val webMicWatchdogLock = Any()
     private var webMicTimeoutJob: Job? = null
+    private val vadHeartbeatLock = Any()
+    private var vadHeartbeatJob: Job? = null
     private var vadRecoveryAttempt = 0
     private var reconnectAttempt = 0
     private val lastStreamActivityAt = AtomicLong(0L)
@@ -169,6 +171,15 @@ class VoxLoopForegroundService : Service() {
             onUtteranceCaptured = { wavBytes ->
                 val startedElapsedMs = activeRecordingStartedElapsedMs
                 activeRecordingStartedElapsedMs = 0L
+                val snap = vadRecorder.snapshotTelemetry(resetWindow = false)
+                emitDiagnosticAsync(
+                    event = "vad_utterance_emitted",
+                    fields = mapOf(
+                        "wavBytes" to wavBytes.size,
+                        "noiseFloorRms" to roundMetric(snap.noiseFloorRms),
+                        "onsetThreshold" to roundMetric(snap.onsetThreshold),
+                    ),
+                )
                 submitCapturedUtterance(
                     wavBytes = wavBytes,
                     isPtt = false,
@@ -182,6 +193,19 @@ class VoxLoopForegroundService : Service() {
                 maybeUpdateNotification()
             },
             onInterrupted = { reason ->
+                val snap = vadRecorder.snapshotTelemetry(resetWindow = false)
+                emitDiagnosticAsync(
+                    event = "vad_interrupted",
+                    fields = mapOf(
+                        "reason" to (snap.lastInterruptionDetail ?: reason),
+                        "deadFrames" to snap.deadFrames,
+                        "silenced" to snap.silenced,
+                        "evicted" to snap.evicted,
+                        "recordingState" to snap.recordingState,
+                        "framesRead" to snap.framesRead,
+                        "recentPeakRms" to roundMetric(snap.recentPeakRms),
+                    ),
+                )
                 scheduleVadRecovery(reason)
             },
             onAudioActive = {
@@ -241,8 +265,14 @@ class VoxLoopForegroundService : Service() {
             getServerUrl = { prefs.serverUrl },
             getToken = { prefs.token },
             onPlayingChanged = { playing, messageId ->
-                ourTtsPlaying.set(playing)
+                val prevPlaying = ourTtsPlaying.getAndSet(playing)
                 vadRecorder.setTtsPlaying(playing)
+                if (prevPlaying != playing) {
+                    emitDiagnosticAsync(
+                        event = "tts_gate_changed",
+                        fields = mapOf("playing" to playing),
+                    )
+                }
                 VoxLoopStateBus.update { it.copy(isPlayingTts = playing) }
                 if (playing && messageId != null) {
                     val pendingPopover = takePendingPopover(messageId)
@@ -358,7 +388,7 @@ class VoxLoopForegroundService : Service() {
         }
 
         if (!prefs.isConfigured()) {
-            promoteToForeground(includeMicrophone = false)
+            promoteToForeground(includeMicrophone = false, trigger = "unconfigured")
             VoxLoopStateBus.update {
                 it.copy(
                     serviceRunning = true,
@@ -370,7 +400,8 @@ class VoxLoopForegroundService : Service() {
                 )
             }
             cancelManualRecording()
-            stopListeningInternal()
+            stopListeningInternal("unconfigured")
+            syncVadHeartbeat()
             syncFloatingBubble()
             closeEventStream()
             maybeUpdateNotification(force = true)
@@ -382,8 +413,24 @@ class VoxLoopForegroundService : Service() {
         val wantBubble = prefs.floatingBubbleEnabled && Settings.canDrawOverlays(this)
         val wantMicFgType = hasMicPermission() &&
             (wantVad || wantBubble || manualRecordingRequested.get() || isSharedRecordingAction)
-        val micFgReady = promoteToForeground(includeMicrophone = wantMicFgType)
+        val startActionName = intent?.action ?: "null"
+        val micFgReady = promoteToForeground(
+            includeMicrophone = wantMicFgType,
+            trigger = "onStartCommand:$startActionName",
+        )
         acquireWakeLock()
+
+        emitDiagnosticAsync(
+            event = "service_start",
+            fields = mapOf(
+                "action" to startActionName,
+                "appVersion" to BuildConfig.VERSION_NAME,
+                "versionCode" to BuildConfig.VERSION_CODE,
+                "alwaysListening" to prefs.alwaysListening,
+                "hasMicPermission" to hasMicPermission(),
+                "micForegroundBlocked" to micForegroundBlocked,
+            ),
+        )
 
         VoxLoopStateBus.update {
             it.copy(
@@ -399,6 +446,7 @@ class VoxLoopForegroundService : Service() {
         }
 
         syncVadRecorder(wantVad && micFgReady)
+        syncVadHeartbeat()
         syncExternalMediaGate()
         syncFloatingBubble()
         if (!prefs.autoPlayAudio) {
@@ -455,6 +503,7 @@ class VoxLoopForegroundService : Service() {
         serviceDestroyed = true
         hasStartedForeground = false
         micForegroundBlocked = false
+        cancelVadHeartbeat()
         cancelWebMicWatchdog()
         webMicActive.set(false)
         removeAllTempBalOverlays()
@@ -466,7 +515,7 @@ class VoxLoopForegroundService : Service() {
         cancelVadRecovery(resetBackoff = true)
         val teardownFuture = submitOnAudioExecutor {
             manualRecorder.cancel()
-            stopListeningLocked()
+            stopListeningLocked("service_destroy")
         }
         if (teardownFuture != null) {
             runCatching { teardownFuture.get(AUDIO_TEARDOWN_WAIT_MS, TimeUnit.MILLISECONDS) }
@@ -533,10 +582,16 @@ class VoxLoopForegroundService : Service() {
             // Pause Always-Listening VAD temporarily so there is zero double-capture.
             if (vadRecorder.isRunning()) {
                 vadRecorder.stop()
+                emitDiagnosticAsync(
+                    event = "vad_stopped",
+                    fields = mapOf("reason" to "manual_ptt_start"),
+                )
                 updateVadSpeaking(false)
             }
 
-            val micFgReady = runCatching { promoteToForeground(includeMicrophone = true) }
+            val micFgReady = runCatching {
+                promoteToForeground(includeMicrophone = true, trigger = "startManualRecording")
+            }
                 .getOrDefault(false)
             if (!micFgReady) {
                 manualRecordingRequested.set(false)
@@ -1078,7 +1133,10 @@ class VoxLoopForegroundService : Service() {
         }.getOrDefault(false)
     }
 
-    private fun promoteToForeground(includeMicrophone: Boolean): Boolean = synchronized(foregroundPromoteLock) {
+    private fun promoteToForeground(
+        includeMicrophone: Boolean,
+        trigger: String = "unspecified",
+    ): Boolean = synchronized(foregroundPromoteLock) {
         val notification = buildLiveNotification(VoxLoopStateBus.state.value)
         val hasMicPerm = hasMicPermission()
         val action = ForegroundPromotionPolicy.decide(
@@ -1129,6 +1187,13 @@ class VoxLoopForegroundService : Service() {
                     ) {
                         Log.w(TAG, "Microphone foreground type blocked; falling back to MEDIA_PLAYBACK", err)
                         micForegroundBlocked = true
+                        emitDiagnosticAsync(
+                            event = "fg_mic_blocked",
+                            fields = mapOf(
+                                "action" to trigger,
+                                "error" to (err.message ?: err.javaClass.simpleName),
+                            ),
+                        )
                         VoxLoopStateBus.update { st ->
                             st.copy(
                                 micForegroundBlocked = true,
@@ -1218,11 +1283,19 @@ class VoxLoopForegroundService : Service() {
     ) {
         if (serviceDestroyed) return
         if (active) {
-            webMicActive.set(true)
+            val wasActive = webMicActive.getAndSet(true)
+            emitDiagnosticAsync(
+                event = "web_mic_changed",
+                fields = mapOf(
+                    "active" to true,
+                    "wasActive" to wasActive,
+                    "alwaysListening" to prefs.alwaysListening,
+                ),
+            )
             synchronized(userSpeakingLock) {
                 syncUserSpeakingGateLocked()
             }
-            stopListeningLocked()
+            stopListeningLocked("web_mic_active")
             VoxLoopStateBus.update {
                 it.copy(
                     webMicActive = true,
@@ -1234,6 +1307,14 @@ class VoxLoopForegroundService : Service() {
             maybeUpdateNotification(force = true)
         } else {
             val wasActive = webMicActive.getAndSet(false)
+            emitDiagnosticAsync(
+                event = "web_mic_changed",
+                fields = mapOf(
+                    "active" to false,
+                    "wasActive" to wasActive,
+                    "alwaysListening" to prefs.alwaysListening,
+                ),
+            )
             cancelWebMicWatchdog()
             synchronized(userSpeakingLock) {
                 syncUserSpeakingGateLocked()
@@ -1248,7 +1329,7 @@ class VoxLoopForegroundService : Service() {
                 hasMicPermission() &&
                 !micForegroundBlocked
             ) {
-                if (promoteToForeground(includeMicrophone = true)) {
+                if (promoteToForeground(includeMicrophone = true, trigger = "web_mic_resume")) {
                     syncVadRecorderLocked(wantMic = true, fromRecovery = false)
                 }
             }
@@ -1271,15 +1352,16 @@ class VoxLoopForegroundService : Service() {
             }
             if (webMicActive.get()) {
                 // VAD is intentionally paused while WebView holds getUserMedia.
-                stopListeningLocked()
+                stopListeningLocked("web_mic_active")
                 return
             }
             if (micForegroundBlocked) {
-                stopListeningLocked()
+                stopListeningLocked("mic_foreground_blocked")
                 return
             }
             if (!hasMicPermission()) {
                 prefs.alwaysListening = false
+                syncVadHeartbeat()
                 VoxLoopStateBus.update {
                     it.copy(
                         alwaysListening = false,
@@ -1288,13 +1370,15 @@ class VoxLoopForegroundService : Service() {
                         error = "Microphone permission required.",
                     )
                 }
-                stopListeningLocked()
+                stopListeningLocked("missing_mic_permission")
                 return
             }
             if (!fromRecovery) {
                 cancelVadRecovery(resetBackoff = true)
             }
-            vadRecorder.configure(prefs.silenceTimeoutMs, prefs.vadSensitivity)
+            val silenceTimeoutMs = prefs.silenceTimeoutMs
+            val sensitivity = prefs.vadSensitivity
+            vadRecorder.configure(silenceTimeoutMs, sensitivity)
             if (!vadRecorder.isRunning()) {
                 awaitVadReopenSettleLocked()
                 if (serviceDestroyed ||
@@ -1307,19 +1391,34 @@ class VoxLoopForegroundService : Service() {
                 ) {
                     return
                 }
-                if (!promoteToForeground(includeMicrophone = true)) {
-                    stopListeningLocked()
+                if (!promoteToForeground(
+                        includeMicrophone = true,
+                        trigger = if (fromRecovery) "vad_recovery" else "sync_vad",
+                    )
+                ) {
+                    stopListeningLocked("fg_promote_failed")
                     return
                 }
-                val started = vadRecorder.start(prefs.silenceTimeoutMs, prefs.vadSensitivity)
+                val started = vadRecorder.start(silenceTimeoutMs, sensitivity)
                 if (!started) {
                     if (!hasMicPermission()) {
                         prefs.alwaysListening = false
+                        syncVadHeartbeat()
                         VoxLoopStateBus.update { it.copy(alwaysListening = false) }
                     } else if (prefs.alwaysListening && !micForegroundBlocked) {
                         scheduleVadRecovery(ContinuousVadRecorder.INTERRUPTED_REASON)
                     }
                 } else {
+                    val snap = vadRecorder.snapshotTelemetry(resetWindow = false)
+                    emitDiagnosticAsync(
+                        event = "vad_started",
+                        fields = mapOf(
+                            "audioSource" to snap.audioSourceUsed,
+                            "audioSessionId" to snap.audioSessionId,
+                            "silenceTimeoutMs" to silenceTimeoutMs,
+                            "sensitivity" to sensitivity.name,
+                        ),
+                    )
                     VoxLoopStateBus.update { st ->
                         if (st.error?.startsWith("Microphone ") == true) {
                             st.copy(error = null)
@@ -1331,19 +1430,26 @@ class VoxLoopForegroundService : Service() {
                 }
             }
         } else {
-            stopListeningLocked()
+            stopListeningLocked("listening_disabled")
         }
     }
 
-    private fun stopListeningInternal() {
+    private fun stopListeningInternal(reason: String = "listening_disabled") {
         runOnAudioExecutor {
-            stopListeningLocked()
+            stopListeningLocked(reason)
         }
     }
 
-    private fun stopListeningLocked() {
+    private fun stopListeningLocked(reason: String = "listening_disabled") {
         cancelVadRecovery(resetBackoff = true)
+        val wasRunning = vadRecorder.isRunning()
         vadRecorder.stop()
+        if (wasRunning) {
+            emitDiagnosticAsync(
+                event = "vad_stopped",
+                fields = mapOf("reason" to reason),
+            )
+        }
         if (!manualRecordingRequested.get()) {
             VoxLoopStateBus.update { it.copy(vadPhase = VadPhase.IDLE, micLevel = 0f) }
         }
@@ -1397,7 +1503,7 @@ class VoxLoopForegroundService : Service() {
                         return@runOnAudioExecutor
                     }
                     Log.i(TAG, "Self-healing VAD restart (attempt=${attempt + 1}, delayMs=$delayMs)")
-                    if (promoteToForeground(includeMicrophone = true)) {
+                    if (promoteToForeground(includeMicrophone = true, trigger = "vad_recovery")) {
                         syncVadRecorderLocked(wantMic = true, fromRecovery = true)
                     }
                 }
@@ -1516,7 +1622,14 @@ class VoxLoopForegroundService : Service() {
 
                     scope.launch {
                         runCatching {
-                            apiClient.registerDevice(serverUrl, token, deviceId, prefs.deviceLabel)
+                            apiClient.registerDevice(
+                                serverUrl = serverUrl,
+                                token = token,
+                                deviceId = deviceId,
+                                label = prefs.deviceLabel,
+                                appVersion = BuildConfig.VERSION_NAME,
+                                versionCode = BuildConfig.VERSION_CODE,
+                            )
                         }
                         if (ActiveSpeakerPolicy.shouldAutoClaimOnConnect(
                                 autoPlayAudio = prefs.autoPlayAudio,
@@ -2152,14 +2265,29 @@ class VoxLoopForegroundService : Service() {
         VoxLoopStateBus.update { it.copy(transcribing = true, error = null) }
         maybeUpdateNotification(force = true)
 
+        var transcribedLen = 0
+        var speakerScore: Double? = null
         try {
             val result = apiClient.transcribeWav(serverUrl, token, wavBytes, isPtt = isPtt)
+            transcribedLen = result.text.length
+            speakerScore = result.speakerScore
             if (result.speakerRejected) {
                 if (isPtt) {
                     clearPendingRecordingAttachments()
                 }
                 val scoreStr = result.speakerScore?.let { String.format(Locale.US, " (%.2f)", it) } ?: ""
                 val rejectLabel = "Voice Lock ignored clip$scoreStr"
+                emitDiagnosticAsync(
+                    event = "vad_utterance_result",
+                    fields = mapOf(
+                        "isPtt" to isPtt,
+                        "textLen" to result.text.length,
+                        "speakerRejected" to true,
+                        "speakerScore" to result.speakerScore,
+                        "routeOutcome" to "speaker_rejected",
+                        "error" to null,
+                    ),
+                )
                 VoxLoopStateBus.update {
                     it.copy(
                         transcribing = false,
@@ -2190,6 +2318,17 @@ class VoxLoopForegroundService : Service() {
                         ).show()
                     }
                 }
+                emitDiagnosticAsync(
+                    event = "vad_utterance_result",
+                    fields = mapOf(
+                        "isPtt" to isPtt,
+                        "textLen" to 0,
+                        "speakerRejected" to false,
+                        "speakerScore" to result.speakerScore,
+                        "routeOutcome" to "empty_transcript",
+                        "error" to null,
+                    ),
+                )
                 VoxLoopStateBus.update { it.copy(transcribing = false) }
                 maybeUpdateNotification(force = true)
                 return
@@ -2282,6 +2421,17 @@ class VoxLoopForegroundService : Service() {
                 attachmentIds = attachmentIds.toList(),
                 sharedTextPrefix = sharedTextPrefix,
             )
+            emitDiagnosticAsync(
+                event = "vad_utterance_result",
+                fields = mapOf(
+                    "isPtt" to isPtt,
+                    "textLen" to transcript.length,
+                    "speakerRejected" to false,
+                    "speakerScore" to result.speakerScore,
+                    "routeOutcome" to routeLabel,
+                    "error" to null,
+                ),
+            )
             VoxLoopStateBus.update {
                 it.copy(
                     transcribing = false,
@@ -2293,6 +2443,17 @@ class VoxLoopForegroundService : Service() {
         } catch (err: Exception) {
             Log.w(TAG, "Utterance pipeline failed (isPtt=$isPtt)", err)
             val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "Voice send failed"
+            emitDiagnosticAsync(
+                event = "vad_utterance_result",
+                fields = mapOf(
+                    "isPtt" to isPtt,
+                    "textLen" to transcribedLen,
+                    "speakerRejected" to false,
+                    "speakerScore" to speakerScore,
+                    "routeOutcome" to "error",
+                    "error" to errMsg,
+                ),
+            )
             VoxLoopStateBus.update {
                 it.copy(
                     transcribing = false,
@@ -2600,6 +2761,89 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
+    private fun emitDiagnosticAsync(event: String, fields: Map<String, Any?> = emptyMap()) {
+        if (serviceDestroyed || !::prefs.isInitialized || !::apiClient.isInitialized) return
+        if (!prefs.isConfigured()) return
+        val serverUrl = prefs.serverUrl
+        val token = prefs.token
+        val deviceId = prefs.deviceId
+        scope.launch {
+            apiClient.postDiagnostics(
+                serverUrl = serverUrl,
+                token = token,
+                deviceId = deviceId,
+                event = event,
+                appVersion = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE,
+                fields = fields,
+            )
+        }
+    }
+
+    private fun syncVadHeartbeat() {
+        val shouldRun = !serviceDestroyed && prefs.alwaysListening && prefs.isConfigured()
+        synchronized(vadHeartbeatLock) {
+            if (!shouldRun) {
+                vadHeartbeatJob?.cancel()
+                vadHeartbeatJob = null
+                return
+            }
+            if (vadHeartbeatJob?.isActive == true) {
+                return
+            }
+            vadHeartbeatJob = scope.launch {
+                while (isActive && !serviceDestroyed) {
+                    delay(VAD_HEARTBEAT_INTERVAL_MS)
+                    if (!isActive || serviceDestroyed || !prefs.alwaysListening || !prefs.isConfigured()) {
+                        break
+                    }
+                    val snap = vadRecorder.snapshotTelemetry(resetWindow = true)
+                    val (isManualRec, activeTx) = synchronized(userSpeakingLock) {
+                        manualRecording to activeTranscriptions
+                    }
+                    apiClient.postDiagnostics(
+                        serverUrl = prefs.serverUrl,
+                        token = prefs.token,
+                        deviceId = prefs.deviceId,
+                        event = "vad_heartbeat",
+                        appVersion = BuildConfig.VERSION_NAME,
+                        versionCode = BuildConfig.VERSION_CODE,
+                        fields = mapOf(
+                            "isRunning" to snap.isRunning,
+                            "phase" to snap.vadPhase.name,
+                            "framesRead" to snap.framesRead,
+                            "recentPeakRms" to roundMetric(snap.recentPeakRms),
+                            "recentAvgRms" to roundMetric(snap.recentAvgRms),
+                            "noiseFloorRms" to roundMetric(snap.noiseFloorRms),
+                            "onsetThreshold" to roundMetric(snap.onsetThreshold),
+                            "ttsPlaying" to ourTtsPlaying.get(),
+                            "webMicActive" to webMicActive.get(),
+                            "micForegroundBlocked" to micForegroundBlocked,
+                            "manualRecording" to isManualRec,
+                            "activeTranscriptions" to activeTx,
+                            "silenced" to snap.silenced,
+                            "evicted" to snap.evicted,
+                            "deadFrames" to snap.deadFrames,
+                            "recordingState" to snap.recordingState,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancelVadHeartbeat() {
+        synchronized(vadHeartbeatLock) {
+            vadHeartbeatJob?.cancel()
+            vadHeartbeatJob = null
+        }
+    }
+
+    private fun roundMetric(value: Float): Double {
+        if (!value.isFinite()) return 0.0
+        return Math.round(value * 100_000.0) / 100_000.0
+    }
+
     private fun parseIsoMillis(iso: String): Long {
         if (iso.isBlank()) return System.currentTimeMillis()
         return try {
@@ -2625,6 +2869,7 @@ class VoxLoopForegroundService : Service() {
         private const val HAL_REOPEN_SETTLE_MS = 200L
         private const val WEB_MIC_RELEASE_SETTLE_MS = 250L
         private const val AUDIO_TEARDOWN_WAIT_MS = 800L
+        private const val VAD_HEARTBEAT_INTERVAL_MS = 20_000L
         private const val MAX_PENDING_POPOVER_MESSAGES = 32
         private val VAD_RECOVERY_BACKOFF_MS = longArrayOf(1_500L, 3_000L, 5_000L, 10_000L)
         private const val DEFAULT_DISPATCH_SOURCE = "voxloop"

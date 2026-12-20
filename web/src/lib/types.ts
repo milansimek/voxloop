@@ -440,12 +440,16 @@ export interface DeviceInfo {
   dnd_enabled: boolean;
   last_seen_at: string;
   online?: boolean;
+  app_version?: string | null;
+  version_code?: number | null;
 }
 
 export interface RegisterDeviceRequest {
   device_id: string;
   label: string;
   platform: string;
+  app_version?: string | null;
+  version_code?: number | null;
 }
 
 export interface ActiveSpeakerRequest {

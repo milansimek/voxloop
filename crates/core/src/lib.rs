@@ -688,6 +688,10 @@ pub struct DeviceInfo {
     pub last_seen_at: DateTime<Utc>,
     #[serde(default)]
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_code: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -695,6 +699,21 @@ pub struct RegisterDeviceRequest {
     pub device_id: String,
     pub label: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_code: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientDiagnosticRequest {
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_code: Option<u32>,
+    #[serde(default)]
+    pub fields: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

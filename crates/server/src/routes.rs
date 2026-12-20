@@ -45,8 +45,9 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 use voxloop_core::{
-    API_PREFIX, ActiveSpeakerRequest, CreateMessageRequest, CreateMessageResponse,
-    DEFAULT_PREFERRED_VOICE_PROVIDER, DEFAULT_TTS_PAUSE_PRESET, DeviceInfo, DictionaryResponse,
+    API_PREFIX, ActiveSpeakerRequest, ClientDiagnosticRequest, CreateMessageRequest,
+    CreateMessageResponse, DEFAULT_PREFERRED_VOICE_PROVIDER, DEFAULT_TTS_PAUSE_PRESET, DeviceInfo,
+    DictionaryResponse,
     DispatchConfigResponse, DispatchMatchRequest, DispatchMatchResponse, DispatchSendRequest,
     DispatchSendResponse, DispatchWaitResponse, DndRequest, FRIENDLY_AGENT_NAMES, InboundDispatch,
     KOKORO_EN_VOICES, MAX_MESSAGE_LINKS, MAX_TTS_SPEED, MIN_TTS_SPEED, MarkAllReadResponse,
@@ -69,6 +70,9 @@ const MAX_WAIT_SECS: u64 = 86_400;
 const SESSION_MAX_AGE_SECS: i64 = 86_400;
 const OFFLINE_WEB_DEVICE_TTL_SECS: i64 = 5 * 60;
 const OFFLINE_DEVICE_TTL_SECS: i64 = 4 * 3600;
+const MAX_APP_VERSION_CHARS: usize = 64;
+const MAX_DIAGNOSTIC_EVENT_CHARS: usize = 64;
+const MAX_DIAGNOSTIC_FIELDS_BYTES: usize = 4096;
 const DEFAULT_VOICE_PREVIEW_TEXT: &str = "Good morning! The staging migration finished cleanly with zero errors across forty two tables. Should I roll out version two to production right now, or wait until you review the dashboard?";
 
 const TRUSTED_DESKTOP_ORIGINS: &[&str] = &[
@@ -104,6 +108,7 @@ pub fn build_router(state: AppState) -> Router {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             HeaderName::from_static("x-filename"),
+            HeaderName::from_static("x-voxloop-client-version"),
         ]);
 
     let api = Router::new()
@@ -152,6 +157,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/devices/register", post(register_device))
         .route("/devices/active-speaker", post(claim_active_speaker))
         .route("/devices/dnd", post(set_dnd))
+        .route("/devices/{id}/diagnostics", post(post_device_diagnostics))
         .route("/push/subscribe", post(subscribe_push))
         .route("/sessions", get(list_sessions))
         .route("/sessions/register", post(register_session))
@@ -181,10 +187,31 @@ pub fn build_router(state: AppState) -> Router {
     {
         let index_path = web_dir.join("index.html");
         let serve_dir = ServeDir::new(web_dir).fallback(ServeFile::new(index_path));
-        router = router.fallback_service(serve_dir);
+        let web_router = Router::new()
+            .fallback_service(serve_dir)
+            .layer(axum::middleware::from_fn(web_static_cache_headers));
+        router = router.fallback_service(web_router);
     }
 
     router
+}
+
+async fn web_static_cache_headers(
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let mut resp = next.run(req).await;
+    if !resp.headers().contains_key(header::CACHE_CONTROL) {
+        let value = if path.starts_with("/assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache, no-store, must-revalidate"
+        };
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+    }
+    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -2945,6 +2972,16 @@ async fn list_devices(State(state): State<AppState>) -> Result<Json<Vec<DeviceIn
     Ok(Json(devices))
 }
 
+fn sanitize_short_label(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 async fn register_device(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2965,14 +3002,71 @@ async fn register_device(
     } else {
         req.platform.trim()
     };
+    let app_version = req
+        .app_version
+        .as_deref()
+        .map(|v| sanitize_short_label(v, MAX_APP_VERSION_CHARS))
+        .filter(|v| !v.is_empty());
 
-    let mut device = state
-        .store
-        .register_device(req.device_id.trim(), label, platform)?;
+    let mut device = state.store.register_device(
+        req.device_id.trim(),
+        label,
+        platform,
+        app_version.as_deref(),
+        req.version_code,
+    )?;
+    tracing::info!(
+        device_id = %device.device_id,
+        platform = %device.platform,
+        label = %device.label,
+        app_version = ?device.app_version,
+        version_code = ?device.version_code,
+        "device registered"
+    );
     state.record_device_seen(&device.device_id);
     prune_stale_devices_best_effort(&state);
     device.online = state.is_device_connected(&device.device_id);
     Ok(Json(device))
+}
+
+async fn post_device_diagnostics(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ClientDiagnosticRequest>,
+) -> Result<StatusCode, ApiError> {
+    check_sec_fetch_site(&headers)?;
+
+    let device_id = sanitize_short_label(&id, 128);
+    if device_id.is_empty() {
+        return Err(ApiError::bad_request("device_id must not be empty"));
+    }
+    let event = sanitize_short_label(&req.event, MAX_DIAGNOSTIC_EVENT_CHARS);
+    if event.is_empty() {
+        return Err(ApiError::bad_request("event must not be empty"));
+    }
+    let app_version = req
+        .app_version
+        .as_deref()
+        .map(|v| sanitize_short_label(v, MAX_APP_VERSION_CHARS))
+        .filter(|v| !v.is_empty());
+
+    let fields_json =
+        serde_json::to_string(&req.fields).unwrap_or_else(|_| "{}".to_string());
+    if fields_json.len() > MAX_DIAGNOSTIC_FIELDS_BYTES {
+        return Err(ApiError::payload_too_large(format!(
+            "diagnostic fields exceed {MAX_DIAGNOSTIC_FIELDS_BYTES} byte limit"
+        )));
+    }
+
+    tracing::info!(
+        device_id = %device_id,
+        event = %event,
+        app_version = ?app_version,
+        version_code = ?req.version_code,
+        fields = %fields_json,
+        "client diagnostics"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn claim_active_speaker(

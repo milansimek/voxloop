@@ -209,10 +209,20 @@ export async function registerDevice(
   baseUrl: string,
   req: RegisterDeviceRequest,
 ): Promise<void> {
+  const cleanedVersion = req.app_version?.trim();
+  const payload: RegisterDeviceRequest = {
+    device_id: req.device_id,
+    label: req.label,
+    platform: req.platform,
+    ...(cleanedVersion ? { app_version: cleanedVersion } : {}),
+    ...(req.version_code !== undefined && req.version_code !== null
+      ? { version_code: req.version_code }
+      : {}),
+  };
   await requestJson<unknown>(apiUrl(baseUrl, '/devices/register'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -283,10 +293,12 @@ export async function transcribeAudio(
   filename: string,
   stripFillers = false,
   verifySpeaker = false,
+  isPtt = false,
 ): Promise<TranscribeResponse> {
   const params = new URLSearchParams();
   if (stripFillers) params.set('strip_fillers', 'true');
   if (verifySpeaker) params.set('verify_speaker', 'true');
+  if (isPtt) params.set('is_ptt', 'true');
   const query = params.toString();
   const url = apiUrl(baseUrl, query ? `/transcribe?${query}` : '/transcribe');
 

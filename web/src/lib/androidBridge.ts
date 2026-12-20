@@ -40,6 +40,7 @@ export type AndroidNativeSettingKey =
 export interface VoxLoopAndroidBridgeApi {
   getDeviceId?: () => string;
   getToken?: () => string;
+  getVersion?: () => string;
   isAlwaysListening?: () => boolean;
   openExternalUrl?: (url: string) => void;
   getNativeSettings?: () => string;

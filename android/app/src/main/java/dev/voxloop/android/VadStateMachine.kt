@@ -36,7 +36,10 @@ class VadStateMachine(
     private val onsetFrames = ArrayList<ShortArray>(ONSET_CONFIRM_FRAMES + 2)
     private val utteranceFrames = ArrayList<ShortArray>(256)
 
-    private var noiseFloorRms = INITIAL_NOISE_FLOOR
+    @Volatile private var noiseFloorRms = INITIAL_NOISE_FLOOR
+    @Volatile private var lastOnsetThreshold = max(sensitivity.minRms, INITIAL_NOISE_FLOOR * sensitivity.noiseMultiplier)
+    @Volatile private var lastFrameRms = 0f
+    @Volatile private var lastPhase = VadPhase.IDLE
     private var speaking = false
     private var onsetConsecutiveActive = 0
     private var trailingSilenceMs = 0L
@@ -45,6 +48,18 @@ class VadStateMachine(
 
     @Volatile private var ttsPlaying = false
     @Volatile private var ttsEndedAtMs = 0L
+
+    val currentNoiseFloorRms: Float
+        get() = noiseFloorRms
+
+    val currentOnsetThreshold: Float
+        get() = lastOnsetThreshold
+
+    val currentLastFrameRms: Float
+        get() = lastFrameRms
+
+    val currentPhase: VadPhase
+        get() = lastPhase
 
     fun setTtsPlaying(playing: Boolean, nowMs: Long) {
         if (playing) {
@@ -67,6 +82,10 @@ class VadStateMachine(
         onsetFrames.clear()
         utteranceFrames.clear()
         noiseFloorRms = INITIAL_NOISE_FLOOR
+        val sens = sensitivity
+        lastOnsetThreshold = max(sens.minRms, INITIAL_NOISE_FLOOR * sens.noiseMultiplier)
+        lastFrameRms = 0f
+        lastPhase = VadPhase.IDLE
         speaking = false
         onsetConsecutiveActive = 0
         trailingSilenceMs = 0L
@@ -99,6 +118,8 @@ class VadStateMachine(
             if (flushed == null && (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty())) {
                 reset()
             }
+            lastFrameRms = 0f
+            lastPhase = VadPhase.ECHO_GATED
             return VadFrameResult(
                 phase = VadPhase.ECHO_GATED,
                 micLevel = 0f,
@@ -109,6 +130,8 @@ class VadStateMachine(
         val rms = computeRms(frame)
         val sens = sensitivity
         val onsetThreshold = max(sens.minRms, noiseFloorRms * sens.noiseMultiplier)
+        lastFrameRms = rms
+        lastOnsetThreshold = onsetThreshold
         val sustainThreshold = onsetThreshold * SUSTAIN_HYSTERESIS_RATIO
         val normalizedLevel = normalizeMicLevel(rms, onsetThreshold)
         val frameCopy = frame.copyOf()
@@ -133,6 +156,7 @@ class VadStateMachine(
                     onsetFrames.clear()
                     onsetConsecutiveActive = 0
                     utteranceDurationMs = utteranceFrames.size * FRAME_DURATION_MS
+                    lastPhase = VadPhase.SPEAKING
                     return VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
                 }
             } else {
@@ -147,6 +171,7 @@ class VadStateMachine(
                 pushPreRoll(frameCopy)
                 updateNoiseFloor(rms)
             }
+            lastPhase = VadPhase.LISTENING
             return VadFrameResult(phase = VadPhase.LISTENING, micLevel = normalizedLevel)
         }
 
@@ -167,6 +192,7 @@ class VadStateMachine(
         if (hitSilenceEnd || hitMaxDuration) {
             val completed = finalizeUtterance(trimTrailingSilence = hitSilenceEnd)
             reset()
+            lastPhase = VadPhase.LISTENING
             return VadFrameResult(
                 phase = VadPhase.LISTENING,
                 micLevel = normalizedLevel,
@@ -174,6 +200,7 @@ class VadStateMachine(
             )
         }
 
+        lastPhase = VadPhase.SPEAKING
         return VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
     }
 

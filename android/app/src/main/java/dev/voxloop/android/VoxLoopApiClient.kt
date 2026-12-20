@@ -51,6 +51,13 @@ class VoxLoopApiClient {
         .retryOnConnectionFailure(true)
         .build()
 
+    private val diagnosticsClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
     fun openEventStream(
         serverUrl: String,
         token: String,
@@ -72,12 +79,53 @@ class VoxLoopApiClient {
         token: String,
         deviceId: String,
         label: String,
+        appVersion: String = BuildConfig.VERSION_NAME,
+        versionCode: Int = BuildConfig.VERSION_CODE,
     ) {
         val body = JSONObject()
             .put("device_id", deviceId)
             .put("label", label)
             .put("platform", PLATFORM_ANDROID)
+            .put("app_version", appVersion)
+            .put("version_code", versionCode)
         postJson("${serverUrl.trimEnd('/')}$API_PREFIX/devices/register", token, body)
+    }
+
+    fun postDiagnostics(
+        serverUrl: String,
+        token: String,
+        deviceId: String,
+        event: String,
+        appVersion: String = BuildConfig.VERSION_NAME,
+        versionCode: Int = BuildConfig.VERSION_CODE,
+        fields: Map<String, Any?> = emptyMap(),
+    ) {
+        if (!UrlValidator.isSafeHttpUrl(serverUrl) || deviceId.isBlank() || event.isBlank()) {
+            return
+        }
+        runCatching {
+            val fieldsJson = JSONObject()
+            for ((key, value) in fields) {
+                if (value == null) continue
+                when (value) {
+                    is Boolean, is Int, is Long, is String -> fieldsJson.put(key, value)
+                    is Float -> if (value.isFinite()) fieldsJson.put(key, value.toDouble())
+                    is Double -> if (value.isFinite()) fieldsJson.put(key, value)
+                    else -> fieldsJson.put(key, value.toString())
+                }
+            }
+            val payload = JSONObject()
+                .put("event", event)
+                .put("app_version", appVersion)
+                .put("version_code", versionCode)
+                .put("fields", fieldsJson)
+            val encodedDevice = URLEncoder.encode(deviceId, "UTF-8")
+            val url = "${serverUrl.trimEnd('/')}$API_PREFIX/devices/$encodedDevice/diagnostics"
+            val req = requestBuilder(url, token)
+                .post(payload.toString().toRequestBody(MEDIA_JSON))
+                .build()
+            diagnosticsClient.newCall(req).execute().use { _ -> }
+        }
     }
 
     fun claimActiveSpeaker(
@@ -339,7 +387,12 @@ class VoxLoopApiClient {
     }
 
     private fun requestBuilder(url: String, token: String): Request.Builder {
-        val builder = Request.Builder().url(url)
+        val builder = Request.Builder()
+            .url(url)
+            .header(
+                "X-VoxLoop-Client-Version",
+                "$PLATFORM_ANDROID/${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE}",
+            )
         if (token.isNotBlank()) {
             builder.header("Authorization", "Bearer $token")
         }
@@ -365,6 +418,8 @@ class VoxLoopApiClient {
         apiClient.connectionPool.evictAll()
         sseClient.dispatcher.executorService.shutdown()
         sseClient.connectionPool.evictAll()
+        diagnosticsClient.dispatcher.executorService.shutdown()
+        diagnosticsClient.connectionPool.evictAll()
     }
 
     companion object {

@@ -1,3 +1,4 @@
+import webPkg from '../../package.json';
 import {
   ApiError,
   apiUrl,
@@ -3092,12 +3093,29 @@ export class VoxLoopStore {
     }
   }
 
+  private resolveClientAppVersion(): string | undefined {
+    if (typeof window !== 'undefined' && this.nativeAndroidRuntime) {
+      try {
+        const nativeVersion = window.VoxLoopAndroid?.getVersion?.()?.trim();
+        if (nativeVersion) return nativeVersion;
+      } catch {
+        // Ignore bridge errors
+      }
+      // Omit on native Android without getVersion() so server COALESCE keeps the APK's version.
+      return undefined;
+    }
+    const pkgVersion = typeof webPkg.version === 'string' ? webPkg.version.trim() : '';
+    return pkgVersion || undefined;
+  }
+
   private async registerSelf(): Promise<void> {
     try {
+      const appVersion = this.resolveClientAppVersion();
       await registerDevice(this.baseUrl, {
         device_id: this.deviceId,
         label: this.deviceLabel,
         platform: this.platform,
+        ...(appVersion ? { app_version: appVersion } : {}),
       });
     } catch {
       // SSE reconnect will retry on connection

@@ -1103,6 +1103,7 @@ export class PttController {
         `reply.${this.recordExt}`,
         this.hooks.getStripFillers(),
         this.hooks.getVerifySpeaker?.() ?? false,
+        true,
       );
       if (resp.speaker_rejected) {
         this.lockedCapture = null;

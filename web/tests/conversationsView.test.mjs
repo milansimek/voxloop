@@ -31,6 +31,11 @@ let sanitizeSessionOrder;
 let orderSessionOptions;
 let reorderSessionList;
 let VoxLoopStore;
+let clampDragDeltaY;
+let computeLandingDeltaY;
+let computeTargetIndexWithHysteresis;
+let computeSiblingShiftY;
+let computeEdgeScrollVelocity;
 let originalFetch;
 
 function makeOption(overrides = {}) {
@@ -105,6 +110,13 @@ describe('Conversations (Chat) View ordering, previews, and store sync', () => {
 
     const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
     VoxLoopStore = storeMod.VoxLoopStore;
+
+    const viewMod = await viteServer.ssrLoadModule('/src/components/ConversationsView.svelte');
+    clampDragDeltaY = viewMod.clampDragDeltaY;
+    computeLandingDeltaY = viewMod.computeLandingDeltaY;
+    computeTargetIndexWithHysteresis = viewMod.computeTargetIndexWithHysteresis;
+    computeSiblingShiftY = viewMod.computeSiblingShiftY;
+    computeEdgeScrollVelocity = viewMod.computeEdgeScrollVelocity;
   });
 
   after(async () => {
@@ -404,5 +416,84 @@ describe('Conversations (Chat) View ordering, previews, and store sync', () => {
     const store = new VoxLoopStore();
     assert.equal(store.viewMode, 'chat');
     assert.deepEqual(store.sessionOrder, ['gamma-agent', 'alpha-agent']);
+  });
+
+  it('computes live targetIndex with hysteresis deadzone, preventing boundary chatter while reaching both ends', () => {
+    const rects = [
+      { top: 0, height: 60, bottom: 60 },
+      { top: 60, height: 60, bottom: 120 },
+      { top: 120, height: 60, bottom: 180 },
+      { top: 180, height: 60, bottom: 240 },
+    ];
+
+    // Dragging row 0 downward: boundary 0|1 is at y=60, 15% deadzone is ±9px -> switches at > 69
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 0, 60), 0);
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 0, 68), 0);
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 0, 70), 1);
+
+    // Once at slot 1, jittering around boundary y=60 (e.g. 64 or 55) must NOT chatter back to 0
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 1, 64), 1);
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 1, 55), 1);
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 1, 52), 1);
+    // Crossing below boundary - deadzone (51) returns cleanly to 0
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 1, 50), 0);
+
+    // Fast swipe across multiple slots in a single frame jumps directly to slot 3
+    const maxDelta = clampDragDeltaY(500, rects, 0);
+    assert.equal(maxDelta, 180);
+    const maxCenter = rects[0].top + rects[0].height / 2 + maxDelta; // 210
+    assert.equal(computeTargetIndexWithHysteresis(rects, 0, 0, maxCenter), 3);
+
+    // Dragging bottom row (3) to clamped top edge reliably reaches slot 0
+    const minDelta = clampDragDeltaY(-500, rects, 3);
+    assert.equal(minDelta, -180);
+    const minCenter = rects[3].top + rects[3].height / 2 + minDelta; // 30
+    assert.equal(computeTargetIndexWithHysteresis(rects, 3, 3, minCenter), 0);
+  });
+
+  it('computes exact sibling shifts and landing settle delta with zero-jump geometry for variable-height rows', () => {
+    const rects = [
+      { top: 0, height: 50, bottom: 50 },
+      { top: 50, height: 80, bottom: 130 },
+      { top: 130, height: 60, bottom: 190 },
+    ];
+
+    // Dragging row 0 (50px) to slot 2:
+    // Siblings 1 and 2 shift up by -50px; row 0 settles by +140px (80 + 60)
+    assert.equal(computeSiblingShiftY(0, 0, 2, 50), 0);
+    assert.equal(computeSiblingShiftY(1, 0, 2, 50), -50);
+    assert.equal(computeSiblingShiftY(2, 0, 2, 50), -50);
+    assert.equal(computeLandingDeltaY(rects, 0, 2), 140);
+
+    // Dragging row 2 (60px) to slot 0:
+    // Siblings 0 and 1 shift down by +60px; row 2 settles by -130px -(50 + 80)
+    assert.equal(computeSiblingShiftY(0, 2, 0, 60), 60);
+    assert.equal(computeSiblingShiftY(1, 2, 0, 60), 60);
+    assert.equal(computeSiblingShiftY(2, 2, 0, 60), 0);
+    assert.equal(computeLandingDeltaY(rects, 2, 0), -130);
+
+    // Same slot yields 0 shift and 0 landing delta
+    assert.equal(computeLandingDeltaY(rects, 1, 1), 0);
+    assert.equal(computeSiblingShiftY(0, 1, 1, 80), 0);
+  });
+
+  it('computes smooth velocity-proportional edge auto-scroll speeds near top and bottom edges', () => {
+    // List viewport from y=100 to y=500 (height 400, edge zone 56px -> [100..156] and [444..500])
+    assert.equal(computeEdgeScrollVelocity(300, 100, 500), 0);
+    assert.equal(computeEdgeScrollVelocity(156, 100, 500), 0);
+    assert.equal(computeEdgeScrollVelocity(444, 100, 500), 0);
+
+    const topGentle = computeEdgeScrollVelocity(130, 100, 500);
+    const topFast = computeEdgeScrollVelocity(102, 100, 500);
+    assert.ok(topGentle < 0, 'expected upward scroll near top edge');
+    assert.ok(topFast < topGentle, 'expected faster upward scroll closer to top edge');
+
+    const bottomGentle = computeEdgeScrollVelocity(470, 100, 500);
+    const bottomFast = computeEdgeScrollVelocity(498, 100, 500);
+    assert.ok(bottomGentle > 0, 'expected downward scroll near bottom edge');
+    assert.ok(bottomFast > bottomGentle, 'expected faster downward scroll closer to bottom edge');
+
+    // Short list preserves a calm middle zone
+    assert.equal(computeEdgeScrollVelocity(145, 100, 190), 0);
   });
 });

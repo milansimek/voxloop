@@ -434,6 +434,10 @@ describe('PTT toggle-stop double-stop race, silent drop elimination, and VAD ech
     // Wait for async onstop (at 120ms) + transcribe + reply commit
     await waitUntil(() => fetchLog.some((c) => c.url.includes('/reply')) && ptt.phase === 'idle');
 
+    const transcribeCalls = fetchLog.filter((c) => c.url.includes('/transcribe'));
+    assert.equal(transcribeCalls.length, 1);
+    assert.match(transcribeCalls[0].url, /[?&]is_ptt=true(?:&|$)/);
+
     const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
     assert.equal(replyCalls.length, 1);
     assert.match(replyCalls[0].url, /\/messages\/msg-toggle-race\/reply$/);

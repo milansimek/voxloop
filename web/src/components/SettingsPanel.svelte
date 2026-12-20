@@ -26,6 +26,7 @@
     PLAYBACK_RATES,
     UI_ZOOM_STEP,
     type BluetoothWakeMs,
+    type DeviceInfo,
     type DictionaryEntry,
     type HandsFreeSensitivity,
     type HandsFreeSilenceMs,
@@ -969,6 +970,20 @@
   }
 
   const monitorPositionLabels = $derived(describeMonitorPositions(store.monitors));
+
+  function formatDeviceVersion(dev: DeviceInfo): string | null {
+    const raw = dev.app_version?.trim();
+    if (!raw) return null;
+    const label = raw.startsWith('v') || raw.startsWith('V') ? raw : `v${raw}`;
+    if (
+      typeof dev.version_code === 'number' &&
+      Number.isFinite(dev.version_code) &&
+      dev.version_code > 0
+    ) {
+      return `${label} (${dev.version_code})`;
+    }
+    return label;
+  }
 
   function formatMonitorTooltip(m: MonitorInfo, posLabel: string | undefined): string {
     const parts: string[] = [m.is_primary ? `${m.name} (Primary)` : m.name];
@@ -2979,6 +2994,7 @@
             {#if store.connectedDevices.length > 0}
               <div class="vi-device-list">
                 {#each store.connectedDevices as dev (dev.device_id)}
+                  {@const versionLabel = formatDeviceVersion(dev)}
                   <div class="vi-device-row">
                     <div class="vi-device-main">
                       <span class="vi-conn-dot" data-state="connected" aria-hidden="true"></span>
@@ -2986,7 +3002,9 @@
                         <strong>
                           {dev.label}{#if dev.device_id === store.deviceId}{' '}(this device){/if}
                         </strong>
-                        <span>{dev.platform} · {dev.device_id}</span>
+                        <span>
+                          {dev.platform} · {dev.device_id}{#if versionLabel}{' · '}{versionLabel}{/if}
+                        </span>
                       </div>
                     </div>
                     <div class="vi-device-actions">

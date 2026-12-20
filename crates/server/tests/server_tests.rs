@@ -19,7 +19,8 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use voxloop_core::{
-    API_PREFIX, ActiveSpeakerRequest, CreateMessageRequest, CreateMessageResponse, DeviceInfo,
+    API_PREFIX, ActiveSpeakerRequest, ClientDiagnosticRequest, CreateMessageRequest,
+    CreateMessageResponse, DeviceInfo,
     DictionaryEntry, DictionaryResponse, DispatchConfigResponse, DispatchMatchRequest,
     DispatchMatchResponse, DispatchSendRequest, DispatchSendResponse, DispatchWaitResponse,
     DndRequest, FRIENDLY_AGENT_NAMES, HarnessKind, MarkAllReadResponse, MessageLink, MessageMode,
@@ -549,6 +550,8 @@ async fn active_speaker_lease_handoff_dnd_and_sse_snapshot() {
                     device_id: id.to_string(),
                     label: label.to_string(),
                     platform: platform.to_string(),
+                    app_version: None,
+                    version_code: None,
                 })
                 .unwrap(),
             ))
@@ -9204,6 +9207,8 @@ async fn device_online_status_follows_sse_stream_and_sorts_online_first() {
                 device_id: id.to_string(),
                 label: label.to_string(),
                 platform: platform.to_string(),
+                app_version: None,
+                version_code: None,
             })
             .send()
             .await
@@ -9281,6 +9286,8 @@ async fn device_online_status_follows_sse_stream_and_sorts_online_first() {
             device_id: "web-1".to_string(),
             label: "Web Tab".to_string(),
             platform: "web".to_string(),
+            app_version: None,
+            version_code: None,
         })
         .send()
         .await
@@ -9356,6 +9363,8 @@ async fn device_auto_prune_removes_stale_offline_and_preserves_online() {
                 device_id: id.to_string(),
                 label: label.to_string(),
                 platform: platform.to_string(),
+                app_version: None,
+                version_code: None,
             })
             .send()
             .await
@@ -9430,6 +9439,8 @@ async fn device_auto_prune_removes_stale_offline_and_preserves_online() {
             device_id: "web-stale-2".to_string(),
             label: "Stale Tab 2".to_string(),
             platform: "web".to_string(),
+            app_version: None,
+            version_code: None,
         })
         .send()
         .await
@@ -9450,6 +9461,8 @@ async fn device_auto_prune_removes_stale_offline_and_preserves_online() {
             device_id: "web-fresh".to_string(),
             label: "Fresh Tab".to_string(),
             platform: "web".to_string(),
+            app_version: None,
+            version_code: None,
         })
         .send()
         .await
@@ -9924,4 +9937,128 @@ async fn dispatch_config_session_order_persists_sanitizes_and_emits_sse() {
     let after_clear: DispatchConfigResponse = serde_json::from_str(&after_clear_body).unwrap();
     assert!(after_clear.session_order.is_empty());
     assert_eq!(after_clear.default_target.as_deref(), Some("peer-a"));
+}
+
+#[tokio::test]
+async fn device_version_and_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, None, TtsProviderKind::None);
+    let state = AppState::from_config(config).unwrap().with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+
+    // 1. Native Android registers with app_version + version_code.
+    let registered: DeviceInfo = client
+        .post(format!("{base}/devices/register"))
+        .json(&RegisterDeviceRequest {
+            device_id: "android-phone-1".to_string(),
+            label: "Android Phone".to_string(),
+            platform: "android".to_string(),
+            app_version: Some("0.3.20".to_string()),
+            version_code: Some(50),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(registered.app_version.as_deref(), Some("0.3.20"));
+    assert_eq!(registered.version_code, Some(50));
+
+    // 2. WebView sharing the same device_id re-registers with version_code omitted:
+    //    existing version_code must be preserved via COALESCE.
+    let reregistered: DeviceInfo = client
+        .post(format!("{base}/devices/register"))
+        .json(&RegisterDeviceRequest {
+            device_id: "android-phone-1".to_string(),
+            label: "Android Phone".to_string(),
+            platform: "android".to_string(),
+            app_version: Some("0.3.20".to_string()),
+            version_code: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reregistered.app_version.as_deref(), Some("0.3.20"));
+    assert_eq!(reregistered.version_code, Some(50));
+
+    // 3. GET /devices returns the persisted app_version and version_code.
+    let devices: Vec<DeviceInfo> = client
+        .get(format!("{base}/devices"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dev = devices
+        .iter()
+        .find(|d| d.device_id == "android-phone-1")
+        .expect("device should be listed");
+    assert_eq!(dev.app_version.as_deref(), Some("0.3.20"));
+    assert_eq!(dev.version_code, Some(50));
+
+    // 4. POST /devices/{id}/diagnostics accepts valid payloads cleanly (204 No Content).
+    let diag_resp = client
+        .post(format!("{base}/devices/android-phone-1/diagnostics"))
+        .json(&ClientDiagnosticRequest {
+            event: "vad_heartbeat".to_string(),
+            app_version: Some("0.3.20".to_string()),
+            version_code: Some(50),
+            fields: serde_json::json!({
+                "isRunning": true,
+                "phase": "LISTENING",
+                "framesRead": 1000,
+                "recentPeakRms": 0.042
+            }),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        diag_resp.status().is_success(),
+        "expected 2xx from diagnostics endpoint, got {}",
+        diag_resp.status()
+    );
+
+    // 5. Oversized fields (> 4096 bytes) are rejected with 413 Payload Too Large.
+    let oversized_resp = client
+        .post(format!("{base}/devices/android-phone-1/diagnostics"))
+        .json(&ClientDiagnosticRequest {
+            event: "vad_heartbeat".to_string(),
+            app_version: Some("0.3.20".to_string()),
+            version_code: Some(50),
+            fields: serde_json::json!({ "blob": "x".repeat(5000) }),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 6. Cross-site browser requests are blocked by check_sec_fetch_site.
+    let csrf_resp = client
+        .post(format!("{base}/devices/android-phone-1/diagnostics"))
+        .header("sec-fetch-site", "cross-site")
+        .json(&ClientDiagnosticRequest {
+            event: "vad_heartbeat".to_string(),
+            app_version: None,
+            version_code: None,
+            fields: serde_json::json!({}),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
 }

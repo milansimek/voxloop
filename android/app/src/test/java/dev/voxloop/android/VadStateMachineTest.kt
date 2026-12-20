@@ -165,4 +165,31 @@ class VadStateMachineTest {
         assertFalse(vad.isSpeaking())
         assertNull("Second flush after reset must return null", vad.flushPendingUtterance())
     }
+
+    @Test
+    fun diagnosticGettersTrackNoiseFloorOnsetThresholdAndPhase() {
+        val vad = VadStateMachine(silenceTimeoutMs = 1_500L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        assertEquals(VadPhase.IDLE, vad.currentPhase)
+        assertTrue(vad.currentNoiseFloorRms > 0f)
+        assertTrue(vad.currentOnsetThreshold >= VadSensitivity.MEDIUM.minRms)
+
+        vad.processFrame(silenceFrame(), now)
+        assertEquals(VadPhase.LISTENING, vad.currentPhase)
+        assertEquals(0f, vad.currentLastFrameRms, 0.0001f)
+        now += VadStateMachine.FRAME_DURATION_MS
+
+        val speech = toneFrame(0.25)
+        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES) {
+            vad.processFrame(speech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertEquals(VadPhase.SPEAKING, vad.currentPhase)
+        assertTrue(vad.currentLastFrameRms > vad.currentOnsetThreshold)
+
+        vad.reset()
+        assertEquals(VadPhase.IDLE, vad.currentPhase)
+        assertEquals(0f, vad.currentLastFrameRms, 0.0001f)
+    }
 }

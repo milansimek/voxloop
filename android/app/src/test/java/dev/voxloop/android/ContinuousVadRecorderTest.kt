@@ -442,4 +442,26 @@ class ContinuousVadRecorderTest {
         assertTrue(finish.wasStoppedByCaller)
         assertFalse(guard.isRunning())
     }
+
+    @Test
+    fun telemetrySnapshotExposesSafeDefaultsBeforeStart() {
+        val recorder = ContinuousVadRecorder(
+            onStateUpdate = { _, _ -> },
+            onUtteranceCaptured = {},
+            onError = {},
+        )
+        val snap = recorder.snapshotTelemetry(resetWindow = true)
+        assertFalse(snap.isRunning)
+        assertEquals(0L, snap.framesRead)
+        assertEquals(0, snap.lastReadCode)
+        assertEquals(0f, snap.recentPeakRms, 0.0001f)
+        assertEquals(0f, snap.recentAvgRms, 0.0001f)
+        assertTrue(snap.noiseFloorRms > 0f)
+        assertTrue(snap.onsetThreshold > 0f)
+        assertEquals(0, snap.deadFrames)
+        assertFalse(snap.silenced)
+        assertFalse(snap.evicted)
+        assertEquals(VadPhase.IDLE, snap.vadPhase)
+        assertNull(snap.lastInterruptionDetail)
+    }
 }

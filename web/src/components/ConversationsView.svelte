@@ -1,3 +1,144 @@
+<script module lang="ts">
+  export interface ReorderRowRect {
+    top: number;
+    height: number;
+    bottom: number;
+  }
+
+  export const DRAG_HYSTERESIS_RATIO = 0.15;
+  export const LONG_PRESS_DELAY_MS = 280;
+  export const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
+  export const EDGE_SCROLL_ZONE_PX = 56;
+  export const EDGE_SCROLL_MAX_SPEED_PX_S = 520;
+  export const SETTLE_DURATION_MS = 150;
+
+  export function clampDragDeltaY(
+    rawDeltaY: number,
+    rects: readonly ReorderRowRect[],
+    fromIndex: number,
+  ): number {
+    if (rects.length === 0 || fromIndex < 0 || fromIndex >= rects.length) return 0;
+    const minDelta = rects[0].top - rects[fromIndex].top;
+    const maxDelta = rects[rects.length - 1].bottom - rects[fromIndex].bottom;
+    return Math.max(minDelta, Math.min(maxDelta, rawDeltaY));
+  }
+
+  export function computeLandingDeltaY(
+    rects: readonly ReorderRowRect[],
+    fromIndex: number,
+    targetIndex: number,
+  ): number {
+    if (
+      rects.length === 0 ||
+      fromIndex < 0 ||
+      fromIndex >= rects.length ||
+      targetIndex < 0 ||
+      targetIndex >= rects.length ||
+      fromIndex === targetIndex
+    ) {
+      return 0;
+    }
+    if (fromIndex < targetIndex) {
+      let sum = 0;
+      for (let i = fromIndex + 1; i <= targetIndex; i += 1) {
+        sum += rects[i].height;
+      }
+      return sum;
+    }
+    let sum = 0;
+    for (let i = targetIndex; i < fromIndex; i += 1) {
+      sum += rects[i].height;
+    }
+    return -sum;
+  }
+
+  export function computeTargetIndexWithHysteresis(
+    rects: readonly ReorderRowRect[],
+    fromIndex: number,
+    currentTargetIndex: number,
+    draggedCenterY: number,
+    hysteresisRatio: number = DRAG_HYSTERESIS_RATIO,
+  ): number {
+    const count = rects.length;
+    if (count <= 1 || fromIndex < 0 || fromIndex >= count) return fromIndex;
+
+    const draggedRect = rects[fromIndex];
+    const baseCenter = draggedRect.top + draggedRect.height / 2;
+    let target = Math.max(0, Math.min(count - 1, currentTargetIndex));
+
+    const slotCenter = (slot: number): number =>
+      baseCenter + computeLandingDeltaY(rects, fromIndex, slot);
+
+    while (target < count - 1) {
+      const cCurr = slotCenter(target);
+      const cNext = slotCenter(target + 1);
+      const step = cNext - cCurr;
+      const boundary = (cCurr + cNext) / 2;
+      const deadzone = step * hysteresisRatio;
+      if (draggedCenterY > boundary + deadzone) {
+        target += 1;
+      } else {
+        break;
+      }
+    }
+
+    while (target > 0) {
+      const cPrev = slotCenter(target - 1);
+      const cCurr = slotCenter(target);
+      const step = cCurr - cPrev;
+      const boundary = (cPrev + cCurr) / 2;
+      const deadzone = step * hysteresisRatio;
+      if (draggedCenterY < boundary - deadzone) {
+        target -= 1;
+      } else {
+        break;
+      }
+    }
+
+    return target;
+  }
+
+  export function computeSiblingShiftY(
+    index: number,
+    fromIndex: number,
+    targetIndex: number,
+    draggedHeight: number,
+  ): number {
+    if (index === fromIndex || fromIndex === targetIndex) return 0;
+    if (fromIndex < targetIndex) {
+      return index > fromIndex && index <= targetIndex ? -draggedHeight : 0;
+    }
+    return index >= targetIndex && index < fromIndex ? draggedHeight : 0;
+  }
+
+  export function computeEdgeScrollVelocity(
+    clientY: number,
+    listTop: number,
+    listBottom: number,
+    edgeZonePx: number = EDGE_SCROLL_ZONE_PX,
+    maxSpeedPxPerSec: number = EDGE_SCROLL_MAX_SPEED_PX_S,
+  ): number {
+    const listHeight = listBottom - listTop;
+    if (edgeZonePx <= 0 || maxSpeedPxPerSec <= 0 || listHeight <= 0) return 0;
+    const effectiveZone = Math.min(edgeZonePx, listHeight / 3);
+    if (effectiveZone <= 0) return 0;
+
+    const topDist = clientY - listTop;
+    if (topDist < effectiveZone) {
+      const ratio = Math.max(0, Math.min(1, (effectiveZone - topDist) / effectiveZone));
+      return -maxSpeedPxPerSec * ratio * (0.35 + 0.65 * ratio);
+    }
+
+    const bottomDist = listBottom - clientY;
+    if (bottomDist < effectiveZone) {
+      const ratio = Math.max(0, Math.min(1, (effectiveZone - bottomDist) / effectiveZone));
+      return maxSpeedPxPerSec * ratio * (0.35 + 0.65 * ratio);
+    }
+
+    return 0;
+  }
+</script>
+
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { AudioQueue } from '../lib/audio.svelte';
@@ -5,7 +146,6 @@
     buildSessionHistoryOptions,
     orderSessionOptions,
     reorderSessionList,
-    type SessionHistoryOption,
   } from '../lib/conversation';
   import type { VoxLoopStore } from '../lib/store.svelte';
   import SessionThread from './SessionThread.svelte';
@@ -31,14 +171,40 @@
   let listEl = $state<HTMLDivElement | null>(null);
 
   interface DragState {
+    phase: 'dragging' | 'settling';
     peer: string;
     pointerId: number;
     fromIndex: number;
     targetIndex: number;
-    slotMidpoints: number[];
+    startClientY: number;
+    lastClientY: number;
+    startScrollTop: number;
+    deltaY: number;
+    settleDeltaY: number;
+    draggedHeight: number;
+    rects: ReorderRowRect[];
+    snapshotPeers: string[];
+    captureEl: HTMLElement | null;
+    commitOnSettle: boolean;
+  }
+
+  interface PendingLongPress {
+    peer: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    currentY: number;
+    rowEl: HTMLElement;
+    timerId: number;
   }
 
   let dragState = $state<DragState | null>(null);
+  let pendingLongPress: PendingLongPress | null = null;
+  let settleTimerId: number | null = null;
+  let autoScrollRafId: number | null = null;
+  let autoScrollLastTs = 0;
+  let suppressClick = false;
+  let suppressClickTimerId: number | null = null;
 
   $effect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -74,22 +240,29 @@
 
   const orderedOptions = $derived(orderSessionOptions(baseOptions, store.sessionOrder));
 
-  const displayOptions = $derived.by((): SessionHistoryOption[] => {
-    if (!dragState) return orderedOptions;
-    const { fromIndex, targetIndex } = dragState;
+  // If the underlying list changes mid-drag (e.g. session arrives/leaves via SSE), abort cleanly
+  $effect(() => {
+    const currentPeers = orderedOptions.map((o) => o.peer);
+    if (!dragState) return;
+    const snap = dragState.snapshotPeers;
     if (
-      fromIndex < 0 ||
-      fromIndex >= orderedOptions.length ||
-      targetIndex < 0 ||
-      targetIndex >= orderedOptions.length ||
-      fromIndex === targetIndex
+      currentPeers.length !== snap.length ||
+      snap.some((peer, idx) => currentPeers[idx] !== peer)
     ) {
-      return orderedOptions;
+      abortDragImmediately();
     }
-    const next = [...orderedOptions];
-    const [moved] = next.splice(fromIndex, 1);
-    next.splice(targetIndex, 0, moved);
-    return next;
+  });
+
+  // Cleanup any active listeners/timers on unmount
+  $effect(() => {
+    return () => {
+      clearPendingLongPress();
+      abortDragImmediately();
+      if (suppressClickTimerId !== null) {
+        window.clearTimeout(suppressClickTimerId);
+        suppressClickTimerId = null;
+      }
+    };
   });
 
   // In split-pane mode (>= 580px), keep a session selected whenever sessions exist
@@ -105,6 +278,43 @@
         : orderedOptions[0].peer;
     store.selectChatSession(preferred);
   });
+
+  function prefersReducedMotion(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+  }
+
+  function triggerHaptic(durationMs: number): void {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(durationMs);
+      }
+    } catch {
+      // Ignore unsupported or blocked vibration calls
+    }
+  }
+
+  function armClickSuppression(): void {
+    suppressClick = true;
+    if (suppressClickTimerId !== null) {
+      window.clearTimeout(suppressClickTimerId);
+      suppressClickTimerId = null;
+    }
+  }
+
+  function releaseClickSuppressionSoon(): void {
+    if (!suppressClick) return;
+    if (suppressClickTimerId !== null) {
+      window.clearTimeout(suppressClickTimerId);
+    }
+    suppressClickTimerId = window.setTimeout(() => {
+      suppressClick = false;
+      suppressClickTimerId = null;
+    }, 120);
+  }
 
   function formatRelativeTime(iso: string | null, currentNowMs: number): string {
     if (!iso) return '';
@@ -138,91 +348,385 @@
     void store.setSessionOrder([...reorderedVisible, ...preservedOffscreen]);
   }
 
-  function handleGripPointerDown(ev: PointerEvent, peer: string): void {
-    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-    if (orderedOptions.length <= 1 || !listEl) return;
-
-    const fromIndex = orderedOptions.findIndex((o) => o.peer === peer);
-    if (fromIndex < 0) return;
-
-    ev.preventDefault();
-    ev.stopPropagation();
-
-    const listRect = listEl.getBoundingClientRect();
-    const scrollTop = listEl.scrollTop;
-    const rowNodes = Array.from(listEl.querySelectorAll<HTMLElement>('[data-conv-row]'));
-    const slotMidpoints = rowNodes.map((node) => {
-      const rect = node.getBoundingClientRect();
-      return rect.top - listRect.top + scrollTop + rect.height / 2;
-    });
-
-    if (slotMidpoints.length !== orderedOptions.length) return;
-
-    const handle = ev.currentTarget as HTMLElement | null;
+  function releasePointerCaptureSafely(el: HTMLElement | null, pointerId: number): void {
+    if (!el) return;
     try {
-      handle?.setPointerCapture(ev.pointerId);
-    } catch {
-      // Ignore if pointer capture is unsupported
-    }
-
-    dragState = {
-      peer,
-      pointerId: ev.pointerId,
-      fromIndex,
-      targetIndex: fromIndex,
-      slotMidpoints,
-    };
-  }
-
-  function handleGripPointerMove(ev: PointerEvent): void {
-    if (!dragState || ev.pointerId !== dragState.pointerId || !listEl) return;
-    ev.preventDefault();
-
-    const listRect = listEl.getBoundingClientRect();
-    const edgeThreshold = 34;
-    if (ev.clientY < listRect.top + edgeThreshold) {
-      listEl.scrollTop = Math.max(0, listEl.scrollTop - 10);
-    } else if (ev.clientY > listRect.bottom - edgeThreshold) {
-      listEl.scrollTop = Math.min(
-        listEl.scrollHeight - listEl.clientHeight,
-        listEl.scrollTop + 10,
-      );
-    }
-
-    const pointerContentY = ev.clientY - listRect.top + listEl.scrollTop;
-    let bestIndex = dragState.targetIndex;
-    let bestDist = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < dragState.slotMidpoints.length; i += 1) {
-      const dist = Math.abs(pointerContentY - dragState.slotMidpoints[i]);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIndex = i;
-      }
-    }
-
-    if (bestIndex !== dragState.targetIndex) {
-      dragState = {
-        ...dragState,
-        targetIndex: bestIndex,
-      };
-    }
-  }
-
-  function finishDrag(ev: PointerEvent, commit: boolean): void {
-    if (!dragState || ev.pointerId !== dragState.pointerId) return;
-    const { fromIndex, targetIndex } = dragState;
-    const handle = ev.currentTarget as HTMLElement | null;
-    try {
-      if (handle?.hasPointerCapture(ev.pointerId)) {
-        handle.releasePointerCapture(ev.pointerId);
+      if (el.hasPointerCapture(pointerId)) {
+        el.releasePointerCapture(pointerId);
       }
     } catch {
       // Ignore release errors
     }
+  }
+
+  function stopAutoScroll(): void {
+    if (autoScrollRafId !== null) {
+      window.cancelAnimationFrame(autoScrollRafId);
+      autoScrollRafId = null;
+    }
+    autoScrollLastTs = 0;
+  }
+
+  function detachDragWindowListeners(): void {
+    if (typeof window === 'undefined') return;
+    window.removeEventListener('pointermove', onWindowDragPointerMove);
+    window.removeEventListener('pointerup', onWindowDragPointerUp);
+    window.removeEventListener('pointercancel', onWindowDragPointerCancel);
+    window.removeEventListener('keydown', onWindowDragKeydown);
+    window.removeEventListener('touchmove', onWindowDragTouchMove);
+  }
+
+  function detachLongPressListeners(): void {
+    if (typeof window === 'undefined') return;
+    window.removeEventListener('pointermove', onLongPressPointerMove);
+    window.removeEventListener('pointerup', onLongPressPointerEnd);
+    window.removeEventListener('pointercancel', onLongPressPointerEnd);
+    listEl?.removeEventListener('scroll', onLongPressListScroll);
+  }
+
+  function clearPendingLongPress(): void {
+    if (!pendingLongPress) return;
+    window.clearTimeout(pendingLongPress.timerId);
+    pendingLongPress = null;
+    detachLongPressListeners();
+  }
+
+  function abortDragImmediately(): void {
+    if (settleTimerId !== null) {
+      window.clearTimeout(settleTimerId);
+      settleTimerId = null;
+    }
+    stopAutoScroll();
+    detachDragWindowListeners();
+    if (dragState) {
+      releasePointerCaptureSafely(dragState.captureEl, dragState.pointerId);
+      dragState = null;
+    }
+    releaseClickSuppressionSoon();
+  }
+
+  function updateDragFromClientY(clientY: number): void {
+    if (!dragState || dragState.phase !== 'dragging' || !listEl) return;
+
+    const scrollDelta = listEl.scrollTop - dragState.startScrollTop;
+    const rawDeltaY = clientY - dragState.startClientY + scrollDelta;
+    const deltaY = clampDragDeltaY(rawDeltaY, dragState.rects, dragState.fromIndex);
+    const draggedRect = dragState.rects[dragState.fromIndex];
+    const draggedCenterY = draggedRect.top + draggedRect.height / 2 + deltaY;
+    const nextTarget = computeTargetIndexWithHysteresis(
+      dragState.rects,
+      dragState.fromIndex,
+      dragState.targetIndex,
+      draggedCenterY,
+    );
+
+    if (nextTarget !== dragState.targetIndex) {
+      triggerHaptic(6);
+    }
+
+    if (
+      deltaY !== dragState.deltaY ||
+      nextTarget !== dragState.targetIndex ||
+      clientY !== dragState.lastClientY
+    ) {
+      dragState = {
+        ...dragState,
+        lastClientY: clientY,
+        deltaY,
+        targetIndex: nextTarget,
+      };
+    }
+  }
+
+  function stepAutoScroll(timestamp: number): void {
+    if (!dragState || dragState.phase !== 'dragging' || !listEl) {
+      stopAutoScroll();
+      return;
+    }
+
+    if (autoScrollLastTs === 0) {
+      autoScrollLastTs = timestamp;
+    }
+    const dtMs = Math.min(48, Math.max(4, timestamp - autoScrollLastTs));
+    autoScrollLastTs = timestamp;
+
+    const listRect = listEl.getBoundingClientRect();
+    const velocityPxPerSec = computeEdgeScrollVelocity(
+      dragState.lastClientY,
+      listRect.top,
+      listRect.bottom,
+    );
+
+    if (velocityPxPerSec !== 0) {
+      const maxScroll = Math.max(0, listEl.scrollHeight - listEl.clientHeight);
+      if (maxScroll > 0) {
+        const nextScrollTop = Math.max(
+          0,
+          Math.min(maxScroll, listEl.scrollTop + (velocityPxPerSec * dtMs) / 1000),
+        );
+        if (nextScrollTop !== listEl.scrollTop) {
+          listEl.scrollTop = nextScrollTop;
+          updateDragFromClientY(dragState.lastClientY);
+        }
+      }
+    }
+
+    autoScrollRafId = window.requestAnimationFrame(stepAutoScroll);
+  }
+
+  function startDragSession(
+    peer: string,
+    pointerId: number,
+    clientY: number,
+    captureEl: HTMLElement | null,
+  ): boolean {
+    if (dragState || orderedOptions.length <= 1 || !listEl) return false;
+    const fromIndex = orderedOptions.findIndex((o) => o.peer === peer);
+    if (fromIndex < 0) return false;
+
+    const listRect = listEl.getBoundingClientRect();
+    const startScrollTop = listEl.scrollTop;
+    const rowNodes = Array.from(listEl.querySelectorAll<HTMLElement>('[data-conv-row]'));
+    if (rowNodes.length !== orderedOptions.length) return false;
+
+    const rects: ReorderRowRect[] = rowNodes.map((node) => {
+      const r = node.getBoundingClientRect();
+      const top = r.top - listRect.top + startScrollTop;
+      return {
+        top,
+        height: r.height,
+        bottom: top + r.height,
+      };
+    });
+
+    try {
+      captureEl?.setPointerCapture(pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported or pointer already ended
+    }
+
+    armClickSuppression();
+    triggerHaptic(12);
+
+    dragState = {
+      phase: 'dragging',
+      peer,
+      pointerId,
+      fromIndex,
+      targetIndex: fromIndex,
+      startClientY: clientY,
+      lastClientY: clientY,
+      startScrollTop,
+      deltaY: 0,
+      settleDeltaY: 0,
+      draggedHeight: rects[fromIndex].height,
+      rects,
+      snapshotPeers: orderedOptions.map((o) => o.peer),
+      captureEl,
+      commitOnSettle: false,
+    };
+
+    window.addEventListener('pointermove', onWindowDragPointerMove);
+    window.addEventListener('pointerup', onWindowDragPointerUp);
+    window.addEventListener('pointercancel', onWindowDragPointerCancel);
+    window.addEventListener('keydown', onWindowDragKeydown);
+    window.addEventListener('touchmove', onWindowDragTouchMove, { passive: false });
+
+    autoScrollLastTs = 0;
+    autoScrollRafId = window.requestAnimationFrame(stepAutoScroll);
+    return true;
+  }
+
+  function finalizeSettle(): void {
+    if (settleTimerId !== null) {
+      window.clearTimeout(settleTimerId);
+      settleTimerId = null;
+    }
+    const finished = dragState;
+    if (!finished) return;
+    const { fromIndex, targetIndex, commitOnSettle } = finished;
+    // Clear dragState and commit new order in the same synchronous tick (zero snap/jump)
     dragState = null;
-    if (commit && targetIndex !== fromIndex) {
+    if (commitOnSettle && targetIndex !== fromIndex) {
       commitReorder(fromIndex, targetIndex);
     }
+  }
+
+  function endDrag(commit: boolean): void {
+    if (!dragState || dragState.phase !== 'dragging') return;
+    stopAutoScroll();
+    detachDragWindowListeners();
+    releasePointerCaptureSafely(dragState.captureEl, dragState.pointerId);
+    releaseClickSuppressionSoon();
+
+    const finalTarget = commit ? dragState.targetIndex : dragState.fromIndex;
+    const settleDeltaY = commit
+      ? computeLandingDeltaY(dragState.rects, dragState.fromIndex, finalTarget)
+      : 0;
+
+    if (prefersReducedMotion()) {
+      const fromIndex = dragState.fromIndex;
+      dragState = null;
+      if (commit && finalTarget !== fromIndex) {
+        commitReorder(fromIndex, finalTarget);
+      }
+      return;
+    }
+
+    dragState = {
+      ...dragState,
+      phase: 'settling',
+      targetIndex: finalTarget,
+      settleDeltaY,
+      captureEl: null,
+      commitOnSettle: commit,
+    };
+
+    settleTimerId = window.setTimeout(() => {
+      finalizeSettle();
+    }, SETTLE_DURATION_MS);
+  }
+
+  function onWindowDragPointerMove(ev: PointerEvent): void {
+    if (!dragState || dragState.phase !== 'dragging' || ev.pointerId !== dragState.pointerId) {
+      return;
+    }
+    ev.preventDefault();
+    updateDragFromClientY(ev.clientY);
+  }
+
+  function onWindowDragPointerUp(ev: PointerEvent): void {
+    if (!dragState || dragState.phase !== 'dragging' || ev.pointerId !== dragState.pointerId) {
+      return;
+    }
+    endDrag(true);
+  }
+
+  function onWindowDragPointerCancel(ev: PointerEvent): void {
+    if (!dragState || dragState.phase !== 'dragging' || ev.pointerId !== dragState.pointerId) {
+      return;
+    }
+    endDrag(false);
+  }
+
+  function onWindowDragKeydown(ev: KeyboardEvent): void {
+    if (!dragState || dragState.phase !== 'dragging') return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      endDrag(false);
+    }
+  }
+
+  function onWindowDragTouchMove(ev: TouchEvent): void {
+    if (dragState?.phase === 'dragging') {
+      ev.preventDefault();
+    }
+  }
+
+  function handleGripPointerDown(ev: PointerEvent, peer: string): void {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (orderedOptions.length <= 1 || !listEl || dragState) return;
+    clearPendingLongPress();
+    ev.preventDefault();
+    ev.stopPropagation();
+    const handle = ev.currentTarget as HTMLElement | null;
+    startDragSession(peer, ev.pointerId, ev.clientY, handle);
+  }
+
+  function onLongPressPointerMove(ev: PointerEvent): void {
+    if (!pendingLongPress || ev.pointerId !== pendingLongPress.pointerId) return;
+    pendingLongPress.currentY = ev.clientY;
+    const dist = Math.hypot(
+      ev.clientX - pendingLongPress.startX,
+      ev.clientY - pendingLongPress.startY,
+    );
+    if (dist > LONG_PRESS_MOVE_TOLERANCE_PX) {
+      clearPendingLongPress();
+    }
+  }
+
+  function onLongPressPointerEnd(ev: PointerEvent): void {
+    if (!pendingLongPress || ev.pointerId !== pendingLongPress.pointerId) return;
+    clearPendingLongPress();
+  }
+
+  function onLongPressListScroll(): void {
+    clearPendingLongPress();
+  }
+
+  function handleRowPointerDown(ev: PointerEvent, peer: string): void {
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+    if (orderedOptions.length <= 1 || !listEl || dragState) return;
+
+    const targetEl = ev.target as HTMLElement | null;
+    if (targetEl?.closest('.vi-conv-grip, .vi-conv-move-btn')) {
+      return;
+    }
+
+    clearPendingLongPress();
+    const rowEl = ev.currentTarget as HTMLElement;
+    const pointerId = ev.pointerId;
+
+    const timerId = window.setTimeout(() => {
+      const pending = pendingLongPress;
+      if (!pending || pending.pointerId !== pointerId) return;
+      pendingLongPress = null;
+      detachLongPressListeners();
+      startDragSession(pending.peer, pending.pointerId, pending.currentY, pending.rowEl);
+    }, LONG_PRESS_DELAY_MS);
+
+    pendingLongPress = {
+      peer,
+      pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      currentY: ev.clientY,
+      rowEl,
+      timerId,
+    };
+
+    window.addEventListener('pointermove', onLongPressPointerMove);
+    window.addEventListener('pointerup', onLongPressPointerEnd);
+    window.addEventListener('pointercancel', onLongPressPointerEnd);
+    listEl.addEventListener('scroll', onLongPressListScroll, { passive: true });
+  }
+
+  function handleRowClick(ev: MouseEvent, peer: string): void {
+    if (suppressClick || dragState) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      suppressClick = false;
+      if (suppressClickTimerId !== null) {
+        window.clearTimeout(suppressClickTimerId);
+        suppressClickTimerId = null;
+      }
+      return;
+    }
+    store.selectChatSession(peer);
+  }
+
+  function handleListContextMenu(ev: MouseEvent): void {
+    if (dragState || pendingLongPress) {
+      ev.preventDefault();
+    }
+  }
+
+  function getRowStyle(idx: number): string | undefined {
+    if (!dragState) return undefined;
+    if (idx === dragState.fromIndex) {
+      if (dragState.phase === 'settling') {
+        return `transform: translate3d(0, ${dragState.settleDeltaY}px, 0) scale(1);`;
+      }
+      return `transform: translate3d(0, ${dragState.deltaY}px, 0) scale(1.018);`;
+    }
+    const shift = computeSiblingShiftY(
+      idx,
+      dragState.fromIndex,
+      dragState.targetIndex,
+      dragState.draggedHeight,
+    );
+    return `transform: translate3d(0, ${shift}px, 0);`;
   }
 
   function handleRowKeydown(ev: KeyboardEvent, peer: string): void {
@@ -284,8 +788,14 @@
         </button>
       </header>
 
-      <div class="vi-conv-list" bind:this={listEl} role="list" aria-label="Fixed-order agent sessions">
-        {#if displayOptions.length === 0}
+      <div
+        class="vi-conv-list"
+        bind:this={listEl}
+        role="list"
+        aria-label="Fixed-order agent sessions"
+        oncontextmenu={handleListContextMenu}
+      >
+        {#if orderedOptions.length === 0}
           <div class="vi-conv-sidebar-empty">
             <p>No active sessions yet.</p>
             <button
@@ -298,9 +808,11 @@
             </button>
           </div>
         {:else}
-          {#each displayOptions as opt, idx (opt.peer)}
+          {#each orderedOptions as opt, idx (opt.peer)}
             {@const isSelected = store.activeThreadPeer === opt.peer}
-            {@const isDragged = dragState?.peer === opt.peer}
+            {@const isDragOwner = dragState?.fromIndex === idx}
+            {@const isActivelyDragging = isDragOwner && dragState?.phase === 'dragging'}
+            {@const isSettling = isDragOwner && dragState?.phase === 'settling'}
             {@const relTime = formatRelativeTime(opt.lastActivityAt, nowMs)}
             {@const previewText =
               opt.lastPreview ?? (opt.listening ? 'Listening' : 'No messages yet')}
@@ -309,18 +821,18 @@
               role="listitem"
               data-conv-row
               data-selected={isSelected ? 'true' : 'false'}
-              data-dragging={isDragged ? 'true' : 'false'}
+              data-dragging={isActivelyDragging ? 'true' : 'false'}
+              data-settling={isSettling ? 'true' : 'false'}
+              style={getRowStyle(idx)}
+              onpointerdown={(ev) => handleRowPointerDown(ev, opt.peer)}
             >
               <button
                 type="button"
                 class="vi-conv-grip"
                 disabled={orderedOptions.length <= 1}
                 aria-label={`Drag to reorder ${opt.label}`}
-                title="Drag to reorder (or Alt+↑/↓)"
+                title="Drag to reorder (or hold row / Alt+↑↓)"
                 onpointerdown={(ev) => handleGripPointerDown(ev, opt.peer)}
-                onpointermove={handleGripPointerMove}
-                onpointerup={(ev) => finishDrag(ev, true)}
-                onpointercancel={(ev) => finishDrag(ev, false)}
                 onkeydown={(ev) => handleRowKeydown(ev, opt.peer)}
               >
                 <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
@@ -337,7 +849,7 @@
                 type="button"
                 class="vi-conv-row-btn"
                 aria-current={isSelected ? 'true' : undefined}
-                onclick={() => store.selectChatSession(opt.peer)}
+                onclick={(ev) => handleRowClick(ev, opt.peer)}
                 onkeydown={(ev) => handleRowKeydown(ev, opt.peer)}
               >
                 <span class="vi-conv-row-top">

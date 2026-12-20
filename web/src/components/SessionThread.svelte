@@ -206,14 +206,6 @@
     if (index === 0) return true;
     return dayKey(list[index].timestamp) !== dayKey(list[index - 1].timestamp);
   }
-
-  function handleProgressSeek(ev: MouseEvent, msg: VoiceMessage): void {
-    if (!msg.audio_url) return;
-    const btn = ev.currentTarget as HTMLElement;
-    const rect = btn.getBoundingClientRect();
-    const fraction = rect.width > 0 ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0;
-    audio.seek(msg, fraction);
-  }
 </script>
 
 {#snippet attachmentGallery(items: AttachmentRef[], label: string)}
@@ -449,6 +441,8 @@
               {#if hasSideRail}
                 <div class="vi-chat-side">
                   {#if hasAudio}
+                    {@const ringCirc = 2 * Math.PI * 16}
+                    {@const ringOffset = ringCirc * (1 - Math.max(0, Math.min(1, progress)))}
                     <div class="vi-chat-audio" data-playing={isPlaying ? 'true' : undefined}>
                       <button
                         type="button"
@@ -458,6 +452,19 @@
                         aria-label={isPlaying ? 'Pause voice message' : 'Play voice message'}
                         onclick={() => audio.togglePlay(msg)}
                       >
+                        {#if isBodyActive && progress > 0}
+                          <svg class="vi-chat-play-ring" viewBox="0 0 36 36" aria-hidden="true">
+                            <circle class="vi-chat-play-ring-track" cx="18" cy="18" r="16" />
+                            <circle
+                              class="vi-chat-play-ring-fill"
+                              cx="18"
+                              cy="18"
+                              r="16"
+                              stroke-dasharray={ringCirc}
+                              stroke-dashoffset={ringOffset}
+                            />
+                          </svg>
+                        {/if}
                         {#if isPlaying}
                           <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
                             <rect x="6" y="5" width="4.5" height="14" rx="1" />
@@ -470,22 +477,9 @@
                         {/if}
                       </button>
 
-                      <button
-                        type="button"
-                        class="vi-chat-progress-track"
-                        disabled={!msg.audio_url}
-                        aria-label="Seek voice message"
-                        onclick={(ev) => handleProgressSeek(ev, msg)}
-                      >
-                        <span
-                          class="vi-chat-progress-fill"
-                          style="width: {Math.round(progress * 100)}%"
-                        ></span>
-                      </button>
-
                       <span class="vi-chat-duration">
                         {#if isBodyActive && audio.duration > 0}
-                          {formatTime(audio.currentTime)} / {formatTime(audio.duration)}
+                          {formatTime(audio.currentTime)}/{formatTime(audio.duration)}
                         {:else if totalDurationSec > 0}
                           {formatTime(totalDurationSec)}
                         {:else}

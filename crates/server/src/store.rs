@@ -421,20 +421,37 @@ impl Store {
         device_id: &str,
         label: &str,
         platform: &str,
+        app_version: Option<&str>,
+        version_code: Option<u32>,
     ) -> Result<DeviceInfo, StoreError> {
         let now = Utc::now();
+        let cleaned_version = app_version.map(str::trim).filter(|s| !s.is_empty());
+        let version_code_i64 = version_code.map(i64::from);
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO devices (device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at)
-             VALUES (?1, ?2, ?3, 0, 0, ?4)
+            "INSERT INTO devices (
+                device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at,
+                app_version, version_code
+             )
+             VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, ?6)
              ON CONFLICT(device_id) DO UPDATE SET
                 label = excluded.label,
                 platform = excluded.platform,
-                last_seen_at = excluded.last_seen_at",
-            params![device_id, label, platform, now.to_rfc3339()],
+                last_seen_at = excluded.last_seen_at,
+                app_version = COALESCE(excluded.app_version, devices.app_version),
+                version_code = COALESCE(excluded.version_code, devices.version_code)",
+            params![
+                device_id,
+                label,
+                platform,
+                now.to_rfc3339(),
+                cleaned_version,
+                version_code_i64,
+            ],
         )?;
         let device = conn.query_row(
-            "SELECT device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at
+            "SELECT device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at,
+                    app_version, version_code
              FROM devices WHERE device_id = ?1",
             params![device_id],
             row_to_device,
@@ -502,7 +519,8 @@ impl Store {
             params![device_id, i64::from(enabled), now],
         )?;
         let device = conn.query_row(
-            "SELECT device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at
+            "SELECT device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at,
+                    app_version, version_code
              FROM devices WHERE device_id = ?1",
             params![device_id],
             row_to_device,
@@ -513,7 +531,8 @@ impl Store {
     pub fn list_devices(&self) -> Result<Vec<DeviceInfo>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at
+            "SELECT device_id, label, platform, is_active_speaker, dnd_enabled, last_seen_at,
+                    app_version, version_code
              FROM devices
              ORDER BY is_active_speaker DESC, last_seen_at DESC",
         )?;
@@ -1369,7 +1388,9 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             platform TEXT NOT NULL,
             is_active_speaker INTEGER NOT NULL DEFAULT 0,
             dnd_enabled INTEGER NOT NULL DEFAULT 0,
-            last_seen_at TEXT NOT NULL
+            last_seen_at TEXT NOT NULL,
+            app_version TEXT,
+            version_code INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS audio_cache (
@@ -1465,6 +1486,8 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         "ALTER TABLE messages ADD COLUMN reply_attachments_json TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE sessions ADD COLUMN nickname TEXT",
         "ALTER TABLE attachments ADD COLUMN filename TEXT",
+        "ALTER TABLE devices ADD COLUMN app_version TEXT",
+        "ALTER TABLE devices ADD COLUMN version_code INTEGER",
     ] {
         if let Err(err) = conn.execute(ddl, []) {
             let msg = err.to_string().to_ascii_lowercase();
@@ -1581,6 +1604,9 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceInfo,
     let is_active_speaker: i64 = row.get(3)?;
     let dnd_enabled: i64 = row.get(4)?;
     let last_seen_str: String = row.get(5)?;
+    let app_version: Option<String> = row.get(6)?;
+    let version_code_i64: Option<i64> = row.get(7)?;
+    let version_code = version_code_i64.and_then(|v| u32::try_from(v).ok());
 
     let parsed = parse_rfc3339(&last_seen_str).map(|last_seen_at| DeviceInfo {
         device_id,
@@ -1590,6 +1616,8 @@ fn row_to_device(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<DeviceInfo,
         dnd_enabled: dnd_enabled != 0,
         last_seen_at,
         online: false,
+        app_version,
+        version_code,
     });
 
     Ok(parsed)
@@ -1733,19 +1761,23 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
 
-        store.register_device("web-stale", "Old Tab", "web").unwrap();
-        store.register_device("web-fresh", "Recent Tab", "web").unwrap();
         store
-            .register_device("web-online-old", "Pinned Tab", "web")
+            .register_device("web-stale", "Old Tab", "web", None, None)
             .unwrap();
         store
-            .register_device("desktop-stale", "Old Laptop", "linux")
+            .register_device("web-fresh", "Recent Tab", "web", None, None)
             .unwrap();
         store
-            .register_device("desktop-recent", "Workstation", "linux")
+            .register_device("web-online-old", "Pinned Tab", "web", None, None)
             .unwrap();
         store
-            .register_device("phone-online-old", "Phone", "android")
+            .register_device("desktop-stale", "Old Laptop", "linux", None, None)
+            .unwrap();
+        store
+            .register_device("desktop-recent", "Workstation", "linux", None, None)
+            .unwrap();
+        store
+            .register_device("phone-online-old", "Phone", "android", None, None)
             .unwrap();
 
         // Mix fractional / Z / +00:00 RFC3339 formats to verify parsed timestamp comparisons.

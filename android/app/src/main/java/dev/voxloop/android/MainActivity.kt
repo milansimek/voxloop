@@ -389,8 +389,20 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            if (VoxLoopStateBus.state.value.manualRecording) {
+            val currentState = VoxLoopStateBus.state.value
+            if (currentState.manualRecording) {
                 VoxLoopForegroundService.stopManualRecordingAndSend(this)
+                return@setOnClickListener
+            }
+
+            if (currentState.micForegroundBlocked && prefs.alwaysListening) {
+                if (!hasMicPermission()) {
+                    pendingEnableListeningAfterMicGrant = true
+                    requestMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    return@setOnClickListener
+                }
+                webMicActiveRequested.set(false)
+                VoxLoopForegroundService.setListening(this, true)
                 return@setOnClickListener
             }
 
@@ -402,6 +414,7 @@ class MainActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 requestNotificationsIfNeeded()
+                webMicActiveRequested.set(false)
                 prefs.alwaysListening = true
                 prefs.backgroundServiceEnabled = true
                 VoxLoopForegroundService.setListening(this, true)
@@ -1223,7 +1236,7 @@ class MainActivity : AppCompatActivity() {
         fun setWebMicActive(active: Boolean) {
             if (active) {
                 webMicActiveRequested.set(true)
-                VoxLoopForegroundService.pauseVadImmediatelyIfRunning()
+                VoxLoopForegroundService.setWebMicActiveImmediateIfRunning(true)
             } else {
                 webMicActiveRequested.set(false)
             }
@@ -1232,7 +1245,9 @@ class MainActivity : AppCompatActivity() {
                     !isDestroyed &&
                     lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                 if (active && canHoldMic) {
-                    VoxLoopForegroundService.setWebMicActive(this@MainActivity, true)
+                    if (!VoxLoopStateBus.state.value.webMicActive) {
+                        VoxLoopForegroundService.setWebMicActive(this@MainActivity, true)
+                    }
                 } else {
                     webMicActiveRequested.set(false)
                     VoxLoopForegroundService.setWebMicActive(this@MainActivity, false)

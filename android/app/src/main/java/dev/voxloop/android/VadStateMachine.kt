@@ -63,6 +63,7 @@ class VadStateMachine(
         preRollFrames.clear()
         onsetFrames.clear()
         utteranceFrames.clear()
+        noiseFloorRms = INITIAL_NOISE_FLOOR
         speaking = false
         onsetConsecutiveActive = 0
         trailingSilenceMs = 0L

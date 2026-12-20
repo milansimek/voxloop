@@ -48,10 +48,39 @@ import java.time.Instant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.max
 import kotlin.math.min
+
+enum class ForegroundPromotionAction {
+    UPDATE_NOTIFICATION_ONLY,
+    START_WITH_MICROPHONE,
+    START_MEDIA_PLAYBACK_ONLY,
+}
+
+object ForegroundPromotionPolicy {
+    fun decide(
+        sdkInt: Int,
+        includeMicrophone: Boolean,
+        hasMicPermission: Boolean,
+        hasStartedForeground: Boolean,
+        alreadyHasMicrophoneType: Boolean,
+    ): ForegroundPromotionAction {
+        val wantsMic = includeMicrophone && hasMicPermission
+        if (wantsMic && sdkInt >= Build.VERSION_CODES.Q && hasStartedForeground && alreadyHasMicrophoneType) {
+            return ForegroundPromotionAction.UPDATE_NOTIFICATION_ONLY
+        }
+        return if (wantsMic) {
+            ForegroundPromotionAction.START_WITH_MICROPHONE
+        } else {
+            ForegroundPromotionAction.START_MEDIA_PLAYBACK_ONLY
+        }
+    }
+}
 
 class VoxLoopForegroundService : Service() {
 
@@ -65,15 +94,19 @@ class VoxLoopForegroundService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val pttControlExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "voxloop-ptt-ctrl")
+    private val audioControlExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "voxloop-audio-ctrl").apply { isDaemon = true }
     }
+    private val foregroundPromoteLock = Any()
+    @Volatile private var hasStartedForeground = false
+    @Volatile private var micForegroundBlocked = false
+    private var earliestVadReopenAtMs = 0L
     private val manualRecordingRequested = AtomicBoolean(false)
     private val webMicActive = AtomicBoolean(false)
     private val ourTtsPlaying = AtomicBoolean(false)
     private var floatingBubble: FloatingPttBubble? = null
     private val tempBalOverlayViews = mutableListOf<View>()
-    private var serviceDestroyed = false
+    @Volatile private var serviceDestroyed = false
 
     private val openUrlDeduper = RecentUrlDeduper()
     private val waitingMessages = ConcurrentHashMap<String, TrackedWaitingMessage>()
@@ -90,6 +123,7 @@ class VoxLoopForegroundService : Service() {
     private var stickyExpiryJob: Job? = null
     private val vadRecoveryLock = Any()
     private var vadRecoveryJob: Job? = null
+    private val webMicWatchdogLock = Any()
     private var webMicTimeoutJob: Job? = null
     private var vadRecoveryAttempt = 0
     private var reconnectAttempt = 0
@@ -174,7 +208,7 @@ class VoxLoopForegroundService : Service() {
             onMaxDurationReached = { pcm ->
                 if (manualRecordingRequested.compareAndSet(true, false)) {
                     val startedAtMs = activeRecordingStartedWallMs
-                    runOnPttExecutor {
+                    runOnAudioExecutor {
                         finishManualCaptureLocked(
                             pcm = pcm,
                             sendIfLongEnough = true,
@@ -191,9 +225,10 @@ class VoxLoopForegroundService : Service() {
                 clearPendingRecordingAttachments()
                 updateManualRecording(false)
                 VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f, error = errMsg) }
-                runOnPttExecutor {
-                    if (prefs.alwaysListening && hasMicPermission()) {
-                        syncVadRecorder(true)
+                runOnAudioExecutor {
+                    scheduleVadReopenSettleLocked(HAL_REOPEN_SETTLE_MS)
+                    if (prefs.alwaysListening && hasMicPermission() && !webMicActive.get() && !micForegroundBlocked) {
+                        syncVadRecorderLocked(wantMic = true, fromRecovery = false)
                     }
                 }
                 maybeUpdateNotification(force = true)
@@ -253,6 +288,9 @@ class VoxLoopForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_START -> {
+                micForegroundBlocked = false
+            }
             ACTION_TOGGLE_LISTEN -> {
                 val next = !prefs.alwaysListening
                 if (next && !hasMicPermission()) {
@@ -261,6 +299,10 @@ class VoxLoopForegroundService : Service() {
                     }
                 } else {
                     prefs.alwaysListening = next
+                    if (next) {
+                        micForegroundBlocked = false
+                        updateWebMicActiveState(active = false, resumeVadIfNeeded = false)
+                    }
                 }
             }
             ACTION_SET_LISTENING -> {
@@ -271,11 +313,18 @@ class VoxLoopForegroundService : Service() {
                     }
                 } else {
                     prefs.alwaysListening = enabled
+                    if (enabled) {
+                        micForegroundBlocked = false
+                        updateWebMicActiveState(active = false, resumeVadIfNeeded = false)
+                    }
                 }
             }
             ACTION_SET_FLOATING_BUBBLE -> {
                 val enabled = intent.getBooleanExtra(EXTRA_ENABLED, true)
                 prefs.floatingBubbleEnabled = enabled
+                if (enabled) {
+                    micForegroundBlocked = false
+                }
             }
             ACTION_TOGGLE_FLOATING_BUBBLE -> {
                 val next = !prefs.floatingBubbleEnabled
@@ -290,17 +339,21 @@ class VoxLoopForegroundService : Service() {
                     }
                 } else {
                     prefs.floatingBubbleEnabled = next
+                    if (next) {
+                        micForegroundBlocked = false
+                    }
                 }
             }
             ACTION_RECONFIGURE -> {
                 // Reload prefs below and reconnect if server URL or token changed.
+                micForegroundBlocked = false
                 lastKnownActiveSpeakerId = ""
                 notifyAutoAckTracker.clear()
                 clearStickyTarget()
             }
             ACTION_SET_WEB_MIC_ACTIVE -> {
                 val active = intent.getBooleanExtra(EXTRA_WEB_MIC_ACTIVE, false)
-                updateWebMicActiveState(active)
+                updateWebMicActiveState(active = active, resumeVadIfNeeded = false)
             }
         }
 
@@ -311,6 +364,7 @@ class VoxLoopForegroundService : Service() {
                     serviceRunning = true,
                     connected = false,
                     alwaysListening = false,
+                    micForegroundBlocked = false,
                     floatingBubbleVisible = false,
                     error = "Configure VoxLoop Server URL in Settings.",
                 )
@@ -328,19 +382,23 @@ class VoxLoopForegroundService : Service() {
         val wantBubble = prefs.floatingBubbleEnabled && Settings.canDrawOverlays(this)
         val wantMicFgType = hasMicPermission() &&
             (wantVad || wantBubble || manualRecordingRequested.get() || isSharedRecordingAction)
-        promoteToForeground(includeMicrophone = wantMicFgType)
+        val micFgReady = promoteToForeground(includeMicrophone = wantMicFgType)
         acquireWakeLock()
 
         VoxLoopStateBus.update {
             it.copy(
                 serviceRunning = true,
                 alwaysListening = wantVad,
-                webMicActive = webMicActive.get(),
-                error = null,
+                micForegroundBlocked = micForegroundBlocked,
+                error = if (micForegroundBlocked) {
+                    VoxLoopServiceState.MIC_FOREGROUND_BLOCKED_ERROR
+                } else {
+                    null
+                },
             )
         }
 
-        syncVadRecorder(wantVad)
+        syncVadRecorder(wantVad && micFgReady)
         syncExternalMediaGate()
         syncFloatingBubble()
         if (!prefs.autoPlayAudio) {
@@ -395,8 +453,9 @@ class VoxLoopForegroundService : Service() {
             activeInstance = null
         }
         serviceDestroyed = true
-        webMicTimeoutJob?.cancel()
-        webMicTimeoutJob = null
+        hasStartedForeground = false
+        micForegroundBlocked = false
+        cancelWebMicWatchdog()
         webMicActive.set(false)
         removeAllTempBalOverlays()
         clearPendingPopovers()
@@ -404,11 +463,18 @@ class VoxLoopForegroundService : Service() {
         hideFloatingBubbleImmediate()
         manualRecordingRequested.set(false)
         clearPendingRecordingAttachments()
-        manualRecorder.cancel()
-        pttControlExecutor.shutdownNow()
-        closeEventStream()
         cancelVadRecovery(resetBackoff = true)
-        stopListeningInternal()
+        val teardownFuture = submitOnAudioExecutor {
+            manualRecorder.cancel()
+            stopListeningLocked()
+        }
+        if (teardownFuture != null) {
+            runCatching { teardownFuture.get(AUDIO_TEARDOWN_WAIT_MS, TimeUnit.MILLISECONDS) }
+        }
+        runCatching { manualRecorder.cancel() }
+        runCatching { vadRecorder.stop() }
+        audioControlExecutor.shutdownNow()
+        closeEventStream()
         clearStickyTarget()
         if (::externalMediaDetector.isInitialized) {
             externalMediaDetector.stop()
@@ -461,8 +527,8 @@ class VoxLoopForegroundService : Service() {
         }
         maybeUpdateNotification(force = true)
 
-        runOnPttExecutor {
-            if (!manualRecordingRequested.get()) return@runOnPttExecutor
+        runOnAudioExecutor {
+            if (serviceDestroyed || !manualRecordingRequested.get()) return@runOnAudioExecutor
 
             // Pause Always-Listening VAD temporarily so there is zero double-capture.
             if (vadRecorder.isRunning()) {
@@ -470,7 +536,18 @@ class VoxLoopForegroundService : Service() {
                 updateVadSpeaking(false)
             }
 
-            runCatching { promoteToForeground(includeMicrophone = true) }
+            val micFgReady = runCatching { promoteToForeground(includeMicrophone = true) }
+                .getOrDefault(false)
+            if (!micFgReady) {
+                manualRecordingRequested.set(false)
+                activeRecordingStartedWallMs = 0L
+                recordingSessionToken.incrementAndGet()
+                clearPendingRecordingAttachments()
+                updateManualRecording(false)
+                VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
+                maybeUpdateNotification(force = true)
+                return@runOnAudioExecutor
+            }
 
             val started = manualRecorder.start()
             if (!started) {
@@ -480,8 +557,9 @@ class VoxLoopForegroundService : Service() {
                 clearPendingRecordingAttachments()
                 updateManualRecording(false)
                 VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
-                if (prefs.alwaysListening && hasMicPermission()) {
-                    syncVadRecorder(true)
+                scheduleVadReopenSettleLocked(HAL_REOPEN_SETTLE_MS)
+                if (prefs.alwaysListening && hasMicPermission() && !webMicActive.get() && !micForegroundBlocked) {
+                    syncVadRecorderLocked(wantMic = true, fromRecovery = false)
                 }
                 maybeUpdateNotification(force = true)
             }
@@ -497,7 +575,7 @@ class VoxLoopForegroundService : Service() {
         // Update UI state immediately on release while the 220ms post-release tail captures.
         VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
         maybeUpdateNotification(force = true)
-        runOnPttExecutor {
+        runOnAudioExecutor {
             val pcm = manualRecorder.stopAndCollectPcm(ManualPttRecorder.DEFAULT_RELEASE_TAIL_MS)
             finishManualCaptureLocked(
                 pcm = pcm,
@@ -517,7 +595,7 @@ class VoxLoopForegroundService : Service() {
         updateManualRecording(false)
         VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
         maybeUpdateNotification(force = true)
-        runOnPttExecutor {
+        runOnAudioExecutor {
             manualRecorder.cancel()
             finishManualCaptureLocked(
                 pcm = ShortArray(0),
@@ -553,13 +631,20 @@ class VoxLoopForegroundService : Service() {
             clearPendingRecordingAttachments()
         }
 
+        scheduleVadReopenSettleLocked(HAL_REOPEN_SETTLE_MS)
+
         if (!manualRecordingRequested.get()) {
             activeRecordingStartedWallMs = 0L
             updateManualRecording(false)
             VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
 
-            if (prefs.alwaysListening && hasMicPermission()) {
-                syncVadRecorder(true)
+            if (!serviceDestroyed &&
+                prefs.alwaysListening &&
+                hasMicPermission() &&
+                !webMicActive.get() &&
+                !micForegroundBlocked
+            ) {
+                syncVadRecorderLocked(wantMic = true, fromRecovery = false)
             }
             maybeUpdateNotification(force = true)
         }
@@ -871,9 +956,40 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
-    private fun runOnPttExecutor(task: () -> Unit) {
-        if (pttControlExecutor.isShutdown) return
-        runCatching { pttControlExecutor.execute(task) }
+    private fun runOnAudioExecutor(task: () -> Unit) {
+        if (audioControlExecutor.isShutdown) return
+        runCatching { audioControlExecutor.execute(task) }
+    }
+
+    private fun submitOnAudioExecutor(task: () -> Unit): Future<*>? {
+        if (audioControlExecutor.isShutdown) return null
+        return runCatching { audioControlExecutor.submit(task) }.getOrNull()
+    }
+
+    private fun scheduleVadReopenSettleLocked(delayMs: Long) {
+        if (delayMs <= 0L) return
+        val targetAtMs = SystemClock.elapsedRealtime() + delayMs
+        earliestVadReopenAtMs = max(earliestVadReopenAtMs, targetAtMs)
+    }
+
+    private fun awaitVadReopenSettleLocked() {
+        val remainingMs = earliestVadReopenAtMs - SystemClock.elapsedRealtime()
+        if (remainingMs <= 0L) return
+        val deadlineMs = earliestVadReopenAtMs
+        while (!serviceDestroyed &&
+            !manualRecordingRequested.get() &&
+            !webMicActive.get() &&
+            prefs.alwaysListening &&
+            !micForegroundBlocked
+        ) {
+            val leftMs = deadlineMs - SystemClock.elapsedRealtime()
+            if (leftMs <= 0L) break
+            try {
+                Thread.sleep(leftMs.coerceAtMost(25L))
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
     }
 
     private fun syncExternalMediaGate() {
@@ -940,84 +1056,193 @@ class VoxLoopForegroundService : Service() {
         VoxLoopStateBus.update { it.copy(floatingBubbleVisible = false) }
     }
 
-    private fun promoteToForeground(includeMicrophone: Boolean) {
+    private fun hasMicrophoneForegroundType(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return runCatching {
+            (foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+        }.getOrDefault(false)
+    }
+
+    private fun promoteToForeground(includeMicrophone: Boolean): Boolean = synchronized(foregroundPromoteLock) {
         val notification = buildLiveNotification(VoxLoopStateBus.state.value)
-        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (includeMicrophone && hasMicPermission()) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+        val hasMicPerm = hasMicPermission()
+        val action = ForegroundPromotionPolicy.decide(
+            sdkInt = Build.VERSION.SDK_INT,
+            includeMicrophone = includeMicrophone,
+            hasMicPermission = hasMicPerm,
+            hasStartedForeground = hasStartedForeground,
+            alreadyHasMicrophoneType = hasMicrophoneForegroundType(),
+        )
+
+        when (action) {
+            ForegroundPromotionAction.UPDATE_NOTIFICATION_ONLY -> {
+                if (micForegroundBlocked) {
+                    micForegroundBlocked = false
+                    VoxLoopStateBus.update { st ->
+                        st.copy(
+                            micForegroundBlocked = false,
+                            error = if (st.error == VoxLoopServiceState.MIC_FOREGROUND_BLOCKED_ERROR) null else st.error,
+                        )
+                    }
+                }
+                notificationManager.notify(LIVE_NOTIFICATION_ID, notification)
+                true
+            }
+            ForegroundPromotionAction.START_WITH_MICROPHONE -> {
+                val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    0
+                }
+                try {
+                    ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, notification, fgType)
+                    hasStartedForeground = true
+                    if (micForegroundBlocked) {
+                        micForegroundBlocked = false
+                        VoxLoopStateBus.update { st ->
+                            st.copy(
+                                micForegroundBlocked = false,
+                                error = if (st.error == VoxLoopServiceState.MIC_FOREGROUND_BLOCKED_ERROR) null else st.error,
+                            )
+                        }
+                    }
+                    true
+                } catch (err: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        (fgType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
+                    ) {
+                        Log.w(TAG, "Microphone foreground type blocked; falling back to MEDIA_PLAYBACK", err)
+                        micForegroundBlocked = true
+                        VoxLoopStateBus.update { st ->
+                            st.copy(
+                                micForegroundBlocked = true,
+                                vadPhase = VadPhase.IDLE,
+                                micLevel = 0f,
+                                error = VoxLoopServiceState.MIC_FOREGROUND_BLOCKED_ERROR,
+                            )
+                        }
+                        val blockedNotification = buildLiveNotification(VoxLoopStateBus.state.value)
+                        ServiceCompat.startForeground(
+                            this,
+                            LIVE_NOTIFICATION_ID,
+                            blockedNotification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                        )
+                        hasStartedForeground = true
+                        false
+                    } else {
+                        throw err
+                    }
+                }
+            }
+            ForegroundPromotionAction.START_MEDIA_PLAYBACK_ONLY -> {
+                val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            }
-        } else {
-            0
-        }
-
-        try {
-            ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, notification, fgType)
-        } catch (err: SecurityException) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                (fgType and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
-            ) {
-                Log.w(TAG, "Falling back to MEDIA_PLAYBACK foreground type", err)
-                ServiceCompat.startForeground(
-                    this,
-                    LIVE_NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-                )
-            } else {
-                throw err
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, LIVE_NOTIFICATION_ID, notification, fgType)
+                hasStartedForeground = true
+                if (micForegroundBlocked) {
+                    micForegroundBlocked = false
+                    VoxLoopStateBus.update { st ->
+                        st.copy(
+                            micForegroundBlocked = false,
+                            error = if (st.error == VoxLoopServiceState.MIC_FOREGROUND_BLOCKED_ERROR) null else st.error,
+                        )
+                    }
+                }
+                !includeMicrophone
             }
         }
     }
 
-    private fun pauseVadForWebMicImmediate() {
-        webMicActive.set(true)
-        cancelVadRecovery(resetBackoff = true)
-        if (vadRecorder.isRunning()) {
-            vadRecorder.stop()
-            updateVadSpeaking(false)
-        }
-        VoxLoopStateBus.update {
-            it.copy(
-                webMicActive = true,
-                vadPhase = if (manualRecordingRequested.get()) it.vadPhase else VadPhase.IDLE,
-                micLevel = if (manualRecordingRequested.get()) it.micLevel else 0f,
-            )
-        }
-    }
-
-    private fun updateWebMicActiveState(active: Boolean) {
-        if (active) {
-            webMicActive.set(true)
-            stopListeningInternal()
-            VoxLoopStateBus.update { it.copy(webMicActive = true) }
+    private fun armWebMicWatchdog() {
+        synchronized(webMicWatchdogLock) {
             webMicTimeoutJob?.cancel()
             webMicTimeoutJob = scope.launch {
                 delay(WEB_MIC_AUTO_RELEASE_MS)
-                if (isActive && webMicActive.compareAndSet(true, false)) {
+                if (isActive && webMicActive.get()) {
                     Log.w(
                         TAG,
                         "WebView mic active timed out after ${WEB_MIC_AUTO_RELEASE_MS}ms; auto-releasing",
                     )
-                    VoxLoopStateBus.update { it.copy(webMicActive = false) }
-                    if (prefs.isConfigured() && prefs.alwaysListening && hasMicPermission()) {
-                        runCatching { promoteToForeground(includeMicrophone = true) }
-                        syncVadRecorder(wantMic = true, fromRecovery = false)
-                    }
-                    maybeUpdateNotification(force = true)
+                    updateWebMicActiveState(active = false, resumeVadIfNeeded = true)
                 }
             }
-        } else {
+        }
+    }
+
+    private fun cancelWebMicWatchdog() {
+        synchronized(webMicWatchdogLock) {
             webMicTimeoutJob?.cancel()
             webMicTimeoutJob = null
-            webMicActive.set(false)
+        }
+    }
+
+    private fun updateWebMicActiveState(
+        active: Boolean,
+        awaitCompletionMs: Long = 0L,
+        resumeVadIfNeeded: Boolean = false,
+    ) {
+        val future = submitOnAudioExecutor {
+            updateWebMicActiveStateLocked(active = active, resumeVadIfNeeded = resumeVadIfNeeded)
+        }
+        if (awaitCompletionMs > 0L && future != null) {
+            runCatching { future.get(awaitCompletionMs, TimeUnit.MILLISECONDS) }
+                .onFailure { err ->
+                    Log.w(TAG, "Timed out awaiting web mic transition (active=$active)", err)
+                }
+        }
+    }
+
+    private fun updateWebMicActiveStateLocked(
+        active: Boolean,
+        resumeVadIfNeeded: Boolean,
+    ) {
+        if (serviceDestroyed) return
+        if (active) {
+            webMicActive.set(true)
+            stopListeningLocked()
+            VoxLoopStateBus.update {
+                it.copy(
+                    webMicActive = true,
+                    vadPhase = if (manualRecordingRequested.get()) it.vadPhase else VadPhase.IDLE,
+                    micLevel = if (manualRecordingRequested.get()) it.micLevel else 0f,
+                )
+            }
+            armWebMicWatchdog()
+            maybeUpdateNotification(force = true)
+        } else {
+            val wasActive = webMicActive.getAndSet(false)
+            cancelWebMicWatchdog()
             VoxLoopStateBus.update { it.copy(webMicActive = false) }
+            if (wasActive) {
+                scheduleVadReopenSettleLocked(WEB_MIC_RELEASE_SETTLE_MS)
+            }
+            if (resumeVadIfNeeded &&
+                prefs.isConfigured() &&
+                prefs.alwaysListening &&
+                hasMicPermission() &&
+                !micForegroundBlocked
+            ) {
+                if (promoteToForeground(includeMicrophone = true)) {
+                    syncVadRecorderLocked(wantMic = true, fromRecovery = false)
+                }
+            }
+            maybeUpdateNotification(force = true)
         }
     }
 
     private fun syncVadRecorder(wantMic: Boolean, fromRecovery: Boolean = false) {
+        runOnAudioExecutor {
+            syncVadRecorderLocked(wantMic = wantMic, fromRecovery = fromRecovery)
+        }
+    }
+
+    private fun syncVadRecorderLocked(wantMic: Boolean, fromRecovery: Boolean = false) {
+        if (serviceDestroyed) return
         if (wantMic) {
             if (manualRecordingRequested.get()) {
                 // VAD will resume automatically as soon as manual PTT capture finishes.
@@ -1025,7 +1250,11 @@ class VoxLoopForegroundService : Service() {
             }
             if (webMicActive.get()) {
                 // VAD is intentionally paused while WebView holds getUserMedia.
-                stopListeningInternal()
+                stopListeningLocked()
+                return
+            }
+            if (micForegroundBlocked) {
+                stopListeningLocked()
                 return
             }
             if (!hasMicPermission()) {
@@ -1038,7 +1267,7 @@ class VoxLoopForegroundService : Service() {
                         error = "Microphone permission required.",
                     )
                 }
-                stopListeningInternal()
+                stopListeningLocked()
                 return
             }
             if (!fromRecovery) {
@@ -1046,12 +1275,27 @@ class VoxLoopForegroundService : Service() {
             }
             vadRecorder.configure(prefs.silenceTimeoutMs, prefs.vadSensitivity)
             if (!vadRecorder.isRunning()) {
+                awaitVadReopenSettleLocked()
+                if (serviceDestroyed ||
+                    manualRecordingRequested.get() ||
+                    webMicActive.get() ||
+                    micForegroundBlocked ||
+                    !prefs.alwaysListening ||
+                    !hasMicPermission() ||
+                    vadRecorder.isRunning()
+                ) {
+                    return
+                }
+                if (!promoteToForeground(includeMicrophone = true)) {
+                    stopListeningLocked()
+                    return
+                }
                 val started = vadRecorder.start(prefs.silenceTimeoutMs, prefs.vadSensitivity)
                 if (!started) {
                     if (!hasMicPermission()) {
                         prefs.alwaysListening = false
                         VoxLoopStateBus.update { it.copy(alwaysListening = false) }
-                    } else if (prefs.alwaysListening) {
+                    } else if (prefs.alwaysListening && !micForegroundBlocked) {
                         scheduleVadRecovery(ContinuousVadRecorder.INTERRUPTED_REASON)
                     }
                 } else {
@@ -1066,11 +1310,17 @@ class VoxLoopForegroundService : Service() {
                 }
             }
         } else {
-            stopListeningInternal()
+            stopListeningLocked()
         }
     }
 
     private fun stopListeningInternal() {
+        runOnAudioExecutor {
+            stopListeningLocked()
+        }
+    }
+
+    private fun stopListeningLocked() {
         cancelVadRecovery(resetBackoff = true)
         vadRecorder.stop()
         if (!manualRecordingRequested.get()) {
@@ -1092,10 +1342,12 @@ class VoxLoopForegroundService : Service() {
     private fun scheduleVadRecovery(reason: String) {
         activeRecordingStartedWallMs = 0L
         updateVadSpeaking(false)
-        if (!prefs.alwaysListening ||
+        if (serviceDestroyed ||
+            !prefs.alwaysListening ||
             !hasMicPermission() ||
             manualRecordingRequested.get() ||
-            webMicActive.get()
+            webMicActive.get() ||
+            micForegroundBlocked
         ) {
             cancelVadRecovery(resetBackoff = true)
             maybeUpdateNotification(force = true)
@@ -1111,18 +1363,23 @@ class VoxLoopForegroundService : Service() {
             vadRecoveryJob?.cancel()
             vadRecoveryJob = scope.launch {
                 delay(delayMs)
-                if (!isActive ||
-                    !prefs.alwaysListening ||
-                    !hasMicPermission() ||
-                    manualRecordingRequested.get() ||
-                    webMicActive.get() ||
-                    vadRecorder.isRunning()
-                ) {
-                    return@launch
+                if (!isActive || serviceDestroyed) return@launch
+                runOnAudioExecutor {
+                    if (serviceDestroyed ||
+                        !prefs.alwaysListening ||
+                        !hasMicPermission() ||
+                        manualRecordingRequested.get() ||
+                        webMicActive.get() ||
+                        micForegroundBlocked ||
+                        vadRecorder.isRunning()
+                    ) {
+                        return@runOnAudioExecutor
+                    }
+                    Log.i(TAG, "Self-healing VAD restart (attempt=${attempt + 1}, delayMs=$delayMs)")
+                    if (promoteToForeground(includeMicrophone = true)) {
+                        syncVadRecorderLocked(wantMic = true, fromRecovery = true)
+                    }
                 }
-                Log.i(TAG, "Self-healing VAD restart (attempt=${attempt + 1}, delayMs=$delayMs)")
-                runCatching { promoteToForeground(includeMicrophone = true) }
-                syncVadRecorder(wantMic = true, fromRecovery = true)
             }
         }
     }
@@ -2288,7 +2545,11 @@ class VoxLoopForegroundService : Service() {
         private const val BAL_OVERLAY_LAUNCH_DELAY_MS = 40L
         private const val BAL_OVERLAY_CLEANUP_DELAY_MS = 500L
         private const val ATTACHMENT_UPLOAD_WAIT_MS = 45_000L
-        private const val WEB_MIC_AUTO_RELEASE_MS = 5 * 60 * 1000L
+        private const val WEB_MIC_AUTO_RELEASE_MS = 90_000L
+        private const val WEB_MIC_SYNC_AWAIT_MS = 400L
+        private const val HAL_REOPEN_SETTLE_MS = 200L
+        private const val WEB_MIC_RELEASE_SETTLE_MS = 250L
+        private const val AUDIO_TEARDOWN_WAIT_MS = 800L
         private const val MAX_PENDING_POPOVER_MESSAGES = 32
         private val VAD_RECOVERY_BACKOFF_MS = longArrayOf(1_500L, 3_000L, 5_000L, 10_000L)
         private const val DEFAULT_DISPATCH_SOURCE = "voxloop"
@@ -2310,8 +2571,12 @@ class VoxLoopForegroundService : Service() {
         const val EXTRA_SHARED_MIME = "extra_shared_mime"
         const val EXTRA_SHARED_TEXT_PREFIX = "extra_shared_text_prefix"
 
-        fun pauseVadImmediatelyIfRunning() {
-            activeInstance?.pauseVadForWebMicImmediate()
+        fun setWebMicActiveImmediateIfRunning(active: Boolean) {
+            activeInstance?.updateWebMicActiveState(
+                active = active,
+                awaitCompletionMs = if (active) WEB_MIC_SYNC_AWAIT_MS else 0L,
+                resumeVadIfNeeded = !active,
+            )
         }
 
         fun setWebMicActive(context: Context, active: Boolean) {

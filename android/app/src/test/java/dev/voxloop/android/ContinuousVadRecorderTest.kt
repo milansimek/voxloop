@@ -179,80 +179,103 @@ class ContinuousVadRecorderTest {
     }
 
     @Test
-    fun digitalSilenceDetectorTriggersAfter200ConsecutiveLiteralZeroFrames() {
-        val detector = DigitalSilenceDetector()
+    fun deadMicDetectorTriggersAfter250ConsecutiveLiteralZeroFrames() {
+        val detector = DeadMicDetector()
         val zeroFrame = silenceFrame()
 
-        repeat(DigitalSilenceDetector.DEFAULT_THRESHOLD_FRAMES - 1) { idx ->
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) { idx ->
             assertFalse("Must not trigger on zero frame ${idx + 1}", detector.recordFrame(zeroFrame))
         }
         assertTrue(
-            "Expected detector to trigger on 200th consecutive literal-zero frame",
+            "Expected detector to trigger on 250th consecutive literal-zero frame",
             detector.recordFrame(zeroFrame),
         )
     }
 
     @Test
-    fun digitalSilenceDetectorResetsImmediatelyOnAnyNonZeroSample() {
-        val detector = DigitalSilenceDetector()
+    fun deadMicDetectorCatchesNearZeroDitherWithinTwoLsb() {
+        val detector = DeadMicDetector()
+        val ditherPattern = shortArrayOf(-2, -1, 0, 1, 2)
+        val ditherFrame = ShortArray(VadStateMachine.FRAME_SAMPLES) { idx ->
+            ditherPattern[idx % ditherPattern.size]
+        }
+
+        // Verify RMS is in the ~1e-5..5e-5 DSP dither range
+        val rms = VadStateMachine.computeRms(ditherFrame)
+        assertTrue("Expected near-zero dither RMS, got $rms", rms > 0f && rms < 0.0001f)
+
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) { idx ->
+            assertFalse("Must not trigger on dither frame ${idx + 1}", detector.recordFrame(ditherFrame))
+        }
+        assertTrue(
+            "Expected detector to trigger on 250th consecutive ±1..2 LSB dither frame",
+            detector.recordFrame(ditherFrame),
+        )
+    }
+
+    @Test
+    fun deadMicDetectorIgnoresRealAudioAboveTwoLsbAndResetsCount() {
+        val detector = DeadMicDetector()
+        val ditherFrame = ShortArray(VadStateMachine.FRAME_SAMPLES) { idx ->
+            if (idx % 2 == 0) 2 else -2
+        }
+
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) {
+            assertFalse(detector.recordFrame(ditherFrame))
+        }
+
+        val plusThreeFrame = ShortArray(VadStateMachine.FRAME_SAMPLES).apply { this[size - 1] = 3 }
+        assertFalse(detector.recordFrame(plusThreeFrame))
+        assertEquals(0, detector.consecutiveDead)
+
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) {
+            assertFalse(detector.recordFrame(ditherFrame))
+        }
+
+        val minusThreeFrame = ShortArray(VadStateMachine.FRAME_SAMPLES).apply { this[0] = -3 }
+        assertFalse(detector.recordFrame(minusThreeFrame))
+        assertEquals(0, detector.consecutiveDead)
+
+        // Real speech also resets immediately.
+        assertFalse(detector.recordFrame(speechFrame(0.15)))
+        assertEquals(0, detector.consecutiveDead)
+
+        // Requires a full 250 consecutive dead frames again after reset.
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) {
+            assertFalse(detector.recordFrame(ditherFrame))
+        }
+        assertTrue(detector.recordFrame(ditherFrame))
+    }
+
+    @Test
+    fun deadMicDetectorPausesAndResetsDuringTtsPlayback() {
+        val detector = DeadMicDetector()
         val zeroFrame = silenceFrame()
 
-        repeat(199) {
-            assertFalse(detector.recordFrame(zeroFrame))
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) {
+            assertFalse(detector.recordFrame(zeroFrame, isTtsPlaying = false))
         }
 
-        val plusOneFrame = ShortArray(VadStateMachine.FRAME_SAMPLES).apply { this[size - 1] = 1 }
-        assertFalse(detector.recordFrame(plusOneFrame))
-        assertEquals(0, detector.consecutiveZeros)
-
-        repeat(199) {
-            assertFalse(detector.recordFrame(zeroFrame))
+        // TTS playback starts: counter resets and never triggers while TTS is active.
+        repeat(50) {
+            assertFalse(detector.recordFrame(zeroFrame, isTtsPlaying = true))
+            assertEquals(0, detector.consecutiveDead)
         }
 
-        val minusOneFrame = ShortArray(VadStateMachine.FRAME_SAMPLES).apply { this[0] = -1 }
-        assertFalse(detector.recordFrame(minusOneFrame))
-        assertEquals(0, detector.consecutiveZeros)
-
-        // Must require a full 200 consecutive zero frames again after reset.
-        repeat(199) {
-            assertFalse(detector.recordFrame(zeroFrame))
+        // After TTS ends, requires a fresh full run of 250 dead frames.
+        repeat(DeadMicDetector.DEFAULT_THRESHOLD_FRAMES - 1) {
+            assertFalse(detector.recordFrame(zeroFrame, isTtsPlaying = false))
         }
-        assertTrue(detector.recordFrame(zeroFrame))
+        assertTrue(detector.recordFrame(zeroFrame, isTtsPlaying = false))
     }
 
     @Test
-    fun zeroReadWatchdogTriggersAfterConsecutiveZeroReadsAndResetsOnPositiveRead() {
-        val watchdog = ZeroReadWatchdog()
+    fun captureStallWatchdogTriggersAtStallTimeoutOrNonRecordingState() {
+        val watchdog = CaptureStallWatchdog(stallTimeoutMs = 2_500L)
 
-        repeat(ZeroReadWatchdog.DEFAULT_MAX_CONSECUTIVE_ZERO_READS - 1) { idx ->
-            assertFalse(
-                "Must not trigger on zero read ${idx + 1}",
-                watchdog.recordRead(samplesRead = 0, isRecordingState = true),
-            )
-        }
-        assertEquals(ZeroReadWatchdog.DEFAULT_MAX_CONSECUTIVE_ZERO_READS - 1, watchdog.consecutiveZeros)
-
-        // Positive read resets consecutive counter.
-        assertFalse(watchdog.recordRead(samplesRead = VadStateMachine.FRAME_SAMPLES, isRecordingState = true))
-        assertEquals(0, watchdog.consecutiveZeros)
-
-        // Full run of consecutive zero reads triggers stall recovery.
-        repeat(ZeroReadWatchdog.DEFAULT_MAX_CONSECUTIVE_ZERO_READS - 1) {
-            assertFalse(watchdog.recordRead(samplesRead = 0, isRecordingState = true))
-        }
-        assertTrue(watchdog.recordRead(samplesRead = 0, isRecordingState = true))
-    }
-
-    @Test
-    fun zeroReadWatchdogTriggersImmediatelyWhenRecorderLeavesRecordingState() {
-        val watchdog = ZeroReadWatchdog()
-        assertTrue(watchdog.recordRead(samplesRead = 0, isRecordingState = false))
-        assertTrue(
-            watchdog.recordRead(
-                samplesRead = VadStateMachine.FRAME_SAMPLES,
-                isRecordingState = false,
-            ),
-        )
+        assertFalse(watchdog.isStalled(frameStartMs = 1_000L, nowMs = 3_499L, isRecordingState = true))
+        assertTrue(watchdog.isStalled(frameStartMs = 1_000L, nowMs = 3_500L, isRecordingState = true))
+        assertTrue(watchdog.isStalled(frameStartMs = 1_000L, nowMs = 1_010L, isRecordingState = false))
     }
 
     @Test
@@ -283,6 +306,94 @@ class ContinuousVadRecorderTest {
         assertFalse(monitor.isCurrentlySilenced())
         assertTrue(monitor.shouldTriggerRecovery(nowMs = 1_320L, isTtsPlaying = false))
         assertFalse(monitor.shouldTriggerRecovery(nowMs = 1_340L, isTtsPlaying = false))
+    }
+
+    @Test
+    fun clientSilenceMonitorDetectsTrackEvictionOnlyAfterSessionWasSeen() {
+        val monitor = ClientSilenceMonitor(silenceThresholdMs = 1_500L)
+
+        // Unrelated callback before our session ever appeared must NOT falsely mark evicted.
+        monitor.onSessionPresenceUpdated(sessionPresent = false, silenced = false, nowMs = 1_000L)
+        assertFalse(monitor.isEvicted())
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 1_010L, isTtsPlaying = false))
+
+        // Session appears unsilenced.
+        monitor.onSessionPresenceUpdated(sessionPresent = true, silenced = false, nowMs = 1_100L)
+        assertFalse(monitor.isEvicted())
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 1_110L, isTtsPlaying = false))
+
+        // Session vanishes from activeRecordingConfigurations -> evicted immediately.
+        monitor.onSessionPresenceUpdated(sessionPresent = false, silenced = false, nowMs = 1_200L)
+        assertTrue(monitor.isEvicted())
+        assertTrue(monitor.shouldTriggerRecovery(nowMs = 1_205L, isTtsPlaying = false))
+
+        // Explicit markEvicted also triggers recovery cleanly after reset.
+        monitor.reset()
+        assertFalse(monitor.isEvicted())
+        monitor.markEvicted()
+        assertTrue(monitor.isEvicted())
+        assertTrue(monitor.shouldTriggerRecovery(nowMs = 2_000L, isTtsPlaying = true))
+    }
+
+    @Test
+    fun foregroundPromotionPolicySkipsStartForegroundWhenMicrophoneTypeAlreadyHeld() {
+        assertEquals(
+            ForegroundPromotionAction.UPDATE_NOTIFICATION_ONLY,
+            ForegroundPromotionPolicy.decide(
+                sdkInt = 35,
+                includeMicrophone = true,
+                hasMicPermission = true,
+                hasStartedForeground = true,
+                alreadyHasMicrophoneType = true,
+            ),
+        )
+
+        // First foreground start must still call startForeground with microphone type.
+        assertEquals(
+            ForegroundPromotionAction.START_WITH_MICROPHONE,
+            ForegroundPromotionPolicy.decide(
+                sdkInt = 35,
+                includeMicrophone = true,
+                hasMicPermission = true,
+                hasStartedForeground = false,
+                alreadyHasMicrophoneType = false,
+            ),
+        )
+
+        // If microphone FGS type was not yet held (e.g. after START_STICKY MEDIA_PLAYBACK fallback),
+        // re-attempt START_WITH_MICROPHONE.
+        assertEquals(
+            ForegroundPromotionAction.START_WITH_MICROPHONE,
+            ForegroundPromotionPolicy.decide(
+                sdkInt = 35,
+                includeMicrophone = true,
+                hasMicPermission = true,
+                hasStartedForeground = true,
+                alreadyHasMicrophoneType = false,
+            ),
+        )
+
+        // When microphone is not requested or permission is missing, use mediaPlayback only.
+        assertEquals(
+            ForegroundPromotionAction.START_MEDIA_PLAYBACK_ONLY,
+            ForegroundPromotionPolicy.decide(
+                sdkInt = 35,
+                includeMicrophone = false,
+                hasMicPermission = true,
+                hasStartedForeground = true,
+                alreadyHasMicrophoneType = true,
+            ),
+        )
+        assertEquals(
+            ForegroundPromotionAction.START_MEDIA_PLAYBACK_ONLY,
+            ForegroundPromotionPolicy.decide(
+                sdkInt = 35,
+                includeMicrophone = true,
+                hasMicPermission = false,
+                hasStartedForeground = true,
+                alreadyHasMicrophoneType = true,
+            ),
+        )
     }
 
     @Test

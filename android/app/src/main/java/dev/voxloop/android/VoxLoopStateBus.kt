@@ -14,6 +14,7 @@ data class VoxLoopServiceState(
     val alwaysListening: Boolean = false,
     val manualRecording: Boolean = false,
     val webMicActive: Boolean = false,
+    val micForegroundBlocked: Boolean = false,
     val floatingBubbleVisible: Boolean = false,
     val vadPhase: VadPhase = VadPhase.IDLE,
     val micLevel: Float = 0f,
@@ -33,6 +34,7 @@ data class VoxLoopServiceState(
         isPlayingTts -> "Speaking agent message…"
         transcribing -> "Transcribing…"
         webMicActive -> "Web mic active · Hands-free paused"
+        micForegroundBlocked -> "Open VoxLoop to restore background mic"
         alwaysListening && vadPhase == VadPhase.SPEAKING -> "Recording speech…"
         alwaysListening && vadPhase == VadPhase.IDLE -> "Reconnecting microphone…"
         alwaysListening && connected -> {
@@ -54,6 +56,7 @@ data class VoxLoopServiceState(
         isPlayingTts -> "Agent Speaking"
         transcribing -> "Sending…"
         webMicActive -> "Web mic active"
+        micForegroundBlocked -> "Tap to restore mic"
         alwaysListening && vadPhase == VadPhase.SPEAKING -> "Speaking…"
         alwaysListening && vadPhase == VadPhase.IDLE -> "Reconnecting mic…"
         alwaysListening -> "Always Listening"
@@ -63,6 +66,7 @@ data class VoxLoopServiceState(
 
     fun compactBarSubtitle(isConfigured: Boolean, silenceTimeoutMs: Long): String = when {
         !isConfigured -> "Tap settings to connect your server"
+        micForegroundBlocked -> error?.takeIf { it.isNotBlank() } ?: MIC_FOREGROUND_BLOCKED_ERROR
         !error.isNullOrBlank() -> error
         manualRecording -> {
             val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
@@ -105,6 +109,10 @@ data class VoxLoopServiceState(
         }
         connected -> "Connected · Tap to start hands-free mic"
         else -> "Connecting to server…"
+    }
+
+    companion object {
+        const val MIC_FOREGROUND_BLOCKED_ERROR = "Open VoxLoop once to restore background mic"
     }
 }
 

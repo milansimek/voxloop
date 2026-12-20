@@ -91,4 +91,29 @@ class VoxLoopStateBusTest {
             idleRecovering.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
         )
     }
+
+    @Test
+    fun compactBarAndNotificationSurfaceMicForegroundBlockedClearly() {
+        val blocked = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            micForegroundBlocked = true,
+            vadPhase = VadPhase.IDLE,
+        )
+        assertEquals("Tap to restore mic", blocked.compactBarLabel())
+        assertEquals(
+            VoxLoopServiceState.MIC_FOREGROUND_BLOCKED_ERROR,
+            blocked.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+        assertEquals("Open VoxLoop to restore background mic", blocked.statusSummary())
+
+        val blockedWithExplicitError = blocked.copy(
+            error = "Open VoxLoop once to restore background mic",
+        )
+        assertEquals(
+            "Open VoxLoop once to restore background mic",
+            blockedWithExplicitError.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+    }
 }

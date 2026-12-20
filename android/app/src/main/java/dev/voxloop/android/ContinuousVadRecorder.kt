@@ -6,8 +6,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -18,80 +16,77 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 
 /**
- * Detects Android mic preemption/silencing where AudioRecord feeds literal digital
- * all-zeros across every sample in consecutive frames (real hardware ADCs always
- * have a non-zero noise floor).
+ * Detects Android mic preemption/silencing or dead HAL feeds where AudioRecord
+ * delivers only literal zeros or ±1..2 LSB DSP dither across consecutive frames
+ * (real hardware ADCs exceed ±2 LSB in ambient environments).
  */
-class DigitalSilenceDetector(
+class DeadMicDetector(
     private val thresholdFrames: Int = DEFAULT_THRESHOLD_FRAMES,
+    private val maxDeadAbsSample: Int = MAX_DEAD_MIC_ABS_SAMPLE,
 ) {
-    private var consecutiveZeroFrames = 0
+    private var consecutiveDeadFrames = 0
 
-    val consecutiveZeros: Int
-        get() = consecutiveZeroFrames
+    val consecutiveDead: Int
+        get() = consecutiveDeadFrames
 
     fun reset() {
-        consecutiveZeroFrames = 0
+        consecutiveDeadFrames = 0
     }
 
-    fun recordFrame(frame: ShortArray, sampleCount: Int = frame.size): Boolean {
+    fun recordFrame(
+        frame: ShortArray,
+        sampleCount: Int = frame.size,
+        isTtsPlaying: Boolean = false,
+    ): Boolean {
+        if (isTtsPlaying) {
+            consecutiveDeadFrames = 0
+            return false
+        }
         val count = sampleCount.coerceIn(0, frame.size)
         if (count == 0) return false
         for (i in 0 until count) {
-            if (frame[i].toInt() != 0) {
-                consecutiveZeroFrames = 0
+            val sample = frame[i].toInt()
+            if (sample > maxDeadAbsSample || sample < -maxDeadAbsSample) {
+                consecutiveDeadFrames = 0
                 return false
             }
         }
-        consecutiveZeroFrames += 1
-        return consecutiveZeroFrames >= thresholdFrames
+        consecutiveDeadFrames += 1
+        return consecutiveDeadFrames >= thresholdFrames
     }
 
     companion object {
-        const val DEFAULT_THRESHOLD_FRAMES = 200
+        const val DEFAULT_THRESHOLD_FRAMES = 250
+        const val MAX_DEAD_MIC_ABS_SAMPLE = 2
     }
 }
 
 /**
- * Detects stalled AudioRecord capture loops where `read()` repeatedly returns 0
- * or the recorder silently drops out of RECORDSTATE_RECORDING.
+ * Detects stalled non-blocking AudioRecord capture loops where a full frame
+ * fails to complete within [stallTimeoutMs] or the recorder leaves RECORDSTATE_RECORDING.
  */
-class ZeroReadWatchdog(
-    private val maxConsecutiveZeroReads: Int = DEFAULT_MAX_CONSECUTIVE_ZERO_READS,
+class CaptureStallWatchdog(
+    private val stallTimeoutMs: Long = STALL_TIMEOUT_MS,
 ) {
-    private var consecutiveZeroReads = 0
-
-    val consecutiveZeros: Int
-        get() = consecutiveZeroReads
-
-    fun reset() {
-        consecutiveZeroReads = 0
-    }
-
-    fun recordRead(samplesRead: Int, isRecordingState: Boolean = true): Boolean {
-        if (!isRecordingState) {
-            return true
-        }
-        if (samplesRead > 0) {
-            consecutiveZeroReads = 0
-            return false
-        }
-        if (samplesRead == 0) {
-            consecutiveZeroReads += 1
-            return consecutiveZeroReads >= maxConsecutiveZeroReads
-        }
-        return true
+    fun isStalled(
+        frameStartMs: Long,
+        nowMs: Long,
+        isRecordingState: Boolean,
+    ): Boolean {
+        if (!isRecordingState) return true
+        return (nowMs - frameStartMs) >= stallTimeoutMs
     }
 
     companion object {
-        const val DEFAULT_MAX_CONSECUTIVE_ZERO_READS = 10
-        const val ZERO_READ_BACKOFF_MS = 20L
+        const val STALL_TIMEOUT_MS = 2_500L
+        const val NON_BLOCKING_POLL_MS = 10L
     }
 }
 
 /**
- * Tracks API 29+ AudioRecordingConfiguration.isClientSilenced transitions so HAL
- * mic preemption triggers clean recovery instead of silently feeding DSP noise.
+ * Tracks API 29+ AudioRecordingConfiguration.isClientSilenced transitions and
+ * unexpected session eviction so HAL mic preemption triggers clean recovery
+ * instead of silently feeding dead audio.
  */
 class ClientSilenceMonitor(
     private val silenceThresholdMs: Long = DEFAULT_SILENCE_THRESHOLD_MS,
@@ -100,36 +95,71 @@ class ClientSilenceMonitor(
     private var currentlySilenced = false
     private var silencedSinceMs = 0L
     private var pendingPostPreemptionRecovery = false
+    private var sawOurSession = false
+    private var trackEvicted = false
 
     fun isCurrentlySilenced(): Boolean = synchronized(lock) { currentlySilenced }
+
+    fun isEvicted(): Boolean = synchronized(lock) { trackEvicted }
 
     fun reset() {
         synchronized(lock) {
             currentlySilenced = false
             silencedSinceMs = 0L
             pendingPostPreemptionRecovery = false
+            sawOurSession = false
+            trackEvicted = false
+        }
+    }
+
+    fun onSessionPresenceUpdated(
+        sessionPresent: Boolean,
+        silenced: Boolean,
+        nowMs: Long,
+    ) {
+        synchronized(lock) {
+            if (sessionPresent) {
+                sawOurSession = true
+                updateSilenceStateLocked(silenced, nowMs)
+            } else if (sawOurSession) {
+                trackEvicted = true
+            }
+        }
+    }
+
+    fun markEvicted() {
+        synchronized(lock) {
+            trackEvicted = true
         }
     }
 
     fun onSilenceStateChanged(silenced: Boolean, nowMs: Long) {
         synchronized(lock) {
-            if (silenced) {
-                if (!currentlySilenced) {
-                    currentlySilenced = true
-                    silencedSinceMs = nowMs
-                }
-            } else {
-                if (currentlySilenced) {
-                    pendingPostPreemptionRecovery = true
-                }
-                currentlySilenced = false
-                silencedSinceMs = 0L
+            sawOurSession = true
+            updateSilenceStateLocked(silenced, nowMs)
+        }
+    }
+
+    private fun updateSilenceStateLocked(silenced: Boolean, nowMs: Long) {
+        if (silenced) {
+            if (!currentlySilenced) {
+                currentlySilenced = true
+                silencedSinceMs = nowMs
             }
+        } else {
+            if (currentlySilenced) {
+                pendingPostPreemptionRecovery = true
+            }
+            currentlySilenced = false
+            silencedSinceMs = 0L
         }
     }
 
     fun shouldTriggerRecovery(nowMs: Long, isTtsPlaying: Boolean): Boolean {
         synchronized(lock) {
+            if (trackEvicted) {
+                return true
+            }
             if (pendingPostPreemptionRecovery) {
                 pendingPostPreemptionRecovery = false
                 return true
@@ -202,9 +232,48 @@ class VadSessionGuard {
     }
 }
 
+@SuppressLint("MissingPermission")
+internal fun createVoiceAudioRecord(
+    sampleRateHz: Int,
+    bufferBytes: Int,
+    tag: String,
+): Result<AudioRecord> {
+    val sources = intArrayOf(
+        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.MIC,
+    )
+    var lastError: Exception? = null
+    for (source in sources) {
+        val record = try {
+            AudioRecord(
+                source,
+                sampleRateHz,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferBytes,
+            )
+        } catch (err: Exception) {
+            lastError = err
+            Log.w(tag, "AudioRecord init threw for source=$source", err)
+            continue
+        }
+        if (record.state == AudioRecord.STATE_INITIALIZED) {
+            if (source != MediaRecorder.AudioSource.VOICE_RECOGNITION) {
+                Log.w(tag, "VOICE_RECOGNITION unavailable; fell back to MIC")
+            }
+            return Result.success(record)
+        }
+        Log.w(tag, "AudioRecord uninitialized for source=$source (state=${record.state})")
+        runCatching { record.release() }
+    }
+    val reason = lastError?.message ?: "could not initialize"
+    return Result.failure(IllegalStateException("Microphone init failed: $reason", lastError))
+}
+
 /**
  * Continuous 16 kHz mono PCM AudioRecord engine backed by [VadStateMachine].
- * Uses [MediaRecorder.AudioSource.VOICE_COMMUNICATION] for hardware acoustic echo cancellation.
+ * Uses [MediaRecorder.AudioSource.VOICE_RECOGNITION] (falling back to MIC)
+ * and non-blocking reads so HAL stalls, evictions, and stop requests never hang.
  */
 class ContinuousVadRecorder(
     private val audioManager: AudioManager? = null,
@@ -214,6 +283,13 @@ class ContinuousVadRecorder(
     private val onInterrupted: (reason: String) -> Unit = {},
     private val onAudioActive: () -> Unit = {},
 ) {
+    private sealed class FrameReadOutcome {
+        data class Samples(val count: Int) : FrameReadOutcome()
+        data object Stopped : FrameReadOutcome()
+        data class Error(val code: Int) : FrameReadOutcome()
+        data class Interrupted(val detail: String) : FrameReadOutcome()
+    }
+
     private val vad = VadStateMachine()
     private val sessionGuard = VadSessionGuard()
     private val ttsPlaying = AtomicBoolean(false)
@@ -250,37 +326,30 @@ class ContinuousVadRecorder(
         }
 
         val bufferBytes = max(minBufBytes * 2, VadStateMachine.FRAME_SAMPLES * 2 * 16)
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                VadStateMachine.SAMPLE_RATE_HZ,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferBytes,
-            )
-        } catch (err: Exception) {
+        val record = createVoiceAudioRecord(
+            sampleRateHz = VadStateMachine.SAMPLE_RATE_HZ,
+            bufferBytes = bufferBytes,
+            tag = TAG,
+        ).getOrElse { err ->
             sessionGuard.finishSession(mySessionId)
-            onError("Microphone init failed: ${err.message ?: "permission denied"}")
+            onError(err.message ?: "Microphone could not initialize.")
             return false
         }
 
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
+        if (!sessionGuard.isSessionActive(mySessionId)) {
+            runCatching { record.release() }
             sessionGuard.finishSession(mySessionId)
-            onError("Microphone could not initialize.")
             return false
         }
 
         activeRecord = record
-        val aec = attachAec(record.audioSessionId)
-        val ns = attachNoiseSuppressor(record.audioSessionId)
 
         val thread = Thread(
             {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 vad.reset()
-                val digitalSilenceDetector = DigitalSilenceDetector()
-                val zeroReadWatchdog = ZeroReadWatchdog()
+                val deadMicDetector = DeadMicDetector()
+                val captureStallWatchdog = CaptureStallWatchdog()
                 val clientSilenceMonitor = ClientSilenceMonitor()
                 val audioSessionId = record.audioSessionId
                 val recordingCallback: AudioManager.AudioRecordingCallback? =
@@ -292,9 +361,10 @@ class ContinuousVadRecorder(
                                 if (!sessionGuard.isSessionActive(mySessionId)) return
                                 val matching = configs?.firstOrNull {
                                     it.clientAudioSessionId == audioSessionId
-                                } ?: return
-                                clientSilenceMonitor.onSilenceStateChanged(
-                                    silenced = matching.isClientSilenced,
+                                }
+                                clientSilenceMonitor.onSessionPresenceUpdated(
+                                    sessionPresent = matching != null,
+                                    silenced = matching?.isClientSilenced == true,
                                     nowMs = SystemClock.elapsedRealtime(),
                                 )
                             }
@@ -308,8 +378,35 @@ class ContinuousVadRecorder(
                 var shouldNotifyInterrupted = false
                 var lastUiEmitMs = 0L
                 var lastPhase = VadPhase.IDLE
+                var recordingStartedAtMs = 0L
+                var inspectedInitialConfig = false
+
+                fun inspectInitialRecordingConfigIfDue(nowMs: Long) {
+                    val am = audioManager ?: return
+                    if (inspectedInitialConfig ||
+                        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                        recordingStartedAtMs <= 0L ||
+                        (nowMs - recordingStartedAtMs) < INITIAL_CONFIG_INSPECT_DELAY_MS
+                    ) {
+                        return
+                    }
+                    inspectedInitialConfig = true
+                    runCatching {
+                        val matching = am.activeRecordingConfigurations.firstOrNull {
+                            it.clientAudioSessionId == audioSessionId
+                        }
+                        clientSilenceMonitor.onSessionPresenceUpdated(
+                            sessionPresent = matching != null,
+                            silenced = matching?.isClientSilenced == true,
+                            nowMs = nowMs,
+                        )
+                    }
+                }
 
                 try {
+                    if (!sessionGuard.isSessionActive(mySessionId)) {
+                        return@Thread
+                    }
                     if (recordingCallback != null) {
                         runCatching {
                             audioManager?.registerAudioRecordingCallback(
@@ -318,59 +415,80 @@ class ContinuousVadRecorder(
                             )
                         }
                     }
+                    if (!sessionGuard.isSessionActive(mySessionId)) {
+                        return@Thread
+                    }
                     record.startRecording()
+                    recordingStartedAtMs = SystemClock.elapsedRealtime()
+
                     val frame = ShortArray(VadStateMachine.FRAME_SAMPLES)
                     while (sessionGuard.isSessionActive(mySessionId)) {
-                        val read = readFullFrame(record, frame, mySessionId)
-                        if (!sessionGuard.isSessionActive(mySessionId)) {
-                            break
+                        val outcome = readFullFrame(
+                            record = record,
+                            out = frame,
+                            sessionId = mySessionId,
+                            captureStallWatchdog = captureStallWatchdog,
+                            clientSilenceMonitor = clientSilenceMonitor,
+                            onPollTick = ::inspectInitialRecordingConfigIfDue,
+                        )
+                        val read = when (outcome) {
+                            FrameReadOutcome.Stopped -> break
+                            is FrameReadOutcome.Error -> {
+                                Log.w(TAG, "Microphone stream interrupted (code ${outcome.code})")
+                                interruptionReason = INTERRUPTED_REASON
+                                break
+                            }
+                            is FrameReadOutcome.Interrupted -> {
+                                Log.w(TAG, "${outcome.detail}; requesting recovery")
+                                interruptionReason = INTERRUPTED_REASON
+                                break
+                            }
+                            is FrameReadOutcome.Samples -> outcome.count
                         }
-                        if (read < 0) {
-                            Log.w(TAG, "Microphone stream interrupted (code $read)")
-                            interruptionReason = INTERRUPTED_REASON
+
+                        if (!sessionGuard.isSessionActive(mySessionId)) {
                             break
                         }
 
                         val nowMs = SystemClock.elapsedRealtime()
-                        if (clientSilenceMonitor.shouldTriggerRecovery(nowMs, ttsPlaying.get())) {
+                        inspectInitialRecordingConfigIfDue(nowMs)
+
+                        if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                             Log.w(
                                 TAG,
-                                "AudioRecord client silenced/preempted by Android HAL; requesting recovery",
+                                "AudioRecord left RECORDSTATE_RECORDING (state=${record.recordingState}); requesting recovery",
                             )
                             interruptionReason = INTERRUPTED_REASON
                             break
                         }
 
-                        val isRecording = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
-                        if (zeroReadWatchdog.recordRead(read, isRecording)) {
+                        val isTtsNow = ttsPlaying.get()
+                        if (clientSilenceMonitor.shouldTriggerRecovery(nowMs, isTtsNow)) {
                             Log.w(
                                 TAG,
-                                "Microphone capture stalled (read=$read, consecutiveZeroReads=${zeroReadWatchdog.consecutiveZeros}, recordingState=${record.recordingState})",
+                                if (clientSilenceMonitor.isEvicted()) {
+                                    "AudioRecord session evicted from Android HAL; requesting recovery"
+                                } else {
+                                    "AudioRecord client silenced/preempted by Android HAL; requesting recovery"
+                                },
                             )
                             interruptionReason = INTERRUPTED_REASON
                             break
                         }
-                        if (read == 0) {
-                            try {
-                                Thread.sleep(ZeroReadWatchdog.ZERO_READ_BACKOFF_MS)
-                            } catch (_: InterruptedException) {
-                                if (!sessionGuard.isSessionActive(mySessionId)) break
-                            }
-                            continue
-                        }
 
-                        if (digitalSilenceDetector.recordFrame(frame, read)) {
+                        if (deadMicDetector.recordFrame(frame, read, isTtsPlaying = isTtsNow)) {
                             if (sessionGuard.isSessionActive(mySessionId)) {
                                 Log.w(
                                     TAG,
-                                    "AudioRecord fed ${DigitalSilenceDetector.DEFAULT_THRESHOLD_FRAMES} consecutive digital-zero frames; requesting recovery",
+                                    "AudioRecord fed ${DeadMicDetector.DEFAULT_THRESHOLD_FRAMES} consecutive dead/near-zero frames; requesting recovery",
                                 )
                                 interruptionReason = INTERRUPTED_REASON
                             }
                             break
                         }
                         if (!notifiedAudioActive &&
-                            digitalSilenceDetector.consecutiveZeros == 0 &&
+                            !isTtsNow &&
+                            deadMicDetector.consecutiveDead == 0 &&
                             !clientSilenceMonitor.isCurrentlySilenced()
                         ) {
                             notifiedAudioActive = true
@@ -411,8 +529,6 @@ class ContinuousVadRecorder(
                         }
                     }
                     runCatching { record.stop() }
-                    runCatching { aec?.release() }
-                    runCatching { ns?.release() }
                     runCatching { record.release() }
                     val finishResult = sessionGuard.finishSession(mySessionId)
                     if (finishResult.ownedCurrentSession) {
@@ -436,6 +552,14 @@ class ContinuousVadRecorder(
             },
             "voxloop-vad-recorder",
         )
+        if (!sessionGuard.isSessionActive(mySessionId)) {
+            if (activeRecord === record) {
+                activeRecord = null
+            }
+            runCatching { record.release() }
+            sessionGuard.finishSession(mySessionId)
+            return false
+        }
         workerThread = thread
         thread.start()
         return true
@@ -446,48 +570,69 @@ class ContinuousVadRecorder(
         runCatching { activeRecord?.stop() }
         val thread = workerThread
         if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.interrupt() }
             runCatching { thread.join(600) }
         }
     }
 
-    private fun readFullFrame(record: AudioRecord, out: ShortArray, sessionId: Long): Int {
+    private fun readFullFrame(
+        record: AudioRecord,
+        out: ShortArray,
+        sessionId: Long,
+        captureStallWatchdog: CaptureStallWatchdog,
+        clientSilenceMonitor: ClientSilenceMonitor,
+        onPollTick: (nowMs: Long) -> Unit,
+    ): FrameReadOutcome {
         var offset = 0
-        while (offset < out.size && sessionGuard.isSessionActive(sessionId)) {
-            val n = record.read(out, offset, out.size - offset, AudioRecord.READ_BLOCKING)
-            if (n < 0) return n
-            if (n == 0) return offset
-            offset += n
-        }
-        return offset
-    }
-
-    private fun attachAec(audioSessionId: Int): AcousticEchoCanceler? {
-        return try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true }
-            } else {
-                null
+        val frameStartMs = SystemClock.elapsedRealtime()
+        while (offset < out.size) {
+            if (!sessionGuard.isSessionActive(sessionId)) {
+                return FrameReadOutcome.Stopped
             }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun attachNoiseSuppressor(audioSessionId: Int): NoiseSuppressor? {
-        return try {
-            if (NoiseSuppressor.isAvailable()) {
-                NoiseSuppressor.create(audioSessionId)?.apply { enabled = true }
-            } else {
-                null
+            val n = record.read(out, offset, out.size - offset, AudioRecord.READ_NON_BLOCKING)
+            if (n < 0) {
+                return FrameReadOutcome.Error(n)
             }
-        } catch (_: Exception) {
-            null
+            if (n > 0) {
+                offset += n
+                continue
+            }
+
+            val nowMs = SystemClock.elapsedRealtime()
+            onPollTick(nowMs)
+            if (!sessionGuard.isSessionActive(sessionId)) {
+                return FrameReadOutcome.Stopped
+            }
+            val isRecording = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+            if (captureStallWatchdog.isStalled(frameStartMs, nowMs, isRecording)) {
+                return FrameReadOutcome.Interrupted(
+                    "AudioRecord stalled (elapsed=${nowMs - frameStartMs}ms, offset=$offset, recordingState=${record.recordingState})",
+                )
+            }
+            if (clientSilenceMonitor.shouldTriggerRecovery(nowMs, ttsPlaying.get())) {
+                return FrameReadOutcome.Interrupted(
+                    if (clientSilenceMonitor.isEvicted()) {
+                        "AudioRecord session evicted from activeRecordingConfigurations"
+                    } else {
+                        "AudioRecord client silenced/preempted by Android HAL"
+                    },
+                )
+            }
+            try {
+                Thread.sleep(CaptureStallWatchdog.NON_BLOCKING_POLL_MS)
+            } catch (_: InterruptedException) {
+                if (!sessionGuard.isSessionActive(sessionId)) {
+                    return FrameReadOutcome.Stopped
+                }
+            }
         }
+        return FrameReadOutcome.Samples(offset)
     }
 
     companion object {
         private const val TAG = "ContinuousVadRecorder"
         private const val UI_UPDATE_INTERVAL_MS = 65L
+        private const val INITIAL_CONFIG_INSPECT_DELAY_MS = 500L
         const val INTERRUPTED_REASON = "Microphone interrupted; reconnecting…"
     }
 }
@@ -510,7 +655,7 @@ object ManualPttAudioPolicy {
 
 /**
  * On-demand 16 kHz mono PCM AudioRecord engine for manual Push-to-Talk capture.
- * Operates completely independently of Always-Listening VAD.
+ * Operates independently of Always-Listening VAD using VOICE_RECOGNITION (fallback MIC).
  */
 class ManualPttRecorder(
     private val onLevelUpdate: (micLevel: Float) -> Unit,
@@ -550,30 +695,22 @@ class ManualPttRecorder(
         }
 
         val bufferBytes = max(minBufBytes * 2, VadStateMachine.FRAME_SAMPLES * 2 * 16)
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                VadStateMachine.SAMPLE_RATE_HZ,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferBytes,
-            )
-        } catch (err: Exception) {
+        val record = createVoiceAudioRecord(
+            sampleRateHz = VadStateMachine.SAMPLE_RATE_HZ,
+            bufferBytes = bufferBytes,
+            tag = TAG,
+        ).getOrElse { err ->
             running.set(false)
-            onError("Microphone init failed: ${err.message ?: "permission denied"}")
+            onError(err.message ?: "Microphone could not initialize.")
             return false
         }
 
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            running.set(false)
-            onError("Microphone could not initialize.")
+        if (!running.get()) {
+            runCatching { record.release() }
             return false
         }
 
         activeRecord = record
-        val aec = attachAec(record.audioSessionId)
-        val ns = attachNoiseSuppressor(record.audioSessionId)
         val maxSamples = ManualPttAudioPolicy.maxSamples(VadStateMachine.SAMPLE_RATE_HZ)
 
         val thread = Thread(
@@ -581,15 +718,19 @@ class ManualPttRecorder(
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 var lastUiEmitMs = 0L
                 var reachedCap = false
+                var errorToReport: String? = null
 
                 try {
+                    if (!running.get()) {
+                        return@Thread
+                    }
                     record.startRecording()
                     val frame = ShortArray(VadStateMachine.FRAME_SAMPLES)
                     while (running.get()) {
                         val read = readFullFrame(record, frame)
                         if (read < 0) {
                             if (running.get()) {
-                                onError("Microphone stream interrupted (code $read).")
+                                errorToReport = "Microphone stream interrupted (code $read)."
                             }
                             break
                         }
@@ -619,13 +760,11 @@ class ManualPttRecorder(
                 } catch (err: Exception) {
                     if (running.get()) {
                         Log.w(TAG, "Manual PTT capture loop failed", err)
-                        onError("Microphone error: ${err.message ?: "capture failed"}")
+                        errorToReport = "Microphone error: ${err.message ?: "capture failed"}"
                     }
                 } finally {
                     running.set(false)
                     runCatching { record.stop() }
-                    runCatching { aec?.release() }
-                    runCatching { ns?.release() }
                     runCatching { record.release() }
                     if (activeRecord === record) {
                         activeRecord = null
@@ -633,7 +772,9 @@ class ManualPttRecorder(
                     onLevelUpdate(0f)
                 }
 
-                if (reachedCap) {
+                if (errorToReport != null) {
+                    onError(errorToReport)
+                } else if (reachedCap) {
                     val pcm = drainCapturedPcm()
                     if (pcm.isNotEmpty()) {
                         onMaxDurationReached(pcm)
@@ -678,6 +819,7 @@ class ManualPttRecorder(
         val thread = workerThread
         workerThread = null
         if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.interrupt() }
             runCatching { thread.join(600) }
         }
     }
@@ -703,37 +845,27 @@ class ManualPttRecorder(
 
     private fun readFullFrame(record: AudioRecord, out: ShortArray): Int {
         var offset = 0
+        val frameStartMs = SystemClock.elapsedRealtime()
         while (offset < out.size && running.get()) {
-            val n = record.read(out, offset, out.size - offset, AudioRecord.READ_BLOCKING)
+            val n = record.read(out, offset, out.size - offset, AudioRecord.READ_NON_BLOCKING)
             if (n < 0) return n
-            if (n == 0) return offset
+            if (n == 0) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING ||
+                    (nowMs - frameStartMs) >= CaptureStallWatchdog.STALL_TIMEOUT_MS
+                ) {
+                    return AudioRecord.ERROR_INVALID_OPERATION
+                }
+                try {
+                    Thread.sleep(CaptureStallWatchdog.NON_BLOCKING_POLL_MS)
+                } catch (_: InterruptedException) {
+                    if (!running.get()) return offset
+                }
+                continue
+            }
             offset += n
         }
         return offset
-    }
-
-    private fun attachAec(audioSessionId: Int): AcousticEchoCanceler? {
-        return try {
-            if (AcousticEchoCanceler.isAvailable()) {
-                AcousticEchoCanceler.create(audioSessionId)?.apply { enabled = true }
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun attachNoiseSuppressor(audioSessionId: Int): NoiseSuppressor? {
-        return try {
-            if (NoiseSuppressor.isAvailable()) {
-                NoiseSuppressor.create(audioSessionId)?.apply { enabled = true }
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        }
     }
 
     companion object {

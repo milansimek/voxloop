@@ -654,7 +654,7 @@
     </div>
   {/if}
 
-  {#if store.composerMode === 'dispatch' && ptt.phase === 'idle'}
+  {#if store.composerMode === 'dispatch' && ptt.phase === 'idle' && !(store.viewMode === 'chat' && store.activeThreadPeer)}
     {#if store.sessions.length > 0}
       <div class="vi-dispatch-strip" role="group" aria-label="Optional target agent">
         <button

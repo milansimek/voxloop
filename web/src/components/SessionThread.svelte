@@ -24,11 +24,27 @@
     store,
     audio,
     peer,
+    embedded = false,
+    backLabel = 'Queue',
+    onBack,
   }: {
     store: VoxLoopStore;
     audio: AudioQueue;
     peer: string;
+    embedded?: boolean;
+    backLabel?: string;
+    onBack?: () => void;
   } = $props();
+
+  const showBackButton = $derived(!embedded || Boolean(onBack));
+
+  function handleBack(): void {
+    if (onBack) {
+      onBack();
+    } else {
+      store.closeSessionThread();
+    }
+  }
 
   let timelineEl = $state<HTMLDivElement | null>(null);
   let lastScrolledPeer = '';
@@ -220,27 +236,29 @@
 
 <section class="vi-thread" aria-label={`Conversation with ${meta.title}`}>
   <header class="vi-thread-head">
-    <button
-      type="button"
-      class="vi-thread-back"
-      onclick={() => store.closeSessionThread()}
-      title="Return to global queue"
-    >
-      <svg
-        width="13"
-        height="13"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2.2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
+    {#if showBackButton}
+      <button
+        type="button"
+        class="vi-thread-back"
+        onclick={handleBack}
+        title={onBack ? `Return to ${backLabel}` : 'Return to global queue'}
       >
-        <polyline points="15 18 9 12 15 6" />
-      </svg>
-      <span>Queue</span>
-    </button>
+        <svg
+          width="13"
+          height="13"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="15 18 9 12 15 6" />
+        </svg>
+        <span>{backLabel}</span>
+      </button>
+    {/if}
 
     <div class="vi-thread-identity">
       <div class="vi-thread-title-row">
@@ -293,13 +311,15 @@
         </div>
         <h3>No voice history yet</h3>
         <p>Hold to talk or type below to message {meta.nickname || meta.title}.</p>
-        <button
-          type="button"
-          class="vi-mini-btn"
-          onclick={() => store.closeSessionThread()}
-        >
-          Back to queue
-        </button>
+        {#if showBackButton}
+          <button
+            type="button"
+            class="vi-mini-btn"
+            onclick={handleBack}
+          >
+            Back to {backLabel.toLowerCase()}
+          </button>
+        {/if}
       </div>
     {:else}
       {#each turns as turn, idx (turn.key)}

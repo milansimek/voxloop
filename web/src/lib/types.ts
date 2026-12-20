@@ -475,12 +475,14 @@ export interface DispatchConfigResponse {
   default_target?: string | null;
   friendly_names_enabled?: boolean;
   session_nicknames?: Record<string, string>;
+  session_order?: string[];
 }
 
 export interface UpdateDispatchConfigRequest {
   default_target?: string | null;
   friendly_names_enabled?: boolean;
   session_nickname?: SessionNicknameUpdate;
+  session_order?: string[];
 }
 
 export interface ServerConfigInfo {
@@ -607,9 +609,15 @@ export type StreamEvent =
       device_id: string;
       enabled: boolean;
     }
+  | {
+      type: 'session_order_updated';
+      session_order: string[];
+    }
   | ({
       type: 'open_url';
     } & OpenUrlEvent);
+
+export type ViewMode = 'inbox' | 'chat';
 
 export type PreviewSecs = 0 | 2 | 5 | 10 | -1;
 export type ThemeMode = 'system' | 'light' | 'dark';

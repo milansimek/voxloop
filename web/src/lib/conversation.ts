@@ -1,11 +1,12 @@
-import type {
-  AttachmentRef,
-  HarnessKind,
-  ReplyVia,
-  RoutableSession,
-  SentDispatchItem,
-  SessionSource,
-  VoiceMessage,
+import {
+  isImageAttachment,
+  type AttachmentRef,
+  type HarnessKind,
+  type ReplyVia,
+  type RoutableSession,
+  type SentDispatchItem,
+  type SessionSource,
+  type VoiceMessage,
 } from './types';
 
 export interface AgentConversationTurn {
@@ -40,6 +41,7 @@ export interface SessionHistoryOption {
   turnCount: number;
   waitingCount: number;
   lastActivityAt: string | null;
+  lastPreview: string | null;
 }
 
 export interface SessionDisplayMeta {
@@ -315,6 +317,44 @@ export function resolveSessionDisplayMeta(
   };
 }
 
+const PREVIEW_CHAR_LIMIT = 140;
+
+function truncatePreview(raw: string): string | null {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return null;
+  const chars = Array.from(cleaned);
+  if (chars.length <= PREVIEW_CHAR_LIMIT) return cleaned;
+  return `${chars.slice(0, PREVIEW_CHAR_LIMIT - 1).join('').trimEnd()}…`;
+}
+
+function summarizeAttachmentsForPreview(attachments: readonly AttachmentRef[]): string | null {
+  const n = attachments.length;
+  if (n === 0) return null;
+  const allImages = attachments.every((att) => isImageAttachment(att));
+  if (allImages) return n === 1 ? '1 image' : `${n} images`;
+  const singleName = n === 1 ? attachments[0]?.filename?.trim() : '';
+  if (singleName) return singleName;
+  const anyImages = attachments.some((att) => isImageAttachment(att));
+  if (!anyImages) return n === 1 ? '1 file' : `${n} files`;
+  return n === 1 ? '1 attachment' : `${n} attachments`;
+}
+
+function buildTurnPreview(turn: ConversationTurn | undefined): string | null {
+  if (!turn) return null;
+  if (turn.kind === 'agent') {
+    return truncatePreview(turn.message.spoken_text);
+  }
+  const textPreview = truncatePreview(turn.text);
+  if (textPreview) {
+    return truncatePreview(`You: ${textPreview}`);
+  }
+  const attSummary = summarizeAttachmentsForPreview(turn.attachments);
+  if (attSummary) {
+    return truncatePreview(`You: ${attSummary}`);
+  }
+  return null;
+}
+
 export function buildSessionHistoryOptions(
   sessions: readonly RoutableSession[],
   messages: readonly VoiceMessage[],
@@ -340,7 +380,9 @@ export function buildSessionHistoryOptions(
       (acc, m) => acc + (m.agent_peer === peer && m.status === 'waiting' ? 1 : 0),
       0,
     );
-    const lastActivityAt = turns.length > 0 ? turns[turns.length - 1].timestamp : null;
+    const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+    const lastActivityAt = lastTurn ? lastTurn.timestamp : null;
+    const lastPreview = buildTurnPreview(lastTurn);
     if (turns.length === 0 && !meta.listening) continue;
 
     const label = meta.nickname
@@ -358,6 +400,7 @@ export function buildSessionHistoryOptions(
       turnCount: turns.length,
       waitingCount,
       lastActivityAt,
+      lastPreview,
     });
   }
 
@@ -374,4 +417,79 @@ export function buildSessionHistoryOptions(
   });
 
   return options;
+}
+
+/**
+ * Normalizes a saved session order list: trims whitespace, drops empty entries,
+ * and deduplicates while preserving the first occurrence of each peer.
+ */
+export function sanitizeSessionOrder(order: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of order) {
+    if (typeof raw !== 'string') continue;
+    const peer = raw.trim();
+    if (!peer || seen.has(peer)) continue;
+    seen.add(peer);
+    out.push(peer);
+  }
+  return out;
+}
+
+/**
+ * Orders session options deterministically for the fixed-order Conversations sidebar:
+ * 1. Every session whose `peer` is in `savedOrder` appears FIRST in that exact fixed order
+ *    (never jumps around when new messages or unread badges arrive).
+ * 2. Any session not yet in `savedOrder` appends after the pinned ones in a stable
+ *    deterministic order: listening first, then case-insensitive label, then peer.
+ */
+export function orderSessionOptions(
+  options: readonly SessionHistoryOption[],
+  savedOrder: readonly string[],
+): SessionHistoryOption[] {
+  const cleanSaved = sanitizeSessionOrder(savedOrder);
+  const rankByPeer = new Map<string, number>();
+  cleanSaved.forEach((peer, idx) => {
+    rankByPeer.set(peer, idx);
+  });
+
+  return [...options].sort((a, b) => {
+    const aRank = rankByPeer.get(a.peer);
+    const bRank = rankByPeer.get(b.peer);
+    if (aRank !== undefined && bRank !== undefined) {
+      return aRank - bRank;
+    }
+    if (aRank !== undefined) return -1;
+    if (bRank !== undefined) return 1;
+    if (a.listening !== b.listening) return a.listening ? -1 : 1;
+    const labelCmp = a.label.toLowerCase().localeCompare(b.label.toLowerCase());
+    if (labelCmp !== 0) return labelCmp;
+    return a.peer.localeCompare(b.peer);
+  });
+}
+
+/**
+ * Moves the peer at `fromIndex` to `toIndex`, returning a new ordered peer list.
+ * Out-of-range or no-op indices safely return a copy of the sanitized peer list.
+ */
+export function reorderSessionList(
+  currentPeers: readonly string[],
+  fromIndex: number,
+  toIndex: number,
+): string[] {
+  const list = sanitizeSessionOrder(currentPeers);
+  if (
+    !Number.isInteger(fromIndex) ||
+    !Number.isInteger(toIndex) ||
+    fromIndex < 0 ||
+    fromIndex >= list.length ||
+    toIndex < 0 ||
+    toIndex >= list.length ||
+    fromIndex === toIndex
+  ) {
+    return list;
+  }
+  const [moved] = list.splice(fromIndex, 1);
+  list.splice(toIndex, 0, moved);
+  return list;
 }

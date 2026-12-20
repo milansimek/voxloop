@@ -378,9 +378,11 @@ async fn get_config(State(state): State<AppState>) -> Json<ServerConfigInfo> {
 
 const SETTING_FRIENDLY_NAMES: &str = "dispatch_friendly_names";
 const SETTING_SESSION_NICKNAMES: &str = "session_nicknames";
+const SETTING_SESSION_ORDER: &str = "session_order";
 const SETTING_TTS_PAUSE_PRESET: &str = "tts_pause_preset";
 const SETTING_TTS_SESSION_SPEEDS: &str = "tts_session_speeds";
 const MAX_NICKNAME_CHARS: usize = 32;
+const MAX_SESSION_ORDER_ENTRIES: usize = 500;
 
 fn effective_default_dispatch_target(state: &AppState) -> Option<String> {
     match state.store.get_setting("dispatch_default_target") {
@@ -458,11 +460,51 @@ fn save_session_nicknames(
     Ok(())
 }
 
+fn sanitize_session_order(order: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for raw in order {
+        let peer = raw.trim();
+        if peer.is_empty() {
+            continue;
+        }
+        if seen.insert(peer) {
+            cleaned.push(peer.to_string());
+            if cleaned.len() >= MAX_SESSION_ORDER_ENTRIES {
+                break;
+            }
+        }
+    }
+    cleaned
+}
+
+fn effective_session_order(state: &AppState) -> Vec<String> {
+    let Ok(Some(raw)) = state.store.get_setting(SETTING_SESSION_ORDER) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    sanitize_session_order(&parsed)
+}
+
+fn save_session_order(state: &AppState, order: &[String]) -> Result<Vec<String>, StoreError> {
+    let cleaned = sanitize_session_order(order);
+    if cleaned.is_empty() {
+        state.store.delete_setting(SETTING_SESSION_ORDER)?;
+    } else {
+        let json = serde_json::to_string(&cleaned)?;
+        state.store.set_setting(SETTING_SESSION_ORDER, &json)?;
+    }
+    Ok(cleaned)
+}
+
 fn build_dispatch_config(state: &AppState) -> DispatchConfigResponse {
     DispatchConfigResponse {
         default_target: effective_default_dispatch_target(state),
         friendly_names_enabled: effective_friendly_names_enabled(state),
         session_nicknames: effective_session_nicknames(state),
+        session_order: effective_session_order(state),
     }
 }
 
@@ -3220,7 +3262,10 @@ async fn update_dispatch_config_route(
         } else {
             state.store.set_setting("dispatch_default_target", trimmed)?;
         }
-    } else if req.friendly_names_enabled.is_none() && req.session_nickname.is_none() {
+    } else if req.friendly_names_enabled.is_none()
+        && req.session_nickname.is_none()
+        && req.session_order.is_none()
+    {
         state.store.delete_setting("dispatch_default_target")?;
     }
 
@@ -3251,6 +3296,13 @@ async fn update_dispatch_config_route(
             }
         }
         save_session_nicknames(&state, &nicknames)?;
+    }
+
+    if let Some(order) = req.session_order {
+        let saved = save_session_order(&state, &order)?;
+        state.broadcast(StreamEvent::SessionOrderUpdated {
+            session_order: saved,
+        });
     }
 
     Ok(Json(build_dispatch_config(&state)))

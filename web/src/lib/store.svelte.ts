@@ -30,6 +30,11 @@ import {
   verifySpeakerSample,
 } from './api';
 import {
+  buildSessionHistoryOptions,
+  orderSessionOptions,
+  sanitizeSessionOrder,
+} from './conversation';
+import {
   detectDesktopScreenshotCommand,
   screenshotModeLabel,
 } from './screenshotTrigger';
@@ -124,13 +129,17 @@ import {
   type VoicePreset,
   type VoiceProviderPreference,
   type VoicesCatalogResponse,
+  type ViewMode,
   type WindowMode,
 } from './types';
 
 const STORAGE_DEVICE_ID = 'voxloop.device_id';
 const STORAGE_SETTINGS = 'voxloop.settings';
 const STORAGE_LAST_INTRO_VOICE = 'vi_last_intro_voice';
+const STORAGE_VIEW_MODE = 'voxloop.viewMode';
+const STORAGE_SESSION_ORDER = 'voxloop.sessionOrder';
 const DEFAULT_INTRO_VOICE = 'us_warm_female';
+const SPLIT_VIEW_MIN_WIDTH = 580;
 
 const VALID_PTT_KEYS: readonly PttKey[] = [
   'RightAlt',
@@ -156,6 +165,7 @@ const STREAM_EVENT_TYPES = [
   'dispatch_delivered',
   'speaker_changed',
   'dnd_changed',
+  'session_order_updated',
   'open_url',
 ] as const;
 
@@ -202,6 +212,43 @@ function saveLastIntroVoice(voiceId: string): void {
   if (!trimmed || trimmed.toLowerCase() === 'none') return;
   try {
     localStorage.setItem(STORAGE_LAST_INTRO_VOICE, trimmed);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function loadViewMode(): ViewMode {
+  try {
+    const raw = localStorage.getItem(STORAGE_VIEW_MODE);
+    return raw === 'chat' ? 'chat' : 'inbox';
+  } catch {
+    return 'inbox';
+  }
+}
+
+function saveViewMode(mode: ViewMode): void {
+  try {
+    localStorage.setItem(STORAGE_VIEW_MODE, mode);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function loadSessionOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_SESSION_ORDER);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return sanitizeSessionOrder(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return [];
+  }
+}
+
+function saveSessionOrder(order: readonly string[]): void {
+  try {
+    localStorage.setItem(STORAGE_SESSION_ORDER, JSON.stringify(order));
   } catch {
     // Ignore storage write errors
   }
@@ -453,6 +500,8 @@ export class VoxLoopStore {
   selectedMessageId = $state<string | null>(null);
   selectedDispatchId = $state<string | null>(null);
   activeThreadPeer = $state<string | null>(null);
+  viewMode = $state<ViewMode>('inbox');
+  sessionOrder = $state<string[]>([]);
   connectionState = $state<ConnectionState>('connecting');
   serverConfig = $state<ServerConfigInfo | null>(null);
   configError = $state<string | null>(null);
@@ -551,6 +600,7 @@ export class VoxLoopStore {
   private disposed = false;
   private sharedAttachmentBound = false;
   private threadAutoPinnedPeer: string | null = null;
+  private sessionOrderMutationSeq = 0;
 
   private readonly handleSharedAttachmentEvent = (ev: Event): void => {
     if (this.disposed) return;
@@ -647,6 +697,8 @@ export class VoxLoopStore {
     this.deviceLabel = defaultDeviceLabel(this.platform);
     this.settings = loadSettings(this.platform);
     this.lastIntroVoice = loadLastIntroVoice();
+    this.viewMode = loadViewMode();
+    this.sessionOrder = loadSessionOrder();
     applyTheme(this.settings.theme);
 
     if (typeof window !== 'undefined') {
@@ -928,10 +980,14 @@ export class VoxLoopStore {
   openSessionThread(peer: string): void {
     const cleanPeer = peer.trim();
     if (!cleanPeer) return;
+    this.activeTab = 'queue';
+    this.bindSessionThread(cleanPeer);
+  }
+
+  private bindSessionThread(cleanPeer: string): void {
     this.activeThreadPeer = cleanPeer;
     this.selectedDispatchId = null;
     this.settingsOpen = false;
-    this.activeTab = 'queue';
 
     const peerMessages = this.messages.filter((m) => m.agent_peer === cleanPeer);
     const waitingAsk = peerMessages.find((m) => m.status === 'waiting' && m.mode === 'ask');
@@ -956,7 +1012,8 @@ export class VoxLoopStore {
       ...baseSession,
       project: baseSession.project || latestMsg?.project || latestDisp?.project || '',
       host: baseSession.host || latestMsg?.host || '',
-      harness: baseSession.harness !== 'other' ? baseSession.harness : (latestMsg?.harness ?? 'other'),
+      harness:
+        baseSession.harness !== 'other' ? baseSession.harness : (latestMsg?.harness ?? 'other'),
     };
     this.pinnedDispatchTarget = targetSession;
     this.threadAutoPinnedPeer = cleanPeer;
@@ -965,6 +1022,89 @@ export class VoxLoopStore {
 
   closeSessionThread(): void {
     this.clearThreadViewState();
+  }
+
+  setViewMode(mode: ViewMode): void {
+    if (mode === 'chat') {
+      this.openChatView();
+      return;
+    }
+    this.viewMode = 'inbox';
+    saveViewMode('inbox');
+    this.settingsOpen = false;
+    this.closeSessionThread();
+  }
+
+  openChatView(peer?: string): void {
+    this.viewMode = 'chat';
+    saveViewMode('chat');
+    this.settingsOpen = false;
+
+    const explicitPeer = peer?.trim();
+    if (explicitPeer) {
+      this.selectChatSession(explicitPeer);
+      return;
+    }
+
+    const isSplitViewport =
+      typeof window === 'undefined' ||
+      typeof window.innerWidth !== 'number' ||
+      window.innerWidth >= SPLIT_VIEW_MIN_WIDTH;
+
+    if (isSplitViewport) {
+      const ordered = orderSessionOptions(
+        buildSessionHistoryOptions(
+          this.sessions,
+          this.messages,
+          this.dispatches,
+          this.sessionNicknames,
+        ),
+        this.sessionOrder,
+      );
+      const fallbackPeer =
+        this.activeThreadPeer ||
+        this.activeMessage?.agent_peer ||
+        ordered[0]?.peer ||
+        null;
+      if (fallbackPeer) {
+        this.selectChatSession(fallbackPeer);
+        return;
+      }
+    } else if (this.activeThreadPeer) {
+      this.selectChatSession(this.activeThreadPeer);
+      return;
+    }
+
+    void this.refreshSessions();
+  }
+
+  selectChatSession(peer: string | null): void {
+    if (!peer || !peer.trim()) {
+      this.clearThreadViewState();
+      return;
+    }
+    this.bindSessionThread(peer.trim());
+  }
+
+  async setSessionOrder(order: string[]): Promise<void> {
+    const next = sanitizeSessionOrder(order);
+    this.sessionOrder = next;
+    saveSessionOrder(next);
+    if (!this.canCompose) return;
+    const seq = ++this.sessionOrderMutationSeq;
+    try {
+      const res = await updateDispatchConfig(this.baseUrl, { session_order: next });
+      if (seq === this.sessionOrderMutationSeq) {
+        this.applyDispatchConfig(res);
+      }
+    } catch (err) {
+      if (seq === this.sessionOrderMutationSeq) {
+        this.showToast(
+          err instanceof Error ? err.message : 'Could not sync session order.',
+          'error',
+        );
+      }
+    }
   }
 
   private clearThreadViewState(): void {
@@ -1135,11 +1275,12 @@ export class VoxLoopStore {
         this.applyDispatchConfig(dispatchCfg);
       }
       if (this.pinnedDispatchTarget) {
-        const refreshed = list.find(
-          (s) =>
-            s.peer === this.pinnedDispatchTarget?.peer &&
-            s.source === this.pinnedDispatchTarget?.source,
-        );
+        const refreshed =
+          list.find(
+            (s) =>
+              s.peer === this.pinnedDispatchTarget?.peer &&
+              s.source === this.pinnedDispatchTarget?.source,
+          ) ?? list.find((s) => s.peer === this.pinnedDispatchTarget?.peer);
         if (refreshed) {
           this.pinnedDispatchTarget = refreshed;
         }
@@ -1189,10 +1330,15 @@ export class VoxLoopStore {
     const found = this.messages.find((m) => m.id === id);
     if (found) {
       this.selectedDispatchId = null;
-      this.selectedMessageId = found.id;
       this.settingsOpen = false;
-      this.activeTab = 'queue';
       this.pendingDeepLinkId = null;
+      if (this.viewMode === 'chat') {
+        this.selectChatSession(found.agent_peer);
+        this.selectedMessageId = found.id;
+      } else {
+        this.selectedMessageId = found.id;
+        this.activeTab = 'queue';
+      }
     } else {
       this.pendingDeepLinkId = id;
     }
@@ -2831,6 +2977,11 @@ export class VoxLoopStore {
     if (cfg.session_nicknames !== undefined) {
       this.sessionNicknames = { ...cfg.session_nicknames };
     }
+    if (Array.isArray(cfg.session_order)) {
+      const sanitized = sanitizeSessionOrder(cfg.session_order);
+      this.sessionOrder = sanitized;
+      saveSessionOrder(sanitized);
+    }
   }
 
   async setDefaultDispatchTarget(target: string | null): Promise<boolean> {
@@ -3090,7 +3241,15 @@ export class VoxLoopStore {
         ) {
           this.selectedDispatchId = null;
         }
-        if (
+        if (this.activeThreadPeer) {
+          const peerMsgs = this.messages.filter((m) => m.agent_peer === this.activeThreadPeer);
+          const currentStillValid = peerMsgs.some((m) => m.id === this.selectedMessageId);
+          if (!currentStillValid) {
+            const waitingAsk = peerMsgs.find((m) => m.status === 'waiting' && m.mode === 'ask');
+            const waitingAny = waitingAsk ?? peerMsgs.find((m) => m.status === 'waiting');
+            this.selectedMessageId = waitingAny?.id ?? peerMsgs[0]?.id ?? null;
+          }
+        } else if (
           !this.selectedMessageId ||
           !this.messages.some((m) => m.id === this.selectedMessageId)
         ) {
@@ -3107,7 +3266,8 @@ export class VoxLoopStore {
           !this.activeDispatch &&
             this.activeMessage &&
             this.activeMessage.status === 'waiting' &&
-            this.activeMessage.mode === 'ask',
+            this.activeMessage.mode === 'ask' &&
+            (!this.activeThreadPeer || this.activeMessage.agent_peer === this.activeThreadPeer),
         );
         this.upsertMessage(event.message);
         this.setUnreadCount(event.unread_count);
@@ -3203,6 +3363,15 @@ export class VoxLoopStore {
 
       case 'dnd_changed': {
         this.updateLocalDnd(event.device_id, event.enabled);
+        break;
+      }
+
+      case 'session_order_updated': {
+        if (Array.isArray(event.session_order)) {
+          const sanitized = sanitizeSessionOrder(event.session_order);
+          this.sessionOrder = sanitized;
+          saveSessionOrder(sanitized);
+        }
         break;
       }
 

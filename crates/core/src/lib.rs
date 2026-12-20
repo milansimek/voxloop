@@ -840,6 +840,8 @@ pub struct DispatchConfigResponse {
     pub friendly_names_enabled: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub session_nicknames: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -850,6 +852,8 @@ pub struct UpdateDispatchConfigRequest {
     pub friendly_names_enabled: Option<bool>,
     #[serde(default)]
     pub session_nickname: Option<SessionNicknameUpdate>,
+    #[serde(default)]
+    pub session_order: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -911,6 +915,9 @@ pub enum StreamEvent {
     DndChanged {
         device_id: String,
         enabled: bool,
+    },
+    SessionOrderUpdated {
+        session_order: Vec<String>,
     },
     OpenUrl(OpenUrlEvent),
 }

@@ -1,0 +1,408 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import { createServer } from 'vite';
+
+const memoryStorage = new Map();
+globalThis.localStorage = {
+  getItem: (k) => (memoryStorage.has(k) ? memoryStorage.get(k) : null),
+  setItem: (k, v) => {
+    memoryStorage.set(k, String(v));
+  },
+  removeItem: (k) => {
+    memoryStorage.delete(k);
+  },
+  clear: () => {
+    memoryStorage.clear();
+  },
+};
+
+globalThis.document = {
+  title: '',
+  documentElement: { dataset: {} },
+};
+
+globalThis.window = globalThis;
+globalThis.location = { search: '', origin: 'http://127.0.0.1:8787', href: 'http://127.0.0.1:8787/' };
+globalThis.innerWidth = 800;
+
+let viteServer;
+let buildSessionHistoryOptions;
+let sanitizeSessionOrder;
+let orderSessionOptions;
+let reorderSessionList;
+let VoxLoopStore;
+let originalFetch;
+
+function makeOption(overrides = {}) {
+  return {
+    peer: overrides.peer ?? 'alpha-agent',
+    label: overrides.label ?? 'Alpha',
+    nickname: overrides.nickname ?? null,
+    project: overrides.project ?? 'Alpha Project',
+    listening: overrides.listening ?? true,
+    turnCount: overrides.turnCount ?? 1,
+    waitingCount: overrides.waitingCount ?? 0,
+    lastActivityAt: overrides.lastActivityAt ?? '2026-12-20T00:10:00.000Z',
+    lastPreview: overrides.lastPreview ?? 'Ready for review.',
+  };
+}
+
+function makeMessage(overrides = {}) {
+  return {
+    id: overrides.id ?? 'msg-1',
+    mode: overrides.mode ?? 'notify',
+    status: overrides.status ?? 'waiting',
+    agent_peer: overrides.agent_peer ?? 'alpha-agent',
+    harness: overrides.harness ?? 'agy',
+    host: overrides.host ?? 'dev-box',
+    project: overrides.project ?? 'Alpha Project',
+    session_title: overrides.session_title ?? 'Alpha',
+    spoken_text: overrides.spoken_text ?? 'Build finished cleanly.',
+    lang: 'en',
+    voice_id: 'us_warm_female',
+    choices: overrides.choices ?? [],
+    created_at: overrides.created_at ?? '2026-12-20T00:10:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeSession(overrides = {}) {
+  return {
+    id: overrides.id ?? `voxloop:${overrides.peer ?? 'alpha-agent'}`,
+    peer: overrides.peer ?? 'alpha-agent',
+    harness: overrides.harness ?? 'agy',
+    host: overrides.host ?? 'dev-box',
+    project: overrides.project ?? 'Alpha Project',
+    title: overrides.title ?? 'Alpha',
+    nickname: overrides.nickname ?? null,
+    source: overrides.source ?? 'voxloop',
+    listening: overrides.listening ?? true,
+    last_seen_at: overrides.last_seen_at ?? '2026-12-20T00:10:00.000Z',
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+describe('Conversations (Chat) View ordering, previews, and store sync', () => {
+  before(async () => {
+    originalFetch = globalThis.fetch;
+    viteServer = await createServer({
+      root: new URL('..', import.meta.url).pathname,
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'silent',
+    });
+    const convMod = await viteServer.ssrLoadModule('/src/lib/conversation.ts');
+    buildSessionHistoryOptions = convMod.buildSessionHistoryOptions;
+    sanitizeSessionOrder = convMod.sanitizeSessionOrder;
+    orderSessionOptions = convMod.orderSessionOptions;
+    reorderSessionList = convMod.reorderSessionList;
+
+    const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
+    VoxLoopStore = storeMod.VoxLoopStore;
+  });
+
+  after(async () => {
+    globalThis.fetch = originalFetch;
+    if (viteServer) {
+      await viteServer.close();
+    }
+  });
+
+  beforeEach(() => {
+    memoryStorage.clear();
+    globalThis.innerWidth = 800;
+    globalThis.fetch = originalFetch;
+  });
+
+  it('sanitizes session order by trimming, dropping blanks, and keeping first occurrence', () => {
+    assert.deepEqual(
+      sanitizeSessionOrder(['  alpha-agent ', '', 'beta-agent', 'alpha-agent', '   ', 'gamma-agent', 'beta-agent']),
+      ['alpha-agent', 'beta-agent', 'gamma-agent'],
+    );
+  });
+
+  it('preserves exact fixed savedOrder regardless of newer activity or unread counts and appends unseen sessions deterministically', () => {
+    const options = [
+      makeOption({
+        peer: 'gamma-agent',
+        label: 'Gamma',
+        waitingCount: 5,
+        lastActivityAt: '2026-12-20T01:59:00.000Z',
+        listening: true,
+      }),
+      makeOption({
+        peer: 'alpha-agent',
+        label: 'Alpha',
+        waitingCount: 0,
+        lastActivityAt: '2026-12-20T00:01:00.000Z',
+        listening: false,
+      }),
+      makeOption({
+        peer: 'unseen-zeta',
+        label: 'zeta',
+        waitingCount: 3,
+        lastActivityAt: '2026-12-20T01:58:00.000Z',
+        listening: true,
+      }),
+      makeOption({
+        peer: 'unseen-delta',
+        label: 'Delta',
+        waitingCount: 0,
+        lastActivityAt: null,
+        listening: true,
+      }),
+      makeOption({
+        peer: 'unseen-idle-a',
+        label: 'Apex',
+        waitingCount: 9,
+        lastActivityAt: '2026-12-20T02:00:00.000Z',
+        listening: false,
+      }),
+      makeOption({
+        peer: 'beta-agent',
+        label: 'Beta',
+        waitingCount: 1,
+        lastActivityAt: '2026-12-20T00:30:00.000Z',
+        listening: true,
+      }),
+    ];
+
+    const savedOrder = ['alpha-agent', 'beta-agent', 'gamma-agent'];
+    const ordered = orderSessionOptions(options, savedOrder);
+
+    assert.deepEqual(
+      ordered.map((o) => o.peer),
+      [
+        // Fixed saved order first, even though gamma has 5 unread & latest timestamp
+        'alpha-agent',
+        'beta-agent',
+        'gamma-agent',
+        // Unseen sessions after pinned ones: listening first (Delta, zeta), then idle (Apex)
+        'unseen-delta',
+        'unseen-zeta',
+        'unseen-idle-a',
+      ],
+    );
+
+    // Simulating a brand-new message arriving on gamma-agent and unseen-idle-a must NOT move rows
+    const updatedOptions = options.map((o) =>
+      o.peer === 'gamma-agent'
+        ? { ...o, waitingCount: 12, lastActivityAt: '2026-12-20T05:00:00.000Z' }
+        : o,
+    );
+    const orderedAfterBurst = orderSessionOptions(updatedOptions, savedOrder);
+    assert.deepEqual(
+      orderedAfterBurst.map((o) => o.peer),
+      ordered.map((o) => o.peer),
+    );
+  });
+
+  it('reorders session lists up and down and handles out-of-range or no-op moves safely', () => {
+    const base = ['alpha', 'beta', 'gamma', 'delta'];
+
+    assert.deepEqual(reorderSessionList(base, 0, 2), ['beta', 'gamma', 'alpha', 'delta']);
+    assert.deepEqual(reorderSessionList(base, 3, 1), ['alpha', 'delta', 'beta', 'gamma']);
+    assert.deepEqual(reorderSessionList(base, 1, 1), ['alpha', 'beta', 'gamma', 'delta']);
+    assert.deepEqual(reorderSessionList(base, -1, 2), ['alpha', 'beta', 'gamma', 'delta']);
+    assert.deepEqual(reorderSessionList(base, 0, 99), ['alpha', 'beta', 'gamma', 'delta']);
+    assert.deepEqual(reorderSessionList(base, 1.5, 2), ['alpha', 'beta', 'gamma', 'delta']);
+    // Original array must not be mutated
+    assert.deepEqual(base, ['alpha', 'beta', 'gamma', 'delta']);
+  });
+
+  it('builds rich lastPreview snippets for agent messages, user replies, and attachment-only turns', () => {
+    const sessions = [
+      makeSession({ peer: 's-agent', title: 'Agent Turn' }),
+      makeSession({ peer: 's-user', title: 'User Turn' }),
+      makeSession({ peer: 's-img', title: 'Image Turn' }),
+      makeSession({ peer: 's-empty', title: 'Empty Listening' }),
+    ];
+    const messages = [
+      makeMessage({
+        id: 'm-1',
+        agent_peer: 's-agent',
+        spoken_text: '  Deployment   succeeded   on staging.  ',
+        created_at: '2026-12-20T00:10:00.000Z',
+      }),
+      makeMessage({
+        id: 'm-2',
+        agent_peer: 's-user',
+        status: 'replied',
+        spoken_text: 'Run tests?',
+        reply_text: 'Yes, run integration tests.',
+        created_at: '2026-12-20T00:10:00.000Z',
+        replied_at: '2026-12-20T00:11:00.000Z',
+      }),
+    ];
+    const dispatches = [
+      {
+        id: 'd-img',
+        peer: 's-img',
+        source: 'voxloop',
+        text: '',
+        delivered: true,
+        created_at: '2026-12-20T00:12:00.000Z',
+        attachments: [
+          {
+            id: 'att-1',
+            url: '/api/v1/voice/attachments/att-1',
+            mime: 'image/png',
+            bytes: 4096,
+            filename: 'screen.png',
+          },
+        ],
+      },
+    ];
+
+    const opts = buildSessionHistoryOptions(sessions, messages, dispatches);
+    const byPeer = new Map(opts.map((o) => [o.peer, o]));
+
+    assert.equal(byPeer.get('s-agent')?.lastPreview, 'Deployment succeeded on staging.');
+    assert.equal(byPeer.get('s-user')?.lastPreview, 'You: Yes, run integration tests.');
+    assert.equal(byPeer.get('s-img')?.lastPreview, 'You: 1 image');
+    assert.equal(byPeer.get('s-empty')?.lastPreview, null);
+  });
+
+  it('syncs sessionOrder from GET /dispatch/config, updates optimistically + PUTs on setSessionOrder, and applies session_order_updated SSE live without losing viewMode or activeThreadPeer', async () => {
+    const requests = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      const method = (init.method ?? 'GET').toUpperCase();
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ url: urlStr, method, body });
+
+      if (urlStr.endsWith('/api/v1/voice/sessions') && method === 'GET') {
+        return jsonResponse([
+          makeSession({ peer: 'alpha-agent', title: 'Alpha' }),
+          makeSession({ peer: 'beta-agent', title: 'Beta' }),
+          makeSession({ peer: 'gamma-agent', title: 'Gamma' }),
+        ]);
+      }
+
+      if (urlStr.endsWith('/api/v1/voice/dispatch/config') && method === 'GET') {
+        return jsonResponse({
+          default_target: null,
+          friendly_names_enabled: false,
+          session_nicknames: {},
+          session_order: ['beta-agent', 'alpha-agent'],
+        });
+      }
+
+      if (urlStr.endsWith('/api/v1/voice/dispatch/config') && method === 'PUT') {
+        return jsonResponse({
+          default_target: null,
+          friendly_names_enabled: false,
+          session_nicknames: {},
+          session_order: body.session_order,
+        });
+      }
+
+      return jsonResponse({}, 404);
+    };
+
+    const store = new VoxLoopStore();
+    assert.equal(store.viewMode, 'inbox');
+    assert.deepEqual(store.sessionOrder, []);
+
+    // Refresh loads session_order from GET /dispatch/config
+    await store.refreshSessions();
+    assert.deepEqual(store.sessionOrder, ['beta-agent', 'alpha-agent']);
+    assert.deepEqual(
+      JSON.parse(globalThis.localStorage.getItem('voxloop.sessionOrder')),
+      ['beta-agent', 'alpha-agent'],
+    );
+
+    // Switch to Chat view -> persists viewMode & auto-selects first session in fixed order (beta-agent)
+    store.openChatView();
+    assert.equal(store.viewMode, 'chat');
+    assert.equal(globalThis.localStorage.getItem('voxloop.viewMode'), 'chat');
+    assert.equal(store.activeThreadPeer, 'beta-agent');
+    assert.equal(store.pinnedDispatchTarget?.peer, 'beta-agent');
+
+    // Optimistic reorder via setSessionOrder updates state & localStorage immediately and calls PUT
+    const putPromise = store.setSessionOrder(['gamma-agent', 'beta-agent', 'alpha-agent', 'gamma-agent']);
+    assert.deepEqual(store.sessionOrder, ['gamma-agent', 'beta-agent', 'alpha-agent']);
+    assert.deepEqual(
+      JSON.parse(globalThis.localStorage.getItem('voxloop.sessionOrder')),
+      ['gamma-agent', 'beta-agent', 'alpha-agent'],
+    );
+    await putPromise;
+
+    const putReq = requests.find(
+      (r) => r.method === 'PUT' && r.url.endsWith('/api/v1/voice/dispatch/config'),
+    );
+    assert.ok(putReq, 'expected PUT /api/v1/voice/dispatch/config request');
+    assert.deepEqual(putReq.body, {
+      session_order: ['gamma-agent', 'beta-agent', 'alpha-agent'],
+    });
+
+    // Live SSE event from another device updates sessionOrder without disturbing viewMode or activeThreadPeer
+    store.applyStreamEvent({
+      type: 'session_order_updated',
+      session_order: ['alpha-agent', 'gamma-agent', 'beta-agent'],
+    });
+    assert.deepEqual(store.sessionOrder, ['alpha-agent', 'gamma-agent', 'beta-agent']);
+    assert.equal(store.viewMode, 'chat');
+    assert.equal(store.activeThreadPeer, 'beta-agent');
+    assert.deepEqual(
+      JSON.parse(globalThis.localStorage.getItem('voxloop.sessionOrder')),
+      ['alpha-agent', 'gamma-agent', 'beta-agent'],
+    );
+
+    // Incoming notification from another session must NOT steal activeThreadPeer
+    store.applyStreamEvent({
+      type: 'message_created',
+      unread_count: 1,
+      message: makeMessage({
+        id: 'm-other',
+        agent_peer: 'alpha-agent',
+        mode: 'notify',
+        status: 'waiting',
+        spoken_text: 'Background update from alpha',
+      }),
+    });
+    assert.equal(store.activeThreadPeer, 'beta-agent');
+    assert.equal(store.pinnedDispatchTarget?.peer, 'beta-agent');
+
+    // Switching back to Inbox closes activeThreadPeer cleanly
+    store.setViewMode('inbox');
+    assert.equal(store.viewMode, 'inbox');
+    assert.equal(globalThis.localStorage.getItem('voxloop.viewMode'), 'inbox');
+    assert.equal(store.activeThreadPeer, null);
+    assert.equal(store.pinnedDispatchTarget, null);
+  });
+
+  it('keeps local optimistic sessionOrder intact if PUT /dispatch/config fails while offline', async () => {
+    globalThis.fetch = async () => {
+      throw new Error('Network offline');
+    };
+
+    const store = new VoxLoopStore();
+    await store.setSessionOrder(['beta-agent', 'alpha-agent']);
+
+    assert.deepEqual(store.sessionOrder, ['beta-agent', 'alpha-agent']);
+    assert.deepEqual(
+      JSON.parse(globalThis.localStorage.getItem('voxloop.sessionOrder')),
+      ['beta-agent', 'alpha-agent'],
+    );
+    assert.equal(store.toast?.tone, 'error');
+  });
+
+  it('restores persisted viewMode and sessionOrder from localStorage on startup', () => {
+    globalThis.localStorage.setItem('voxloop.viewMode', 'chat');
+    globalThis.localStorage.setItem(
+      'voxloop.sessionOrder',
+      JSON.stringify(['gamma-agent', 'alpha-agent']),
+    );
+
+    const store = new VoxLoopStore();
+    assert.equal(store.viewMode, 'chat');
+    assert.deepEqual(store.sessionOrder, ['gamma-agent', 'alpha-agent']);
+  });
+});

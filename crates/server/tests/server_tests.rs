@@ -2094,6 +2094,7 @@ async fn dispatch_default_target_config_persists_routes_unaddressed_and_clears()
             default_target: Some("Main Antigravity".to_string()),
             friendly_names_enabled: None,
             session_nickname: None,
+            session_order: None,
         })
         .send()
         .await
@@ -2108,6 +2109,7 @@ async fn dispatch_default_target_config_persists_routes_unaddressed_and_clears()
             default_target: Some("  Main Antigravity  ".to_string()),
             friendly_names_enabled: None,
             session_nickname: None,
+            session_order: None,
         })
         .send()
         .await
@@ -2248,6 +2250,7 @@ async fn dispatch_default_target_config_persists_routes_unaddressed_and_clears()
             default_target: Some("".to_string()),
             friendly_names_enabled: None,
             session_nickname: None,
+            session_order: None,
         })
         .send()
         .await
@@ -3727,6 +3730,7 @@ async fn stage2_llm_dispatch_routes_semantic_validates_allowlist_and_falls_back_
             default_target: Some("Main Antigravity".to_string()),
             friendly_names_enabled: None,
             session_nickname: None,
+            session_order: None,
         })
         .send()
         .await
@@ -4211,6 +4215,7 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
             default_target: None,
             friendly_names_enabled: Some(true),
             session_nickname: None,
+            session_order: None,
         })
         .send()
         .await
@@ -4256,6 +4261,7 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
                 peer: "   ".to_string(),
                 nickname: Some("Maya".to_string()),
             }),
+            session_order: None,
         })
         .send()
         .await
@@ -4272,6 +4278,7 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
                 peer: peer_b.clone(),
                 nickname: Some("  Maya  ".to_string()),
             }),
+            session_order: None,
         })
         .send()
         .await
@@ -4423,6 +4430,7 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
                 peer: peer_b.clone(),
                 nickname: Some("auto".to_string()),
             }),
+            session_order: None,
         })
         .send()
         .await
@@ -4440,6 +4448,7 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
             default_target: None,
             friendly_names_enabled: Some(false),
             session_nickname: None,
+            session_order: None,
         })
         .send()
         .await
@@ -9731,4 +9740,188 @@ async fn assigned_voice_and_style_hint_propagate_to_register_create_and_wait_res
         waited.voice_style_hint.as_deref(),
         Some("Deliver updates with upbeat stadium energy and crisp punchy sentences.")
     );
+}
+
+#[tokio::test]
+async fn dispatch_config_session_order_persists_sanitizes_and_emits_sse() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("order-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+
+    // 1. GET /dispatch/config initially has empty session_order (omitted when empty)
+    let initial_body = client
+        .get(format!("{base}/dispatch/config"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !initial_body.contains("\"session_order\""),
+        "empty session_order should be omitted from JSON, got: {initial_body}"
+    );
+    let initial_cfg: DispatchConfigResponse = serde_json::from_str(&initial_body).unwrap();
+    assert!(initial_cfg.session_order.is_empty());
+
+    // Pre-populate default_target, friendly_names_enabled, and session_nicknames
+    let seeded: DispatchConfigResponse = client
+        .put(format!("{base}/dispatch/config"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&UpdateDispatchConfigRequest {
+            default_target: Some("peer-a".to_string()),
+            friendly_names_enabled: Some(true),
+            session_nickname: Some(SessionNicknameUpdate {
+                peer: "peer-a".to_string(),
+                nickname: Some("Nova".to_string()),
+            }),
+            session_order: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seeded.default_target.as_deref(), Some("peer-a"));
+    assert!(seeded.friendly_names_enabled);
+    assert_eq!(
+        seeded.session_nicknames.get("peer-a").map(String::as_str),
+        Some("Nova")
+    );
+    assert!(seeded.session_order.is_empty());
+
+    // Connect SSE stream and consume initial QueueSnapshot
+    let mut sse_resp = client
+        .get(format!("{base}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    match next_sse_data_event(&mut sse_resp).await {
+        StreamEvent::QueueSnapshot { .. } => {}
+        other => panic!("expected QueueSnapshot, got: {other:?}"),
+    }
+
+    // 2. PUT with ONLY session_order trims, drops empty, deduplicates preserving first occurrence,
+    // preserves all other dispatch settings, and emits session_order_updated over SSE
+    let updated: DispatchConfigResponse = client
+        .put(format!("{base}/dispatch/config"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({
+            "session_order": [" peer-b ", "peer-a", "peer-b", "", "   "]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated.session_order, vec!["peer-b", "peer-a"]);
+    assert_eq!(updated.default_target.as_deref(), Some("peer-a"));
+    assert!(updated.friendly_names_enabled);
+    assert_eq!(
+        updated.session_nicknames.get("peer-a").map(String::as_str),
+        Some("Nova")
+    );
+
+    match next_sse_data_event(&mut sse_resp).await {
+        StreamEvent::SessionOrderUpdated { session_order } => {
+            assert_eq!(session_order, vec!["peer-b", "peer-a"]);
+        }
+        other => panic!("expected SessionOrderUpdated, got: {other:?}"),
+    }
+
+    // Verify persistence on GET /dispatch/config
+    let persisted: DispatchConfigResponse = client
+        .get(format!("{base}/dispatch/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(persisted.session_order, vec!["peer-b", "peer-a"]);
+    assert_eq!(persisted.default_target.as_deref(), Some("peer-a"));
+    assert!(persisted.friendly_names_enabled);
+    assert_eq!(
+        persisted.session_nicknames.get("peer-a").map(String::as_str),
+        Some("Nova")
+    );
+
+    // 3. Cap at 500 entries
+    let oversized: Vec<String> = (0..505).map(|i| format!("peer-{i}")).collect();
+    let capped: DispatchConfigResponse = client
+        .put(format!("{base}/dispatch/config"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "session_order": oversized }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(capped.session_order.len(), 500);
+    assert_eq!(capped.session_order[0], "peer-0");
+    assert_eq!(capped.session_order[499], "peer-499");
+    match next_sse_data_event(&mut sse_resp).await {
+        StreamEvent::SessionOrderUpdated { session_order } => {
+            assert_eq!(session_order.len(), 500);
+        }
+        other => panic!("expected capped SessionOrderUpdated, got: {other:?}"),
+    }
+
+    // 4. PUT with {"session_order": []} clears it cleanly while preserving other settings and emitting SSE
+    let cleared: DispatchConfigResponse = client
+        .put(format!("{base}/dispatch/config"))
+        .header("sec-fetch-site", "same-origin")
+        .json(&serde_json::json!({ "session_order": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cleared.session_order.is_empty());
+    assert_eq!(cleared.default_target.as_deref(), Some("peer-a"));
+    assert!(cleared.friendly_names_enabled);
+    assert_eq!(
+        cleared.session_nicknames.get("peer-a").map(String::as_str),
+        Some("Nova")
+    );
+
+    match next_sse_data_event(&mut sse_resp).await {
+        StreamEvent::SessionOrderUpdated { session_order } => {
+            assert!(session_order.is_empty());
+        }
+        other => panic!("expected empty SessionOrderUpdated, got: {other:?}"),
+    }
+
+    let after_clear_body = client
+        .get(format!("{base}/dispatch/config"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !after_clear_body.contains("\"session_order\""),
+        "cleared session_order should be omitted from JSON, got: {after_clear_body}"
+    );
+    let after_clear: DispatchConfigResponse = serde_json::from_str(&after_clear_body).unwrap();
+    assert!(after_clear.session_order.is_empty());
+    assert_eq!(after_clear.default_target.as_deref(), Some("peer-a"));
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import ConversationsView from './components/ConversationsView.svelte';
   import Header from './components/Header.svelte';
   import MessageDeck from './components/MessageDeck.svelte';
   import QueueList from './components/QueueList.svelte';
@@ -993,7 +994,11 @@
         } else if (store.settingsOpen) {
           store.settingsOpen = false;
         } else if (store.activeThreadPeer) {
-          store.closeSessionThread();
+          if (store.viewMode === 'inbox') {
+            store.closeSessionThread();
+          } else if (window.innerWidth < 580) {
+            store.selectChatSession(null);
+          }
         }
         return;
       }
@@ -1001,7 +1006,7 @@
       if (
         !isEditable &&
         !store.settingsOpen &&
-        store.activeTab === 'queue' &&
+        (store.viewMode === 'chat' || store.activeTab === 'queue') &&
         !store.activeDispatch &&
         ev.key.toLowerCase() === 'r'
       ) {
@@ -1143,11 +1148,12 @@
   data-desktop-popover={store.desktopRuntime}
   data-native-android={store.nativeAndroidRuntime}
   data-window-mode={store.desktopRuntime ? store.settings.windowMode : 'web'}
+  data-view-mode={store.viewMode}
 >
   <main class="vi-shell" aria-label="VoxLoop dispatch console">
     <Header {store} />
 
-    {#if !store.settingsOpen}
+    {#if !store.settingsOpen && store.viewMode === 'inbox'}
       <nav class="vi-tabs" aria-label="Primary sections">
         <div class="vi-tab-seg" role="tablist" aria-label="Views">
           <button
@@ -1216,6 +1222,13 @@
     {#if store.settingsOpen}
       <div class="vi-settings-viewport">
         <SettingsPanel {store} {uiZoom} onSetUiZoom={(z) => void applyUiZoom(z, true)} />
+      </div>
+    {:else if store.viewMode === 'chat'}
+      <div class="vi-main-workspace vi-chat-workspace" data-view="chat">
+        <ConversationsView {store} {audio} />
+        <div class="vi-workspace-composer">
+          <ReplyConsole {store} {ptt} {vad} {audio} />
+        </div>
       </div>
     {:else}
       <div class="vi-main-workspace" data-tab={store.activeTab}>

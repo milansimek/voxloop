@@ -120,10 +120,62 @@
     </div>
   </div>
 
+  <div class="vi-view-switch" role="group" aria-label="View mode" data-no-drag>
+    <button
+      type="button"
+      class="vi-view-btn"
+      data-no-drag
+      aria-pressed={!store.settingsOpen && store.viewMode === 'inbox'}
+      title="Queue & Inbox view"
+      onclick={() => store.setViewMode('inbox')}
+    >
+      <svg
+        class="vi-view-ico"
+        width="12"
+        height="12"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.1"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+        <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+      </svg>
+      <span>Inbox</span>
+    </button>
+    <button
+      type="button"
+      class="vi-view-btn"
+      data-no-drag
+      aria-pressed={!store.settingsOpen && store.viewMode === 'chat'}
+      title="Fixed-order Conversations view"
+      onclick={() => store.setViewMode('chat')}
+    >
+      <svg
+        class="vi-view-ico"
+        width="12"
+        height="12"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.1"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+      </svg>
+      <span>Chat</span>
+    </button>
+  </div>
+
   <div class="vi-tools">
     <button
       type="button"
-      class="vi-pill-btn"
+      class="vi-pill-btn vi-speaker-pill"
       data-active={store.isActiveSpeaker}
       aria-pressed={store.isActiveSpeaker}
       title={store.isActiveSpeaker
@@ -132,7 +184,27 @@
       onclick={() => void store.toggleActiveSpeaker()}
     >
       <span class="vi-dot" aria-hidden="true"></span>
-      <span>
+      <svg
+        class="vi-speaker-ico"
+        width="13"
+        height="13"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.1"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+        {#if store.isActiveSpeaker}
+          <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+        {:else}
+          <line x1="22" y1="9" x2="16" y2="15" />
+          <line x1="16" y1="9" x2="22" y2="15" />
+        {/if}
+      </svg>
+      <span class="vi-speaker-label">
         {#if store.isActiveSpeaker}
           Speaking<span class="vi-speaker-suffix">{' '}here</span>
         {:else}
@@ -297,9 +369,74 @@
     flex-shrink: 0;
   }
 
-  @media (max-width: 450px) {
+  .vi-view-switch {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--vi-well);
+    border: 1px solid var(--vi-border);
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .vi-view-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--vi-muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    padding: 4px 8px;
+    border-radius: 6.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .vi-view-btn:hover:not([aria-pressed='true']) {
+    color: var(--vi-ink);
+  }
+
+  .vi-view-btn[aria-pressed='true'] {
+    background: var(--vi-surface);
+    color: var(--vi-ink);
+    border-color: var(--vi-border-strong);
+  }
+
+  .vi-view-ico {
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .vi-view-btn[aria-pressed='true'] .vi-view-ico {
+    color: var(--vi-accent);
+    opacity: 1;
+  }
+
+  .vi-speaker-ico {
+    display: none;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 560px) {
+    .vi-view-ico {
+      display: none;
+    }
+
+    .vi-view-btn {
+      padding: 4px 7px;
+      font-size: 11.5px;
+    }
+  }
+
+  @media (max-width: 480px) {
     .vi-head {
-      padding: 10px 11px;
+      padding: 10px 10px;
       gap: 6px;
     }
 
@@ -316,14 +453,14 @@
     }
   }
 
-  @media (max-width: 390px) {
+  @media (max-width: 420px) {
     .vi-head {
       padding: 9px 8px;
-      gap: 6px;
+      gap: 5px;
     }
 
     .vi-brand {
-      gap: 6px;
+      gap: 5px;
     }
 
     .vi-mark {
@@ -347,8 +484,13 @@
     }
 
     .vi-sub-row {
-      font-size: 10.5px;
+      font-size: 10px;
       gap: 4px;
+    }
+
+    .vi-view-btn {
+      padding: 3.5px 6px;
+      font-size: 11px;
     }
 
     .vi-tools {
@@ -358,6 +500,19 @@
     .vi-win-controls {
       gap: 3px;
       margin-left: 1px;
+    }
+
+    .vi-speaker-label {
+      display: none;
+    }
+
+    .vi-speaker-ico {
+      display: block;
+    }
+
+    .vi-speaker-pill {
+      padding: 4px 6px;
+      gap: 3px;
     }
 
     .vi-pill-btn {

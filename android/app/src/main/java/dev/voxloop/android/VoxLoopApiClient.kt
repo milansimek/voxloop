@@ -202,6 +202,15 @@ class VoxLoopApiClient {
         postJson("${serverUrl.trimEnd('/')}$API_PREFIX/messages/$encodedId/reply", token, body)
     }
 
+    fun dismissMessage(
+        serverUrl: String,
+        token: String,
+        messageId: String,
+    ) {
+        val encodedId = URLEncoder.encode(messageId, "UTF-8")
+        postJson("${serverUrl.trimEnd('/')}$API_PREFIX/messages/$encodedId/dismiss", token, JSONObject())
+    }
+
     fun matchDispatch(
         serverUrl: String,
         token: String,

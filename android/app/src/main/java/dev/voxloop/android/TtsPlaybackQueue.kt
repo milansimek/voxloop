@@ -67,6 +67,7 @@ class TtsPlaybackQueue(
                     if (!item.cancelled) {
                         playItem(item)
                     } else {
+                        itemsById.remove(item.messageId, item)
                         onItemFinished(item.messageId, true)
                     }
                 } catch (err: CancellationException) {
@@ -84,6 +85,10 @@ class TtsPlaybackQueue(
     fun currentMessageId(): String? = activeMessageId
 
     fun hasActiveOrQueuedItems(): Boolean = activeMessageId != null || itemsById.isNotEmpty()
+
+    fun isMessageActiveOrQueued(messageId: String): Boolean {
+        return activeMessageId == messageId || itemsById.containsKey(messageId)
+    }
 
     /**
      * Thread-safe turn-taking gate control.
@@ -279,6 +284,7 @@ class TtsPlaybackQueue(
 
     private suspend fun playItem(item: QueuedItem) {
         if (!canPlayItem()) {
+            itemsById.remove(item.messageId, item)
             onItemFinished(item.messageId, item.cancelled)
             return
         }
@@ -308,6 +314,7 @@ class TtsPlaybackQueue(
             if (activeMessageId == item.messageId) {
                 activeMessageId = null
             }
+            itemsById.remove(item.messageId, item)
             onItemFinished(item.messageId, item.cancelled)
         }
     }

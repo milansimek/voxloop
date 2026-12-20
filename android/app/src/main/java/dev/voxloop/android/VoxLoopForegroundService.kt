@@ -75,6 +75,7 @@ class VoxLoopForegroundService : Service() {
 
     private val openUrlDeduper = RecentUrlDeduper()
     private val waitingMessages = ConcurrentHashMap<String, TrackedWaitingMessage>()
+    private val notifyAutoAckTracker = NotifyAutoAckTracker()
     private val pendingPopoverLock = Any()
     private val pendingPopoverMessages = LinkedHashMap<String, BubblePopoverMessage>()
     private val stickyRouter = StickyConversationRouter(STICKY_TARGET_TTL_MS)
@@ -220,9 +221,10 @@ class VoxLoopForegroundService : Service() {
                 }
                 maybeUpdateNotification()
             },
-            onMessageFinished = { messageId, _ ->
+            onMessageFinished = { messageId, cancelled ->
                 removePendingPopover(messageId)
                 mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId) }
+                handlePlaybackFinishedForAutoAck(messageId, cancelled)
             },
         )
 
@@ -288,6 +290,7 @@ class VoxLoopForegroundService : Service() {
             ACTION_RECONFIGURE -> {
                 // Reload prefs below and reconnect if server URL or token changed.
                 lastKnownActiveSpeakerId = ""
+                notifyAutoAckTracker.clear()
                 clearStickyTarget()
             }
         }
@@ -381,6 +384,7 @@ class VoxLoopForegroundService : Service() {
         serviceDestroyed = true
         removeAllTempBalOverlays()
         clearPendingPopovers()
+        notifyAutoAckTracker.clear()
         hideFloatingBubbleImmediate()
         manualRecordingRequested.set(false)
         clearPendingRecordingAttachments()
@@ -1073,6 +1077,58 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
+    private fun isRecordingOrRoutingActive(): Boolean {
+        if (manualRecordingRequested.get()) return true
+        return synchronized(userSpeakingLock) {
+            vadSpeaking || manualRecording || activeTranscriptions > 0
+        }
+    }
+
+    private fun handlePlaybackFinishedForAutoAck(messageId: String, cancelled: Boolean) {
+        val state = VoxLoopStateBus.state.value
+        val toDismiss = notifyAutoAckTracker.onPlaybackFinished(
+            messageId = messageId,
+            cancelled = cancelled,
+            waitingMessages = waitingMessages.values,
+            isActiveSpeaker = state.isActiveSpeaker,
+            isRecordingActive = isRecordingOrRoutingActive(),
+            isMessageActiveOrQueued = { ttsPlayer.isMessageActiveOrQueued(it) },
+        )
+        if (toDismiss != null) {
+            autoDismissHeardNotify(toDismiss)
+        }
+    }
+
+    private fun autoAckSupersededHeardNotifies(newestId: String, isActiveSpeaker: Boolean) {
+        val toDismiss = notifyAutoAckTracker.findSupersededHeardNotifies(
+            newestId = newestId,
+            waitingMessages = waitingMessages.values,
+            isActiveSpeaker = isActiveSpeaker,
+            isRecordingActive = isRecordingOrRoutingActive(),
+            isMessageActiveOrQueued = { ttsPlayer.isMessageActiveOrQueued(it) },
+        )
+        for (oldId in toDismiss) {
+            autoDismissHeardNotify(oldId)
+        }
+    }
+
+    private fun autoDismissHeardNotify(messageId: String) {
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        val token = prefs.token
+        if (waitingMessages.remove(messageId) == null) return
+        removePendingPopover(messageId)
+        notifyAutoAckTracker.forget(messageId)
+        Log.d(TAG, "Auto-dismissing heard superseded notify id=$messageId")
+        scope.launch {
+            runCatching {
+                apiClient.dismissMessage(serverUrl, token, messageId)
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to auto-dismiss heard notify id=$messageId", err)
+            }
+        }
+    }
+
     private fun connectEventStream() {
         closeEventStream()
         val serverUrl = prefs.serverUrl
@@ -1213,6 +1269,7 @@ class VoxLoopForegroundService : Service() {
                 val msgId = if (msgObj != null) optNonNullString(msgObj, "id") else ""
                 if (msgId.isNotEmpty()) {
                     waitingMessages.remove(msgId)
+                    notifyAutoAckTracker.forget(msgId)
                     removePendingPopover(msgId)
                     ttsPlayer.cancelMessage(msgId)
                     mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
@@ -1224,6 +1281,7 @@ class VoxLoopForegroundService : Service() {
                 val msgId = optNonNullString(json, "id")
                 if (msgId.isNotEmpty()) {
                     waitingMessages.remove(msgId)
+                    notifyAutoAckTracker.forget(msgId)
                     removePendingPopover(msgId)
                     ttsPlayer.cancelMessage(msgId)
                     mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
@@ -1381,6 +1439,10 @@ class VoxLoopForegroundService : Service() {
                 TAG,
                 "message_created skipped TTS id=$id status=$status autoPlay=${prefs.autoPlayAudio} dnd=${state.dndEnabled} activeSpeaker=${state.isActiveSpeaker}",
             )
+        }
+
+        if (status == "waiting") {
+            autoAckSupersededHeardNotifies(newestId = id, isActiveSpeaker = state.isActiveSpeaker)
         }
     }
 
@@ -1893,6 +1955,7 @@ class VoxLoopForegroundService : Service() {
                     attachmentIds = attachmentIds,
                 )
                 waitingMessages.remove(decision.message.id)
+                notifyAutoAckTracker.forget(decision.message.id)
                 removePendingPopover(decision.message.id)
                 ttsPlayer.cancelMessage(decision.message.id)
                 mainHandler.post { floatingBubble?.dismissReplyPopover(decision.message.id) }

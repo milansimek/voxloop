@@ -135,6 +135,9 @@ object VoxLoopStateBus {
     private val _chatSwitchRequests = MutableStateFlow<ChatSwitchRequest?>(null)
     val chatSwitchRequests: StateFlow<ChatSwitchRequest?> = _chatSwitchRequests.asStateFlow()
 
+    private val _playbackRate = MutableStateFlow<Float?>(null)
+    val playbackRate: StateFlow<Float?> = _playbackRate.asStateFlow()
+
     private val foregroundFlag = AtomicBoolean(false)
     private val sharedAttachmentLock = Any()
     private val pendingSharedAttachments = ArrayList<StagedAttachment>()
@@ -211,6 +214,12 @@ object VoxLoopStateBus {
         }
     }
 
+    fun setPlaybackRate(rate: Float): Float {
+        val sanitized = VoxLoopPrefs.sanitizePlaybackRate(rate)
+        _playbackRate.value = sanitized
+        return sanitized
+    }
+
     private fun pruneExpiredSharedAttachmentsLocked(nowMs: Long) {
         val iterator = pendingSharedAttachments.iterator()
         while (iterator.hasNext()) {
@@ -228,5 +237,6 @@ object VoxLoopStateBus {
     fun reset() {
         _state.value = VoxLoopServiceState()
         _chatSwitchRequests.value = null
+        _playbackRate.value = null
     }
 }

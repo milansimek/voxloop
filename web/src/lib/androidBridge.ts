@@ -50,6 +50,8 @@ export interface VoxLoopAndroidBridgeApi {
   setWebMicActive?: (active: boolean) => void;
   getKeepScreenOn?: () => boolean;
   setKeepScreenOn?: (enabled: boolean) => void;
+  getPlaybackRate?: () => number;
+  setPlaybackRate?: (rate: number) => void;
 }
 
 declare global {

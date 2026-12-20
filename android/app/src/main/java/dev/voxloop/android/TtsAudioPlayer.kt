@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.PlaybackParams
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -37,6 +38,7 @@ class TtsAudioPlayer(
     private val getToken: () -> String,
     private val onPlayingChanged: (playing: Boolean, messageId: String?) -> Unit,
     private val onMessageFinished: (messageId: String, cancelled: Boolean) -> Unit = { _, _ -> },
+    initialPlaybackRate: Float = VoxLoopPrefs.DEFAULT_PLAYBACK_RATE,
 ) {
     private data class PrefetchEntry(
         val audioUrl: String,
@@ -49,6 +51,9 @@ class TtsAudioPlayer(
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     private val activeClipStopper = AtomicReference<(() -> Unit)?>(null)
+    private val activePlayerLock = Any()
+    private var activePlayer: MediaPlayer? = null
+    @Volatile private var playbackRate: Float = VoxLoopPrefs.sanitizePlaybackRate(initialPlaybackRate)
     private val prefetchedByMessage = ConcurrentHashMap<String, PrefetchEntry>()
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -110,6 +115,21 @@ class TtsAudioPlayer(
 
     fun setExternalMediaPlaying(playing: Boolean, immediate: Boolean = false) {
         playbackQueue.setExternalMediaPlaying(playing, immediate = immediate)
+    }
+
+    fun getPlaybackRate(): Float = playbackRate
+
+    fun setPlaybackRate(rate: Float) {
+        val sanitized = VoxLoopPrefs.sanitizePlaybackRate(rate)
+        val previous = playbackRate
+        playbackRate = sanitized
+        if (previous != sanitized) {
+            Log.d(TAG, "TTS playback rate updated: ${previous}x -> ${sanitized}x")
+        }
+        synchronized(activePlayerLock) {
+            val player = activePlayer ?: return
+            applyPlaybackRateIfPlayingLocked(player, sanitized)
+        }
     }
 
     fun enqueueMessage(
@@ -284,19 +304,20 @@ class TtsAudioPlayer(
                 return
             }
 
+            val clipTimeoutMs = effectiveMaxClipPlayMs(playbackRate)
             Log.d(
                 TAG,
-                "Playing TTS clip url=$audioUrl bytes=${playFile.length()}",
+                "Playing TTS clip url=$audioUrl bytes=${playFile.length()} rate=${playbackRate}x",
             )
             requestAudioFocus()
             onPlayingChanged(true, messageId)
             try {
-                val completed = withTimeoutOrNull(MAX_CLIP_PLAY_MS) {
+                val completed = withTimeoutOrNull(clipTimeoutMs) {
                     playFileBlocking(playFile)
                     true
                 }
                 if (completed == null) {
-                    Log.w(TAG, "TTS clip playback timed out after ${MAX_CLIP_PLAY_MS}ms: $audioUrl")
+                    Log.w(TAG, "TTS clip playback timed out after ${clipTimeoutMs}ms: $audioUrl")
                     activeClipStopper.getAndSet(null)?.invoke()
                 }
             } finally {
@@ -319,12 +340,17 @@ class TtsAudioPlayer(
         fun finish(stopFirst: Boolean) {
             if (!finished.compareAndSet(false, true)) return
             activeClipStopper.compareAndSet(stopper, null)
-            if (stopFirst) {
-                runCatching {
-                    if (player.isPlaying) player.stop()
+            synchronized(activePlayerLock) {
+                if (activePlayer === player) {
+                    activePlayer = null
                 }
+                if (stopFirst) {
+                    runCatching {
+                        if (player.isPlaying) player.stop()
+                    }
+                }
+                runCatching { player.release() }
             }
-            runCatching { player.release() }
             if (cont.isActive) {
                 cont.resume(Unit)
             }
@@ -347,10 +373,25 @@ class TtsAudioPlayer(
                     finish(stopFirst = false)
                     return@setOnPreparedListener
                 }
-                try {
-                    mp.start()
-                } catch (err: Exception) {
-                    Log.w(TAG, "MediaPlayer start failed", err)
+                val started = synchronized(activePlayerLock) {
+                    if (finished.get() || !cont.isActive) {
+                        false
+                    } else {
+                        try {
+                            mp.start()
+                            activePlayer = mp
+                            val rate = playbackRate
+                            if (rate != VoxLoopPrefs.DEFAULT_PLAYBACK_RATE) {
+                                applyPlaybackRateLocked(mp, rate)
+                            }
+                            true
+                        } catch (err: Exception) {
+                            Log.w(TAG, "MediaPlayer start failed", err)
+                            false
+                        }
+                    }
+                }
+                if (!started) {
                     finish(stopFirst = false)
                 }
             }
@@ -361,6 +402,27 @@ class TtsAudioPlayer(
         } catch (err: Exception) {
             Log.w(TAG, "MediaPlayer setup failed", err)
             finish(stopFirst = false)
+        }
+    }
+
+    private fun applyPlaybackRateIfPlayingLocked(player: MediaPlayer, rate: Float) {
+        try {
+            if (player.isPlaying) {
+                applyPlaybackRateLocked(player, rate)
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed updating live MediaPlayer playback rate to ${rate}x", err)
+        }
+    }
+
+    private fun applyPlaybackRateLocked(player: MediaPlayer, rate: Float) {
+        try {
+            val params = runCatching { player.playbackParams }.getOrElse { PlaybackParams() }
+            params.speed = rate
+            params.pitch = 1.0f
+            player.playbackParams = params
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed applying MediaPlayer playback rate ${rate}x; continuing at default speed", err)
         }
     }
 
@@ -399,6 +461,15 @@ class TtsAudioPlayer(
     companion object {
         private const val TAG = "TtsAudioPlayer"
         private const val BODY_READY_TIMEOUT_MS = 20_000L
-        private const val MAX_CLIP_PLAY_MS = 180_000L
+        internal const val MAX_CLIP_PLAY_MS = 180_000L
+
+        internal fun effectiveMaxClipPlayMs(rate: Float): Long {
+            val sanitized = VoxLoopPrefs.sanitizePlaybackRate(rate)
+            return if (sanitized < VoxLoopPrefs.DEFAULT_PLAYBACK_RATE) {
+                (MAX_CLIP_PLAY_MS / sanitized).toLong()
+            } else {
+                MAX_CLIP_PLAY_MS
+            }
+        }
     }
 }

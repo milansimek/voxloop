@@ -165,4 +165,25 @@ class VoxLoopStateBusTest {
         assertNull(VoxLoopStateBus.chatSwitchRequests.value)
         VoxLoopStateBus.reset()
     }
+
+    @Test
+    fun playbackRateUpdatesSanitizeAndResetCleanly() {
+        VoxLoopStateBus.reset()
+        assertNull(VoxLoopStateBus.playbackRate.value)
+
+        assertEquals(1.5f, VoxLoopStateBus.setPlaybackRate(1.5f), 0.0001f)
+        assertEquals(1.5f, VoxLoopStateBus.playbackRate.value!!, 0.0001f)
+
+        assertEquals(0.5f, VoxLoopStateBus.setPlaybackRate(0.2f), 0.0001f)
+        assertEquals(0.5f, VoxLoopStateBus.playbackRate.value!!, 0.0001f)
+
+        assertEquals(2.5f, VoxLoopStateBus.setPlaybackRate(4.0f), 0.0001f)
+        assertEquals(2.5f, VoxLoopStateBus.playbackRate.value!!, 0.0001f)
+
+        assertEquals(1.0f, VoxLoopStateBus.setPlaybackRate(Float.NaN), 0.0001f)
+        assertEquals(1.0f, VoxLoopStateBus.playbackRate.value!!, 0.0001f)
+
+        VoxLoopStateBus.reset()
+        assertNull(VoxLoopStateBus.playbackRate.value)
+    }
 }

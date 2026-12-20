@@ -723,6 +723,18 @@ class TtsPlaybackQueueTest {
         }
     }
 
+    @Test
+    fun slowPlaybackRateExtendsClipTimeoutWithoutShrinkingFastTimeout() {
+        val base = TtsAudioPlayer.MAX_CLIP_PLAY_MS
+        assertEquals(base, TtsAudioPlayer.effectiveMaxClipPlayMs(1.0f))
+        assertEquals(base, TtsAudioPlayer.effectiveMaxClipPlayMs(1.5f))
+        assertEquals(base, TtsAudioPlayer.effectiveMaxClipPlayMs(2.0f))
+        assertEquals(base, TtsAudioPlayer.effectiveMaxClipPlayMs(Float.NaN))
+        assertEquals((base / 0.75f).toLong(), TtsAudioPlayer.effectiveMaxClipPlayMs(0.75f))
+        assertEquals((base / 0.5f).toLong(), TtsAudioPlayer.effectiveMaxClipPlayMs(0.5f))
+        assertEquals((base / 0.5f).toLong(), TtsAudioPlayer.effectiveMaxClipPlayMs(0.1f))
+    }
+
     private fun silenceFrame(): ShortArray = ShortArray(VadStateMachine.FRAME_SAMPLES)
 
     private fun speechFrame(amplitude: Double = 0.25): ShortArray {

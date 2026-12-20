@@ -180,6 +180,14 @@ class VoxLoopPrefs internal constructor(
             prefs.edit().putBoolean(KEY_AUTO_PLAY_AUDIO, value).apply()
         }
 
+    var playbackRate: Float
+        get() = sanitizePlaybackRate(prefs.getFloat(KEY_PLAYBACK_RATE, DEFAULT_PLAYBACK_RATE))
+        set(value) {
+            prefs.edit()
+                .putFloat(KEY_PLAYBACK_RATE, sanitizePlaybackRate(value))
+                .apply()
+        }
+
     var allowRemoteOpen: Boolean
         get() = prefs.getBoolean(KEY_ALLOW_REMOTE_OPEN, true)
         set(value) {
@@ -279,6 +287,7 @@ class VoxLoopPrefs internal constructor(
         private const val KEY_SILENCE_TIMEOUT_MS = "silence_timeout_ms"
         private const val KEY_VAD_SENSITIVITY = "vad_sensitivity"
         private const val KEY_AUTO_PLAY_AUDIO = "auto_play_audio"
+        private const val KEY_PLAYBACK_RATE = "playback_rate"
         private const val KEY_ALLOW_REMOTE_OPEN = "allow_remote_open"
         private const val KEY_BACKGROUND_SERVICE_ENABLED = "background_service_enabled"
         private const val KEY_FLOATING_BUBBLE_ENABLED = "floating_bubble_enabled"
@@ -334,6 +343,15 @@ class VoxLoopPrefs internal constructor(
 
         fun normalizeFloatingBubbleOpacity(raw: Int): Int =
             raw.coerceIn(MIN_FLOATING_BUBBLE_OPACITY, MAX_FLOATING_BUBBLE_OPACITY)
+
+        const val MIN_PLAYBACK_RATE = 0.5f
+        const val MAX_PLAYBACK_RATE = 2.5f
+        const val DEFAULT_PLAYBACK_RATE = 1.0f
+
+        fun sanitizePlaybackRate(rate: Float): Float {
+            if (!rate.isFinite()) return DEFAULT_PLAYBACK_RATE
+            return rate.coerceIn(MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
+        }
 
         const val DEFAULT_SILENCE_TIMEOUT_MS = 3000L
         val SILENCE_TIMEOUT_OPTIONS_MS = longArrayOf(1500L, 2000L, 2500L, 3000L, 4000L, 5000L)

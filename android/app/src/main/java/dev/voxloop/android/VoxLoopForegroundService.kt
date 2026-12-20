@@ -317,7 +317,16 @@ class VoxLoopForegroundService : Service() {
                 mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId) }
                 handlePlaybackFinishedForAutoAck(messageId, cancelled)
             },
+            initialPlaybackRate = prefs.playbackRate,
         )
+
+        scope.launch {
+            VoxLoopStateBus.playbackRate.collect { rate ->
+                if (rate != null) {
+                    ttsPlayer.setPlaybackRate(rate)
+                }
+            }
+        }
 
         externalMediaDetector = ExternalMediaDetector(
             context = this,
@@ -407,6 +416,7 @@ class VoxLoopForegroundService : Service() {
                 }
                 lastConfiguredServerUrl = currentServerUrl
                 clearStickyTarget()
+                ttsPlayer.setPlaybackRate(prefs.playbackRate)
             }
             ACTION_SET_WEB_MIC_ACTIVE -> {
                 val active = intent.getBooleanExtra(EXTRA_WEB_MIC_ACTIVE, false)

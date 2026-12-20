@@ -315,19 +315,41 @@ function defaultSettings(platform: PlatformKind): AppSettings {
   };
 }
 
-function loadSettings(platform: PlatformKind): AppSettings {
+function normalizePlaybackRate(value: unknown): PlaybackRate | null {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !value.trim()) return null;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return null;
+  const rounded = Math.round(parsed * 100) / 100;
+  if (Math.abs(parsed - rounded) > 1e-4) return null;
+  return (PLAYBACK_RATES as readonly number[]).includes(rounded) ? (rounded as PlaybackRate) : null;
+}
+
+function syncNativePlaybackRate(rate: PlaybackRate): void {
+  if (typeof window === 'undefined') return;
+  const bridge = window.VoxLoopAndroid;
+  if (!bridge || typeof bridge.setPlaybackRate !== 'function') return;
+  try {
+    bridge.setPlaybackRate(rate);
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+function loadSettings(platform: PlatformKind): {
+  settings: AppSettings;
+  hasSavedPlaybackRate: boolean;
+} {
   const defaults = defaultSettings(platform);
   try {
     const raw = localStorage.getItem(STORAGE_SETTINGS);
-    if (!raw) return defaults;
+    if (!raw) return { settings: defaults, hasSavedPlaybackRate: false };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const validPreview = [0, 2, 5, 10, -1].includes(Number(parsed.previewSecs))
       ? (Number(parsed.previewSecs) as PreviewSecs)
       : defaults.previewSecs;
-    const parsedRate = Number(parsed.playbackRate);
-    const validRate = (PLAYBACK_RATES as readonly number[]).includes(parsedRate)
-      ? (parsedRate as PlaybackRate)
-      : defaults.playbackRate;
+    const parsedPlaybackRate = normalizePlaybackRate(parsed.playbackRate);
+    const validRate = parsedPlaybackRate ?? defaults.playbackRate;
     const parsedWake =
       parsed.bluetoothWakeMs !== undefined && parsed.bluetoothWakeMs !== null
         ? Number(parsed.bluetoothWakeMs)
@@ -371,39 +393,42 @@ function loadSettings(platform: PlatformKind): AppSettings {
         : defaults.handsFreeSensitivity;
 
     return {
-      previewSecs: validPreview,
-      stripFillers:
-        typeof parsed.stripFillers === 'boolean' ? parsed.stripFillers : defaults.stripFillers,
-      playbackRate: validRate,
-      volume: clampVolume(parsed.volume, defaults.volume),
-      bluetoothWakeMs: validWake,
-      theme: validTheme,
-      serverUrl: typeof parsed.serverUrl === 'string' ? parsed.serverUrl : defaults.serverUrl,
-      linuxHotkeyBackend: validBackend,
-      pttKey: validKey,
-      windowMode: validWindowMode,
-      recordingIndicator: validRecordingIndicator,
-      speechCaptionBalloon:
-        typeof parsed.speechCaptionBalloon === 'boolean'
-          ? parsed.speechCaptionBalloon
-          : defaults.speechCaptionBalloon,
-      allowRemoteOpen:
-        typeof parsed.allowRemoteOpen === 'boolean'
-          ? parsed.allowRemoteOpen
-          : defaults.allowRemoteOpen,
-      handsFreeSilenceMs: validSilenceMs,
-      handsFreeSensitivity: validSensitivity,
-      chatFollowOutgoing:
-        typeof parsed.chatFollowOutgoing === 'boolean'
-          ? parsed.chatFollowOutgoing
-          : defaults.chatFollowOutgoing,
-      chatFollowIncoming:
-        typeof parsed.chatFollowIncoming === 'boolean'
-          ? parsed.chatFollowIncoming
-          : defaults.chatFollowIncoming,
+      settings: {
+        previewSecs: validPreview,
+        stripFillers:
+          typeof parsed.stripFillers === 'boolean' ? parsed.stripFillers : defaults.stripFillers,
+        playbackRate: validRate,
+        volume: clampVolume(parsed.volume, defaults.volume),
+        bluetoothWakeMs: validWake,
+        theme: validTheme,
+        serverUrl: typeof parsed.serverUrl === 'string' ? parsed.serverUrl : defaults.serverUrl,
+        linuxHotkeyBackend: validBackend,
+        pttKey: validKey,
+        windowMode: validWindowMode,
+        recordingIndicator: validRecordingIndicator,
+        speechCaptionBalloon:
+          typeof parsed.speechCaptionBalloon === 'boolean'
+            ? parsed.speechCaptionBalloon
+            : defaults.speechCaptionBalloon,
+        allowRemoteOpen:
+          typeof parsed.allowRemoteOpen === 'boolean'
+            ? parsed.allowRemoteOpen
+            : defaults.allowRemoteOpen,
+        handsFreeSilenceMs: validSilenceMs,
+        handsFreeSensitivity: validSensitivity,
+        chatFollowOutgoing:
+          typeof parsed.chatFollowOutgoing === 'boolean'
+            ? parsed.chatFollowOutgoing
+            : defaults.chatFollowOutgoing,
+        chatFollowIncoming:
+          typeof parsed.chatFollowIncoming === 'boolean'
+            ? parsed.chatFollowIncoming
+            : defaults.chatFollowIncoming,
+      },
+      hasSavedPlaybackRate: parsedPlaybackRate !== null,
     };
   } catch {
-    return defaults;
+    return { settings: defaults, hasSavedPlaybackRate: false };
   }
 }
 
@@ -756,7 +781,9 @@ export class VoxLoopStore {
     this.platform = detectPlatform();
     this.deviceId = loadDeviceId(this.platform);
     this.deviceLabel = defaultDeviceLabel(this.platform);
-    this.settings = loadSettings(this.platform);
+    const loadedSettings = loadSettings(this.platform);
+    this.settings = loadedSettings.settings;
+    this.syncInitialAndroidPlaybackRate(loadedSettings.hasSavedPlaybackRate);
     this.lastIntroVoice = loadLastIntroVoice();
     this.viewMode = loadViewMode();
     this.sessionOrder = loadSessionOrder();
@@ -1577,18 +1604,56 @@ export class VoxLoopStore {
     }, 3600);
   }
 
+  private syncInitialAndroidPlaybackRate(hasSavedPlaybackRate: boolean): void {
+    if (typeof window === 'undefined') return;
+    const bridge = window.VoxLoopAndroid;
+    if (!bridge) return;
+
+    if (hasSavedPlaybackRate) {
+      syncNativePlaybackRate(this.settings.playbackRate);
+      return;
+    }
+
+    if (typeof bridge.getPlaybackRate === 'function') {
+      try {
+        const nativeRate = normalizePlaybackRate(bridge.getPlaybackRate());
+        if (nativeRate !== null) {
+          this.settings = { ...this.settings, playbackRate: nativeRate };
+          return;
+        }
+      } catch {
+        // Ignore bridge errors and fall through to syncing current setting
+      }
+    }
+
+    syncNativePlaybackRate(this.settings.playbackRate);
+  }
+
   updateSettings(patch: Partial<AppSettings>): void {
     const prevBase = this.baseUrl;
     const prevBackend = this.settings.linuxHotkeyBackend;
     const prevKey = this.settings.pttKey;
-    const normalizedPatch =
-      patch.volume !== undefined
-        ? { ...patch, volume: clampVolume(patch.volume, this.settings.volume) }
-        : patch;
+    const prevPlaybackRate = this.settings.playbackRate;
+    const normalizedPatch: Partial<AppSettings> = { ...patch };
+    if (patch.volume !== undefined) {
+      normalizedPatch.volume = clampVolume(patch.volume, this.settings.volume);
+    }
+    if (patch.playbackRate !== undefined) {
+      const validRate = normalizePlaybackRate(patch.playbackRate);
+      if (validRate !== null) {
+        normalizedPatch.playbackRate = validRate;
+      } else {
+        delete normalizedPatch.playbackRate;
+      }
+    }
 
     this.settings = { ...this.settings, ...normalizedPatch };
     saveSettings(this.settings);
     applyTheme(this.settings.theme);
+
+    if (this.settings.playbackRate !== prevPlaybackRate) {
+      syncNativePlaybackRate(this.settings.playbackRate);
+    }
 
     if (this.baseUrl !== prevBase) {
       this.reconnectAttempt = 0;

@@ -1336,5 +1336,15 @@ class MainActivity : AppCompatActivity() {
             prefs.keepScreenOn = enabled
             applyKeepScreenOn(enabled)
         }
+
+        @JavascriptInterface
+        fun getPlaybackRate(): Float = prefs.playbackRate
+
+        @JavascriptInterface
+        fun setPlaybackRate(rate: Float) {
+            val sanitized = VoxLoopPrefs.sanitizePlaybackRate(rate)
+            prefs.playbackRate = sanitized
+            VoxLoopStateBus.setPlaybackRate(sanitized)
+        }
     }
 }

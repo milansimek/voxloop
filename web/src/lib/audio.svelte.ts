@@ -81,11 +81,14 @@ export class AudioQueue {
   private pendingDeferredPlayback = $state(false);
   private holdReleaseTimer: number | null = null;
   private playSeq = 0;
+  private lastHookPlaybackRate: PlaybackRate | undefined;
   private disposed = false;
 
   constructor(hooks: AudioQueueHooks) {
     this.hooks = hooks;
-    this.playbackRate = hooks.getPlaybackRate?.() ?? DEFAULT_PLAYBACK_RATE;
+    const hookRate = hooks.getPlaybackRate?.();
+    this.lastHookPlaybackRate = hookRate;
+    this.playbackRate = hookRate ?? DEFAULT_PLAYBACK_RATE;
     this.volume = this.clampVolume(hooks.getVolume?.() ?? DEFAULT_VOLUME);
     this.el = new Audio();
     this.el.preload = 'auto';
@@ -110,7 +113,12 @@ export class AudioQueue {
       this.isStartingPlayback = false;
       this.autoplayBlocked = false;
       this.error = null;
+      this.applyPlaybackRate();
       this.setMediaPlaybackState('playing');
+    });
+
+    this.el.addEventListener('playing', () => {
+      this.applyPlaybackRate();
     });
 
     this.el.addEventListener('pause', () => {
@@ -163,9 +171,7 @@ export class AudioQueue {
           this.currentResolvedUrl = bodySrc.resolvedUrl;
           this.currentTime = 0;
           this.duration = msg.duration_ms ? msg.duration_ms / 1000 : 0;
-          this.el.src = bodySrc.src;
-          this.el.currentTime = 0;
-          this.applyPlaybackRate();
+          this.setElementSrc(bodySrc.src);
           this.playElementNow();
           this.preloadNextInQueue();
           return;
@@ -259,6 +265,7 @@ export class AudioQueue {
 
   setPlaybackRate(rate: PlaybackRate): void {
     this.playbackRate = rate;
+    this.lastHookPlaybackRate = this.hooks.getPlaybackRate?.();
     this.applyPlaybackRate();
     this.updatePositionState();
   }
@@ -643,9 +650,7 @@ export class AudioQueue {
         this.hooks.onAutoFocusMessage(msg.id);
       }
 
-      this.el.src = introSrc.src;
-      this.el.currentTime = 0;
-      this.applyPlaybackRate();
+      this.setElementSrc(introSrc.src);
       this.updateMediaSessionMetadata(msg);
       this.playElement();
 
@@ -712,9 +717,7 @@ export class AudioQueue {
       this.hooks.onAutoFocusMessage(msg.id);
     }
 
-    this.el.src = resolved.src;
-    this.el.currentTime = 0;
-    this.applyPlaybackRate();
+    this.setElementSrc(resolved.src);
     this.updateMediaSessionMetadata(msg);
     if (skipWake) {
       this.cancelPendingWake();
@@ -782,7 +785,24 @@ export class AudioQueue {
     }
   }
 
+  private syncPlaybackRateFromHook(): void {
+    const hookRate = this.hooks.getPlaybackRate?.();
+    if (hookRate !== undefined && hookRate !== this.lastHookPlaybackRate) {
+      this.lastHookPlaybackRate = hookRate;
+      this.playbackRate = hookRate;
+    }
+  }
+
+  private setElementSrc(src: string): void {
+    this.syncPlaybackRateFromHook();
+    this.el.defaultPlaybackRate = this.playbackRate;
+    this.el.src = src;
+    this.el.currentTime = 0;
+    this.applyPlaybackRate();
+  }
+
   private applyPlaybackRate(): void {
+    this.syncPlaybackRateFromHook();
     this.el.defaultPlaybackRate = this.playbackRate;
     this.el.playbackRate = this.playbackRate;
     this.el.preservesPitch = true;
@@ -878,18 +898,25 @@ export class AudioQueue {
     this.el.volume = this.volume;
     this.applyPlaybackRate();
     const promise = this.el.play();
-    if (promise && typeof promise.catch === 'function') {
-      promise.catch((err: unknown) => {
-        this.isPlaying = false;
-        this.isStartingPlayback = false;
-        const name = err instanceof DOMException ? err.name : '';
-        if (name === 'NotAllowedError') {
-          this.autoplayBlocked = true;
-          this.error = null;
-        } else if (name !== 'AbortError') {
-          this.error = 'Playback failed.';
-        }
-      });
+    if (promise && typeof promise.then === 'function') {
+      promise.then(
+        () => {
+          if (!this.disposed) {
+            this.applyPlaybackRate();
+          }
+        },
+        (err: unknown) => {
+          this.isPlaying = false;
+          this.isStartingPlayback = false;
+          const name = err instanceof DOMException ? err.name : '';
+          if (name === 'NotAllowedError') {
+            this.autoplayBlocked = true;
+            this.error = null;
+          } else if (name !== 'AbortError') {
+            this.error = 'Playback failed.';
+          }
+        },
+      );
     } else {
       this.isStartingPlayback = false;
     }

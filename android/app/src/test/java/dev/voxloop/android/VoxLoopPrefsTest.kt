@@ -193,6 +193,47 @@ class VoxLoopPrefsTest {
     }
 
     @Test
+    fun playbackRateDefaultsToOneClampsAndPersistsAcrossRestarts() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertEquals(1.0f, firstSession.playbackRate, 0.0001f)
+
+        // All web presets and range boundaries persist cleanly.
+        for (rate in floatArrayOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f)) {
+            firstSession.playbackRate = rate
+            assertEquals(rate, firstSession.playbackRate, 0.0001f)
+            assertEquals(rate, VoxLoopPrefs(backing).playbackRate, 0.0001f)
+        }
+
+        // Out-of-range values clamp to [0.5f, 2.5f].
+        firstSession.playbackRate = 0.1f
+        assertEquals(0.5f, firstSession.playbackRate, 0.0001f)
+        firstSession.playbackRate = 0.0f
+        assertEquals(0.5f, firstSession.playbackRate, 0.0001f)
+        firstSession.playbackRate = -2.0f
+        assertEquals(0.5f, firstSession.playbackRate, 0.0001f)
+        firstSession.playbackRate = 3.5f
+        assertEquals(2.5f, firstSession.playbackRate, 0.0001f)
+
+        // Non-finite values fall back safely to 1.0f.
+        firstSession.playbackRate = Float.NaN
+        assertEquals(1.0f, firstSession.playbackRate, 0.0001f)
+        firstSession.playbackRate = Float.POSITIVE_INFINITY
+        assertEquals(1.0f, firstSession.playbackRate, 0.0001f)
+        firstSession.playbackRate = Float.NEGATIVE_INFINITY
+        assertEquals(1.0f, firstSession.playbackRate, 0.0001f)
+
+        // Corrupted persisted values are sanitized on read as well.
+        backing.edit().putFloat("playback_rate", Float.NaN).apply()
+        assertEquals(1.0f, VoxLoopPrefs(backing).playbackRate, 0.0001f)
+        backing.edit().putFloat("playback_rate", 9.0f).apply()
+        assertEquals(2.5f, VoxLoopPrefs(backing).playbackRate, 0.0001f)
+        backing.edit().putFloat("playback_rate", -1.0f).apply()
+        assertEquals(0.5f, VoxLoopPrefs(backing).playbackRate, 0.0001f)
+    }
+
+    @Test
     fun heardNotifyIdsPersistBoundedFifoAndClearOnlyWhenServerUrlChanges() {
         val backing = InMemorySharedPreferences()
         val firstSession = VoxLoopPrefs(backing)

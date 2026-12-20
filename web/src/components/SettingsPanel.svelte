@@ -3088,6 +3088,16 @@
                       </div>
                     </div>
                     <div class="vi-device-actions">
+                      {#if dev.platform === 'tv'}
+                        <button
+                          type="button"
+                          class="vi-mini-btn"
+                          disabled={!store.canCompose}
+                          onclick={() => store.openTvRemote(dev.device_id)}
+                        >
+                          Remote
+                        </button>
+                      {/if}
                       {#if dev.device_id === store.activeSpeakerDeviceId}
                         <span class="vi-status-pill ask">Speaking</span>
                       {:else}

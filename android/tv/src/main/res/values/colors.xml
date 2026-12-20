@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tv_ground">#0D0F14</color>
+    <color name="tv_surface">#161821</color>
+    <color name="tv_well">#1E212D</color>
+    <color name="tv_well_focused">#282C3B</color>
+
+    <color name="tv_ink">#F5F6FA</color>
+    <color name="tv_muted">#9EA4B8</color>
+    <color name="tv_faint">#6D7388</color>
+
+    <color name="tv_border">#2A2E3B</color>
+    <color name="tv_border_strong">#3D4356</color>
+
+    <color name="tv_signal">#FF5A1F</color>
+    <color name="tv_signal_hover">#FF7442</color>
+    <color name="tv_signal_soft">#29FF5A1F</color>
+
+    <color name="tv_ok">#22C55E</color>
+    <color name="tv_ok_soft">#2622C55E</color>
+    <color name="tv_ok_border">#6622C55E</color>
+
+    <color name="tv_warn">#F59E0B</color>
+    <color name="tv_warn_soft">#26F59E0B</color>
+    <color name="tv_warn_border">#66F59E0B</color>
+
+    <color name="tv_err">#EF4444</color>
+    <color name="tv_err_soft">#26EF4444</color>
+    <color name="tv_err_border">#66EF4444</color>
+
+    <color name="tv_overlay_bg">#EB0D0F14</color>
+    <color name="tv_hud_bg">#E6161821</color>
+    <color name="tv_qr_bg">#FFFFFF</color>
+</resources>

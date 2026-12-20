@@ -45,6 +45,54 @@ pub const MIN_TTS_SPEED: f32 = 0.75;
 /// Maximum supported TTS speaking speed multiplier.
 pub const MAX_TTS_SPEED: f32 = 1.50;
 
+/// Supported remote browser control actions for TV / browser companion clients.
+pub const SUPPORTED_BROWSER_ACTIONS: &[&str] = &[
+    "scroll_down",
+    "scroll_up",
+    "scroll_top",
+    "scroll_bottom",
+    "zoom_in",
+    "zoom_out",
+    "zoom_reset",
+    "zoom_set",
+    "back",
+    "forward",
+    "reload",
+    "click",
+    "home",
+    "pointer_move",
+    "pointer_click",
+    "scroll_by",
+    "input_text",
+];
+
+/// Minimum allowed scroll viewport fraction for `BrowserActionRequest::amount`.
+pub const BROWSER_ACTION_MIN_AMOUNT: f32 = 0.05;
+
+/// Maximum allowed scroll viewport fraction for `BrowserActionRequest::amount`.
+pub const BROWSER_ACTION_MAX_AMOUNT: f32 = 5.0;
+
+/// Minimum allowed zoom percentage for `BrowserActionRequest::zoom_percent`.
+pub const BROWSER_ACTION_MIN_ZOOM_PERCENT: u16 = 50;
+
+/// Maximum allowed zoom percentage for `BrowserActionRequest::zoom_percent`.
+pub const BROWSER_ACTION_MAX_ZOOM_PERCENT: u16 = 300;
+
+/// Maximum absolute normalized viewport delta for `pointer_move` (`-2.0..=2.0`).
+pub const BROWSER_ACTION_MAX_POINTER_DELTA: f32 = 2.0;
+
+/// Maximum absolute normalized viewport delta for `scroll_by` (`-5.0..=5.0`).
+pub const BROWSER_ACTION_MAX_SCROLL_DELTA: f32 = 5.0;
+
+/// Validate and normalize a browser action string to its canonical lowercase identifier.
+pub fn normalize_browser_action(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    SUPPORTED_BROWSER_ACTIONS
+        .iter()
+        .copied()
+        .find(|&action| action == lower)
+}
+
 /// Valid sentence-pause preset values for TTS synthesis.
 pub const TTS_PAUSE_PRESETS: &[&str] = &["off", "brisk", "balanced", "studio"];
 
@@ -456,6 +504,177 @@ pub struct OpenUrlResponse {
     pub target_device: String,
     pub delivered_sse: bool,
     pub push_sent: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserActionRequest {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_percent: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dx: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dy: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_peer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserActionEvent {
+    pub id: String,
+    pub action: String,
+    pub target_device: String,
+    #[serde(default)]
+    pub amount: Option<f32>,
+    #[serde(default)]
+    pub zoom_percent: Option<u16>,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dx: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dy: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit: Option<bool>,
+    #[serde(default)]
+    pub from_peer: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserActionResponse {
+    pub ok: bool,
+    pub id: String,
+    pub action: String,
+    pub target_device: String,
+    pub delivered_sse: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedBrowserAction {
+    pub action: &'static str,
+    pub amount: Option<f32>,
+    pub zoom_percent: Option<u16>,
+    pub selector: Option<String>,
+    pub text: Option<String>,
+    pub dx: Option<f32>,
+    pub dy: Option<f32>,
+    pub submit: Option<bool>,
+    pub from_peer: Option<String>,
+}
+
+/// Validate and normalize a [`BrowserActionRequest`] against the remote browser action contract.
+pub fn validate_browser_action_request(
+    req: &BrowserActionRequest,
+) -> Result<ValidatedBrowserAction, CoreError> {
+    let action = normalize_browser_action(&req.action).ok_or_else(|| {
+        CoreError::InvalidValue(format!(
+            "unsupported browser action '{}'; expected one of: {}",
+            req.action.trim(),
+            SUPPORTED_BROWSER_ACTIONS.join(", ")
+        ))
+    })?;
+
+    if let Some(amount) = req.amount
+        && (!amount.is_finite()
+            || !(BROWSER_ACTION_MIN_AMOUNT..=BROWSER_ACTION_MAX_AMOUNT).contains(&amount))
+    {
+        return Err(CoreError::InvalidValue(format!(
+            "amount must be finite and between {BROWSER_ACTION_MIN_AMOUNT} and {BROWSER_ACTION_MAX_AMOUNT}"
+        )));
+    }
+
+    if let Some(zoom_percent) = req.zoom_percent
+        && !(BROWSER_ACTION_MIN_ZOOM_PERCENT..=BROWSER_ACTION_MAX_ZOOM_PERCENT)
+            .contains(&zoom_percent)
+    {
+        return Err(CoreError::InvalidValue(format!(
+            "zoom_percent must be between {BROWSER_ACTION_MIN_ZOOM_PERCENT} and {BROWSER_ACTION_MAX_ZOOM_PERCENT}"
+        )));
+    }
+
+    if action == "zoom_set" && req.zoom_percent.is_none() {
+        return Err(CoreError::InvalidValue(format!(
+            "zoom_percent ({BROWSER_ACTION_MIN_ZOOM_PERCENT}..={BROWSER_ACTION_MAX_ZOOM_PERCENT}) is required when action is 'zoom_set'"
+        )));
+    }
+
+    let selector = req
+        .selector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let text = req
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let from_peer = req
+        .from_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if action == "click" && selector.is_none() && text.is_none() {
+        return Err(CoreError::InvalidValue(
+            "selector or text is required when action is 'click'".to_string(),
+        ));
+    }
+
+    if action == "input_text" && text.is_none() {
+        return Err(CoreError::InvalidValue(
+            "non-empty text is required when action is 'input_text'".to_string(),
+        ));
+    }
+
+    let delta_limit = if action == "pointer_move" {
+        BROWSER_ACTION_MAX_POINTER_DELTA
+    } else {
+        BROWSER_ACTION_MAX_SCROLL_DELTA
+    };
+
+    for (name, value) in [("dx", req.dx), ("dy", req.dy)] {
+        if let Some(v) = value
+            && (!v.is_finite() || !(-delta_limit..=delta_limit).contains(&v))
+        {
+            return Err(CoreError::InvalidValue(format!(
+                "{name} must be finite and between -{delta_limit} and {delta_limit}"
+            )));
+        }
+    }
+
+    if matches!(action, "pointer_move" | "scroll_by") && req.dx.is_none() && req.dy.is_none() {
+        return Err(CoreError::InvalidValue(format!(
+            "dx or dy is required when action is '{action}'"
+        )));
+    }
+
+    Ok(ValidatedBrowserAction {
+        action,
+        amount: req.amount,
+        zoom_percent: req.zoom_percent,
+        selector,
+        text,
+        dx: req.dx,
+        dy: req.dy,
+        submit: req.submit,
+        from_peer,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -939,6 +1158,7 @@ pub enum StreamEvent {
         session_order: Vec<String>,
     },
     OpenUrl(OpenUrlEvent),
+    BrowserAction(BrowserActionEvent),
 }
 
 #[derive(Debug, Error)]
@@ -962,6 +1182,11 @@ pub fn new_dispatch_id() -> String {
 /// Generate a sortable, collision-free remote open-URL event ID prefixed with `open-`.
 pub fn new_open_url_id() -> String {
     format!("open-{}", ulid::Ulid::new())
+}
+
+/// Generate a sortable, collision-free remote browser action ID prefixed with `bact-`.
+pub fn new_browser_action_id() -> String {
+    format!("bact-{}", ulid::Ulid::new())
 }
 
 /// Generate a sortable, collision-free attachment ID prefixed with `att-`.
@@ -1804,5 +2029,262 @@ mod tests {
         assert!(encoded.contains("\"online\":true"));
         let decoded_dev: DeviceInfo = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded_dev, online_dev);
+    }
+
+    #[test]
+    fn browser_action_event_round_trips_and_validates_contract() {
+        let id = new_browser_action_id();
+        assert!(id.starts_with("bact-"));
+
+        let evt = StreamEvent::BrowserAction(BrowserActionEvent {
+            id: "bact-01TEST".to_string(),
+            action: "scroll_down".to_string(),
+            target_device: "tv-a1b2c3d4".to_string(),
+            amount: Some(0.75),
+            zoom_percent: Some(125),
+            selector: None,
+            text: None,
+            dx: None,
+            dy: None,
+            submit: None,
+            from_peer: Some("agy-demo-1234".to_string()),
+            created_at: Utc::now(),
+        });
+        let json = serde_json::to_string(&evt).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["type"], "browser_action");
+        assert_eq!(val["id"], "bact-01TEST");
+        assert_eq!(val["action"], "scroll_down");
+        assert_eq!(val["target_device"], "tv-a1b2c3d4");
+        assert_eq!(val["amount"], 0.75);
+        assert_eq!(val["zoom_percent"], 125);
+        assert!(val["selector"].is_null());
+        assert!(val["text"].is_null());
+        assert!(val.get("dx").is_none());
+        assert!(val.get("dy").is_none());
+        assert!(val.get("submit").is_none());
+        assert_eq!(val["from_peer"], "agy-demo-1234");
+
+        let decoded: StreamEvent = serde_json::from_str(&json).unwrap();
+        match decoded {
+            StreamEvent::BrowserAction(ba) => {
+                assert_eq!(ba.id, "bact-01TEST");
+                assert_eq!(ba.action, "scroll_down");
+                assert_eq!(ba.target_device, "tv-a1b2c3d4");
+                assert_eq!(ba.amount, Some(0.75));
+                assert_eq!(ba.zoom_percent, Some(125));
+                assert_eq!(ba.selector, None);
+                assert_eq!(ba.text, None);
+                assert_eq!(ba.dx, None);
+                assert_eq!(ba.dy, None);
+                assert_eq!(ba.submit, None);
+                assert_eq!(ba.from_peer.as_deref(), Some("agy-demo-1234"));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Touchpad / input_text fields serialize when set
+        let move_evt = StreamEvent::BrowserAction(BrowserActionEvent {
+            id: "bact-02MOVE".to_string(),
+            action: "pointer_move".to_string(),
+            target_device: "tv-a1b2c3d4".to_string(),
+            amount: None,
+            zoom_percent: None,
+            selector: None,
+            text: None,
+            dx: Some(0.25),
+            dy: Some(-0.5),
+            submit: None,
+            from_peer: None,
+            created_at: Utc::now(),
+        });
+        let move_val: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&move_evt).unwrap()).unwrap();
+        assert_eq!(move_val["dx"], 0.25);
+        assert_eq!(move_val["dy"], -0.5);
+
+        let base_req = BrowserActionRequest {
+            action: "scroll_down".to_string(),
+            device: Some("tv".to_string()),
+            amount: Some(0.75),
+            zoom_percent: None,
+            selector: None,
+            text: None,
+            dx: None,
+            dy: None,
+            submit: None,
+            from_peer: Some("  agy-1 ".to_string()),
+        };
+        let validated = validate_browser_action_request(&base_req).unwrap();
+        assert_eq!(validated.action, "scroll_down");
+        assert_eq!(validated.amount, Some(0.75));
+        assert_eq!(validated.from_peer.as_deref(), Some("agy-1"));
+
+        // Reject unknown action
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "explode".to_string(),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+
+        // Reject invalid amount bounds / NaN
+        for bad_amount in [0.01, 5.01, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                validate_browser_action_request(&BrowserActionRequest {
+                    amount: Some(bad_amount),
+                    ..base_req.clone()
+                })
+                .is_err()
+            );
+        }
+
+        // zoom_set requires zoom_percent in 50..=300
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "zoom_set".to_string(),
+                amount: None,
+                zoom_percent: None,
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "zoom_set".to_string(),
+                amount: None,
+                zoom_percent: Some(49),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "zoom_set".to_string(),
+                amount: None,
+                zoom_percent: Some(301),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "zoom_set".to_string(),
+                amount: None,
+                zoom_percent: Some(125),
+                ..base_req.clone()
+            })
+            .is_ok()
+        );
+
+        // click requires non-empty text or selector
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "click".to_string(),
+                amount: None,
+                selector: Some("   ".to_string()),
+                text: None,
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "click".to_string(),
+                amount: None,
+                text: Some("Next".to_string()),
+                ..base_req.clone()
+            })
+            .is_ok()
+        );
+
+        // pointer_move requires dx or dy in -2.0..=2.0
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "pointer_move".to_string(),
+                amount: None,
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "pointer_move".to_string(),
+                amount: None,
+                dx: Some(2.5),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "pointer_move".to_string(),
+                amount: None,
+                dx: Some(0.5),
+                dy: Some(-0.25),
+                ..base_req.clone()
+            })
+            .is_ok()
+        );
+
+        // pointer_click needs no extra fields
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "pointer_click".to_string(),
+                amount: None,
+                ..base_req.clone()
+            })
+            .is_ok()
+        );
+
+        // scroll_by requires dx or dy in -5.0..=5.0
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "scroll_by".to_string(),
+                amount: None,
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "scroll_by".to_string(),
+                amount: None,
+                dy: Some(-5.5),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "scroll_by".to_string(),
+                amount: None,
+                dy: Some(1.5),
+                ..base_req.clone()
+            })
+            .is_ok()
+        );
+
+        // input_text requires non-empty text
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "input_text".to_string(),
+                amount: None,
+                text: Some("  ".to_string()),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+        let typed = validate_browser_action_request(&BrowserActionRequest {
+            action: "input_text".to_string(),
+            amount: None,
+            text: Some("hello tv".to_string()),
+            submit: Some(true),
+            ..base_req
+        })
+        .unwrap();
+        assert_eq!(typed.text.as_deref(), Some("hello tv"));
+        assert_eq!(typed.submit, Some(true));
     }
 }

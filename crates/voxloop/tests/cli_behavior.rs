@@ -9,8 +9,9 @@ use std::sync::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use voxloop_core::{
-    AttachmentRef, CreateMessageRequest, CreateMessageResponse, DispatchWaitResponse, HarnessKind,
-    InboundDispatch, MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
+    AttachmentRef, BrowserActionRequest, BrowserActionResponse, CreateMessageRequest,
+    CreateMessageResponse, DeviceInfo, DispatchWaitResponse, HarnessKind, InboundDispatch,
+    MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
     RegisterSessionRequest, ReplyRequest, ReplyResponse, ReplyVia, RoutableSession, SessionSource,
     VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse,
 };
@@ -2244,4 +2245,301 @@ async fn cli_surfaces_assigned_voice_and_persona_hint_only_when_present() {
     .unwrap();
 
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // 1. voxloop tv open
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/open");
+            let parsed: OpenUrlRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.url, "https://example.com/plan");
+            assert_eq!(parsed.device.as_deref(), Some("tv"));
+            assert_eq!(parsed.label.as_deref(), Some("Plan"));
+            let resp = OpenUrlResponse {
+                ok: true,
+                id: "open-01TV".to_string(),
+                url: parsed.url,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+                push_sent: 0,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 2. voxloop tv scroll down --amount 0.75 --device "Living Room"
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "scroll_down");
+            assert_eq!(parsed.device.as_deref(), Some("Living Room"));
+            assert_eq!(parsed.amount, Some(0.75));
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-01SCROLL".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 3. voxloop tv zoom set 125
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "zoom_set");
+            assert_eq!(parsed.device.as_deref(), Some("tv"));
+            assert_eq!(parsed.zoom_percent, Some(125));
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-02ZOOM".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 4. voxloop tv click "Next"
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "click");
+            assert_eq!(parsed.text.as_deref(), Some("Next"));
+            assert_eq!(parsed.selector, None);
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-03CLICK".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 5. voxloop tv type "hello world" --submit
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "input_text");
+            assert_eq!(parsed.text.as_deref(), Some("hello world"));
+            assert_eq!(parsed.submit, Some(true));
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-04TYPE".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 6. voxloop tv devices
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/api/v1/voice/devices");
+            let devices = vec![
+                DeviceInfo {
+                    device_id: "tv-living-1".to_string(),
+                    label: "Living Room".to_string(),
+                    platform: "tv".to_string(),
+                    is_active_speaker: false,
+                    dnd_enabled: false,
+                    last_seen_at: Utc::now(),
+                    online: true,
+                    app_version: Some("0.3.27".to_string()),
+                    version_code: Some(60),
+                },
+                DeviceInfo {
+                    device_id: "linux-desk-1".to_string(),
+                    label: "Office Linux".to_string(),
+                    platform: "linux".to_string(),
+                    is_active_speaker: true,
+                    dnd_enabled: false,
+                    last_seen_at: Utc::now(),
+                    online: true,
+                    app_version: None,
+                    version_code: None,
+                },
+            ];
+            send_json_response(
+                &mut stream,
+                "200 OK",
+                &serde_json::to_string(&devices).unwrap(),
+            )
+            .await;
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let url_clone = server_url.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        // Local validation rejections do not hit the server
+        let bad_click = Command::new(voxloop_bin())
+            .args(["tv", "click", "--server", &url_clone])
+            .output()
+            .unwrap();
+        let bad_zoom = Command::new(voxloop_bin())
+            .args(["tv", "zoom", "set", "400", "--server", &url_clone])
+            .output()
+            .unwrap();
+        let bad_scroll = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "scroll",
+                "down",
+                "--amount",
+                "9.0",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+
+        let open_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "open",
+                "https://example.com/plan",
+                "--label",
+                "Plan",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let scroll_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "scroll",
+                "down",
+                "--amount",
+                "0.75",
+                "--device",
+                "Living Room",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let zoom_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "zoom",
+                "set",
+                "125",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let click_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "click",
+                "Next",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let type_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "type",
+                "hello world",
+                "--submit",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let devices_out = Command::new(voxloop_bin())
+            .args(["tv", "devices", "--json", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        (
+            bad_click,
+            bad_zoom,
+            bad_scroll,
+            open_out,
+            scroll_out,
+            zoom_out,
+            click_out,
+            type_out,
+            devices_out,
+        )
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let (
+        bad_click,
+        bad_zoom,
+        bad_scroll,
+        open_out,
+        scroll_out,
+        zoom_out,
+        click_out,
+        type_out,
+        devices_out,
+    ) = results;
+
+    assert_eq!(bad_click.status.code(), Some(1));
+    assert_eq!(bad_zoom.status.code(), Some(1));
+    assert_eq!(bad_scroll.status.code(), Some(1));
+
+    assert_eq!(open_out.status.code(), Some(0));
+    let open_json: OpenUrlResponse = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert_eq!(open_json.target_device, "tv-living-1");
+
+    assert_eq!(scroll_out.status.code(), Some(0));
+    let scroll_json: BrowserActionResponse = serde_json::from_slice(&scroll_out.stdout).unwrap();
+    assert_eq!(scroll_json.id, "bact-01SCROLL");
+
+    assert_eq!(zoom_out.status.code(), Some(0));
+    let zoom_json: BrowserActionResponse = serde_json::from_slice(&zoom_out.stdout).unwrap();
+    assert_eq!(zoom_json.id, "bact-02ZOOM");
+
+    assert_eq!(click_out.status.code(), Some(0));
+    let click_json: BrowserActionResponse = serde_json::from_slice(&click_out.stdout).unwrap();
+    assert_eq!(click_json.id, "bact-03CLICK");
+
+    assert_eq!(type_out.status.code(), Some(0));
+    let type_json: BrowserActionResponse = serde_json::from_slice(&type_out.stdout).unwrap();
+    assert_eq!(type_json.id, "bact-04TYPE");
+
+    assert_eq!(devices_out.status.code(), Some(0));
+    let tv_devices: Vec<DeviceInfo> = serde_json::from_slice(&devices_out.stdout).unwrap();
+    assert_eq!(tv_devices.len(), 1);
+    assert_eq!(tv_devices[0].device_id, "tv-living-1");
+    assert_eq!(tv_devices[0].label, "Living Room");
+    assert!(tv_devices[0].online);
 }

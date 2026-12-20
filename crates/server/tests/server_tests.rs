@@ -19,8 +19,8 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use voxloop_core::{
-    API_PREFIX, ActiveSpeakerRequest, ClientDiagnosticRequest, CreateMessageRequest,
-    CreateMessageResponse, DeviceInfo,
+    API_PREFIX, ActiveSpeakerRequest, BrowserActionRequest, BrowserActionResponse,
+    ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse, DeviceInfo,
     DictionaryEntry, DictionaryResponse, DispatchConfigResponse, DispatchMatchRequest,
     DispatchMatchResponse, DispatchSendRequest, DispatchSendResponse, DispatchWaitResponse,
     DndRequest, FRIENDLY_AGENT_NAMES, HarnessKind, MarkAllReadResponse, MessageLink, MessageMode,
@@ -10061,4 +10061,364 @@ async fn device_version_and_diagnostics() {
         .await
         .unwrap();
     assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn browser_action_and_open_tv_targeting_sse_and_validation() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("tv-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer tv-secret";
+
+    let base_action = |action: &str| BrowserActionRequest {
+        action: action.to_string(),
+        device: None,
+        amount: None,
+        zoom_percent: None,
+        selector: None,
+        text: None,
+        dx: None,
+        dy: None,
+        submit: None,
+        from_peer: Some("agy-tv-test".to_string()),
+    };
+
+    // 1. Missing bearer token is rejected with 401
+    let unauth = client
+        .post(format!("{base}/browser/action"))
+        .json(&base_action("reload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. No TV device registered -> 404 for both /browser/action (default "tv") and /open ("tv")
+    let no_tv_action = client
+        .post(format!("{base}/browser/action"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&base_action("scroll_down"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tv_action.status(), StatusCode::NOT_FOUND);
+
+    let no_tv_open = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/tv".to_string(),
+            device: Some("tv".to_string()),
+            label: None,
+            from_peer: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tv_open.status(), StatusCode::NOT_FOUND);
+
+    // 3. Register a desktop device and multiple named TV devices
+    for (id, label, platform) in [
+        ("linux-desk-1", "Office Workstation", "linux"),
+        ("tv-living-1", "Living Room TV", "TV"),
+        ("tv-living-mini", "Living Room TV Mini", "tv"),
+        ("tv-bedroom-1", "Bedroom TV", "tv"),
+    ] {
+        let reg: DeviceInfo = client
+            .post(format!("{base}/devices/register"))
+            .json(&RegisterDeviceRequest {
+                device_id: id.to_string(),
+                label: label.to_string(),
+                platform: platform.to_string(),
+                app_version: Some("0.3.27".to_string()),
+                version_code: Some(60),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reg.platform, platform.to_ascii_lowercase());
+    }
+
+    // Connect SSE stream ONLY for tv-living-1 so live SSE preference beats newer last_seen_at on tv-bedroom-1
+    let sse_resp = client
+        .get(format!("{base}/stream?device_id=tv-living-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut tv_sse = BufferedSseReader::new(sse_resp);
+    let (_, snap) = tv_sse.next_named_event().await;
+    assert!(matches!(snap, StreamEvent::QueueSnapshot { .. }));
+
+    // 4. POST /open with device="tv" routes to live SSE-connected tv-living-1
+    let open_tv: OpenUrlResponse = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/dashboard".to_string(),
+            device: Some("tv".to_string()),
+            label: Some("Dashboard".to_string()),
+            from_peer: Some("agy-tv-test".to_string()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(open_tv.ok);
+    assert_eq!(open_tv.target_device, "tv-living-1");
+    assert!(open_tv.delivered_sse);
+
+    let (open_ev_name, open_ev) = tv_sse.next_named_event().await;
+    assert_eq!(open_ev_name.as_deref(), Some("open_url"));
+    match open_ev {
+        StreamEvent::OpenUrl(ev) => {
+            assert_eq!(ev.target_device, "tv-living-1");
+            assert_eq!(ev.url, "https://example.com/dashboard");
+        }
+        other => panic!("expected OpenUrl event, got: {other:?}"),
+    }
+
+    // 5. POST /browser/action with default device (omitted) routes to live tv-living-1 and emits event: browser_action
+    let mut scroll_req = base_action("scroll_down");
+    scroll_req.amount = Some(0.75);
+    let scroll_resp: BrowserActionResponse = client
+        .post(format!("{base}/browser/action"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&scroll_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(scroll_resp.ok);
+    assert!(scroll_resp.id.starts_with("bact-"));
+    assert_eq!(scroll_resp.action, "scroll_down");
+    assert_eq!(scroll_resp.target_device, "tv-living-1");
+    assert!(scroll_resp.delivered_sse);
+
+    let (ba_name, ba_ev) = tv_sse.next_named_event().await;
+    assert_eq!(ba_name.as_deref(), Some("browser_action"));
+    match ba_ev {
+        StreamEvent::BrowserAction(ev) => {
+            assert_eq!(ev.id, scroll_resp.id);
+            assert_eq!(ev.action, "scroll_down");
+            assert_eq!(ev.target_device, "tv-living-1");
+            assert_eq!(ev.amount, Some(0.75));
+            assert_eq!(ev.zoom_percent, None);
+            assert_eq!(ev.selector, None);
+            assert_eq!(ev.text, None);
+            assert_eq!(ev.from_peer.as_deref(), Some("agy-tv-test"));
+        }
+        other => panic!("expected BrowserAction event, got: {other:?}"),
+    }
+
+    // 6. Touchpad & keyboard actions (pointer_move, pointer_click, scroll_by, input_text) deliver over SSE
+    for (req, expected_action) in [
+        (
+            BrowserActionRequest {
+                dx: Some(0.3),
+                dy: Some(-0.2),
+                ..base_action("pointer_move")
+            },
+            "pointer_move",
+        ),
+        (base_action("pointer_click"), "pointer_click"),
+        (
+            BrowserActionRequest {
+                dy: Some(1.25),
+                ..base_action("scroll_by")
+            },
+            "scroll_by",
+        ),
+        (
+            BrowserActionRequest {
+                text: Some("hello tv".to_string()),
+                submit: Some(true),
+                ..base_action("input_text")
+            },
+            "input_text",
+        ),
+    ] {
+        let resp: BrowserActionResponse = client
+            .post(format!("{base}/browser/action"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&req)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.action, expected_action);
+        assert_eq!(resp.target_device, "tv-living-1");
+        assert!(resp.delivered_sse);
+
+        let (ev_name, ev) = tv_sse.next_named_event().await;
+        assert_eq!(ev_name.as_deref(), Some("browser_action"));
+        match ev {
+            StreamEvent::BrowserAction(ba) => {
+                assert_eq!(ba.action, expected_action);
+                if expected_action == "input_text" {
+                    assert_eq!(ba.text.as_deref(), Some("hello tv"));
+                    assert_eq!(ba.submit, Some(true));
+                }
+            }
+            other => panic!("expected BrowserAction event, got: {other:?}"),
+        }
+    }
+
+    // 7. Custom name targeting (exact case-insensitive match before substring, on BOTH /open and /browser/action)
+    let by_substring_open: OpenUrlResponse = client
+        .post(format!("{base}/open"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&OpenUrlRequest {
+            url: "https://example.com/bedroom".to_string(),
+            device: Some("bedroom".to_string()),
+            label: None,
+            from_peer: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_substring_open.target_device, "tv-bedroom-1");
+    assert!(!by_substring_open.delivered_sse);
+
+    let by_exact_name: BrowserActionResponse = client
+        .post(format!("{base}/browser/action"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&BrowserActionRequest {
+            device: Some("living room tv".to_string()),
+            ..base_action("reload")
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_exact_name.target_device, "tv-living-1");
+    assert!(by_exact_name.delivered_sse);
+
+    let by_mini_substring: BrowserActionResponse = client
+        .post(format!("{base}/browser/action"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&BrowserActionRequest {
+            device: Some("mini".to_string()),
+            ..base_action("home")
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_mini_substring.target_device, "tv-living-mini");
+    assert!(!by_mini_substring.delivered_sse);
+
+    let by_exact_id: BrowserActionResponse = client
+        .post(format!("{base}/browser/action"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&BrowserActionRequest {
+            device: Some("tv-bedroom-1".to_string()),
+            ..base_action("back")
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(by_exact_id.target_device, "tv-bedroom-1");
+    assert!(!by_exact_id.delivered_sse);
+
+    // Unknown device name on /browser/action -> 404
+    let unknown_dev = client
+        .post(format!("{base}/browser/action"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&BrowserActionRequest {
+            device: Some("Kitchen".to_string()),
+            ..base_action("reload")
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_dev.status(), StatusCode::NOT_FOUND);
+
+    // 8. Validation rejections (all 400 Bad Request)
+    let invalid_requests = [
+        base_action("unknown_action"),
+        base_action("zoom_set"),
+        BrowserActionRequest {
+            zoom_percent: Some(40),
+            ..base_action("zoom_set")
+        },
+        BrowserActionRequest {
+            zoom_percent: Some(350),
+            ..base_action("zoom_set")
+        },
+        BrowserActionRequest {
+            amount: Some(0.01),
+            ..base_action("scroll_down")
+        },
+        BrowserActionRequest {
+            amount: Some(6.0),
+            ..base_action("scroll_up")
+        },
+        base_action("click"),
+        BrowserActionRequest {
+            text: Some("   ".to_string()),
+            selector: Some("".to_string()),
+            ..base_action("click")
+        },
+        base_action("pointer_move"),
+        BrowserActionRequest {
+            dx: Some(2.5),
+            ..base_action("pointer_move")
+        },
+        base_action("scroll_by"),
+        BrowserActionRequest {
+            dy: Some(-5.5),
+            ..base_action("scroll_by")
+        },
+        base_action("input_text"),
+        BrowserActionRequest {
+            text: Some("   ".to_string()),
+            ..base_action("input_text")
+        },
+    ];
+    for bad in invalid_requests {
+        let resp = client
+            .post(format!("{base}/browser/action"))
+            .header(header::AUTHORIZATION, auth)
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid browser action {bad:?}"
+        );
+    }
 }

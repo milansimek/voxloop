@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Dark anodized surface -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="320"
+                android:endY="180">
+                <item android:offset="0.0" android:color="#FF151822" />
+                <item android:offset="0.55" android:color="#FF0D0F14" />
+                <item android:offset="1.0" android:color="#FF090A0E" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle warm radial glow behind the VoxLoop mark -->
+    <path android:pathData="M18,22 A68,68 0 1,0 154,22 A68,68 0 1,0 18,22 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="86"
+                android:centerY="90"
+                android:gradientRadius="68">
+                <item android:offset="0.0" android:color="#47FF5A1F" />
+                <item android:offset="0.55" android:color="#1AF59E0B" />
+                <item android:offset="1.0" android:color="#00FF5A1F" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- VoxLoop interlocking V-pulse mark on left -->
+    <group
+        android:translateX="32"
+        android:translateY="36"
+        android:scaleX="1.0"
+        android:scaleY="1.0">
+        <!-- Left loop -->
+        <group
+            android:pivotX="54.00"
+            android:pivotY="69.12"
+            android:rotation="-38">
+            <path
+                android:fillColor="#00000000"
+                android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+                android:strokeLineCap="round"
+                android:strokeWidth="6.4">
+                <aapt:attr name="android:strokeColor">
+                    <gradient
+                        android:endX="61.73"
+                        android:endY="77.86"
+                        android:startX="46.27"
+                        android:startY="31.82"
+                        android:type="linear">
+                        <item android:color="#FFFCD34D" android:offset="0.0" />
+                        <item android:color="#FFF59E0B" android:offset="0.5" />
+                        <item android:color="#FFFF5A1F" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+
+        <!-- Right loop -->
+        <group
+            android:pivotX="54.00"
+            android:pivotY="69.12"
+            android:rotation="38">
+            <path
+                android:fillColor="#00000000"
+                android:pathData="M46.27,40.56 A7.73,7.73 0 0,1 61.73,40.56 L61.73,69.12 A7.73,7.73 0 0,1 46.27,69.12 Z"
+                android:strokeLineCap="round"
+                android:strokeWidth="6.4">
+                <aapt:attr name="android:strokeColor">
+                    <gradient
+                        android:endX="46.27"
+                        android:endY="77.86"
+                        android:startX="61.73"
+                        android:startY="31.82"
+                        android:type="linear">
+                        <item android:color="#FFFF7A45" android:offset="0.0" />
+                        <item android:color="#FFFF5A1F" android:offset="0.45" />
+                        <item android:color="#FFEA580C" android:offset="1.0" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+
+        <!-- 3-bar voice pulse -->
+        <path
+            android:fillColor="#FFFBBF24"
+            android:pathData="M46.61,34.18 a1.68,1.68 0 0,1 3.36,0 v4.70 a1.68,1.68 0 0,1 -3.36,0 Z" />
+        <path
+            android:fillColor="#FFFEF3C7"
+            android:pathData="M52.32,30.48 a1.68,1.68 0 0,1 3.36,0 v11.76 a1.68,1.68 0 0,1 -3.36,0 Z" />
+        <path
+            android:fillColor="#FFFBBF24"
+            android:pathData="M58.03,34.18 a1.68,1.68 0 0,1 3.36,0 v4.70 a1.68,1.68 0 0,1 -3.36,0 Z" />
+    </group>
+
+    <!-- Clean geometric "VOXLOOP" wordmark -->
+    <!-- V -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M144,68 L151,92 L158,68"
+        android:strokeColor="#F5F6FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+    <!-- O -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M169,68 A7.5,12 0 1,0 169.01,68 Z"
+        android:strokeColor="#F5F6FA"
+        android:strokeWidth="3.2" />
+    <!-- X -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M183,68 L196,92 M196,68 L183,92"
+        android:strokeColor="#F5F6FA"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.2" />
+    <!-- L -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M204,68 L204,92 L215,92"
+        android:strokeColor="#F5F6FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+    <!-- O -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M227,68 A7.5,12 0 1,0 227.01,68 Z"
+        android:strokeColor="#F5F6FA"
+        android:strokeWidth="3.2" />
+    <!-- O -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M248,68 A7.5,12 0 1,0 248.01,68 Z"
+        android:strokeColor="#F5F6FA"
+        android:strokeWidth="3.2" />
+    <!-- P -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M262,92 L262,68 L270,68 A6,6 0 0,1 270,80 L262,80"
+        android:strokeColor="#F5F6FA"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+
+    <!-- Orange TV pill badge -->
+    <path
+        android:fillColor="#FF5A1F"
+        android:pathData="M148,104 L182,104 A10,10 0 0,1 192,114 A10,10 0 0,1 182,124 L148,124 A10,10 0 0,1 138,114 A10,10 0 0,1 148,104 Z" />
+    <!-- T -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M151,109 L161,109 M156,109 L156,119"
+        android:strokeColor="#0D0F14"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+    <!-- V -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M167,109 L172,119 L177,109"
+        android:strokeColor="#0D0F14"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.4" />
+</vector>

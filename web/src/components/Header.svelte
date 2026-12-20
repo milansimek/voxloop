@@ -294,6 +294,26 @@
       DND
     </button>
 
+    {#if store.tvDevices.length > 0}
+      <button
+        type="button"
+        class="vi-icon-btn vi-tv-btn"
+        data-no-drag
+        aria-pressed={store.tvRemoteOpen}
+        aria-label="Open TV Remote"
+        title={store.selectedTvDevice
+          ? `TV Remote (${store.selectedTvDevice.label || store.selectedTvDevice.device_id})`
+          : 'TV Remote'}
+        onclick={() => store.toggleTvRemote()}
+      >
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="13" rx="2" />
+          <line x1="8" y1="21" x2="16" y2="21" />
+          <line x1="12" y1="17" x2="12" y2="21" />
+        </svg>
+      </button>
+    {/if}
+
     <button
       type="button"
       class="vi-icon-btn vi-keep-awake-btn"
@@ -584,6 +604,44 @@
     flex-shrink: 0;
   }
 
+  @media (min-width: 521px) and (max-width: 767px) {
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-view-ico {
+      display: none;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-view-btn {
+      padding: 4px 7px;
+      font-size: 11px;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-speaker-label {
+      display: none;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-speaker-ico {
+      display: block;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-speaker-pill {
+      padding: 4px 6px;
+      gap: 3px;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-pill-btn {
+      padding: 4px 7px;
+      font-size: 11px;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-tools {
+      gap: 4px;
+    }
+
+    :global(.vi-viewport[data-view-mode='inbox']) .vi-icon-btn {
+      width: 26px;
+      height: 26px;
+    }
+  }
+
   @media (min-width: 580px) and (max-width: 740px) {
     .vi-follow-label {
       display: none;
@@ -733,6 +791,49 @@
       width: 24px;
       height: 24px;
       border-radius: 6.5px;
+    }
+  }
+
+  @media (max-width: 390px) {
+    .vi-head {
+      padding: 8px 6px;
+      gap: 3px;
+    }
+
+    .vi-mark {
+      width: 20px;
+      height: 20px;
+    }
+
+    .vi-view-btn {
+      padding: 3px 5px;
+      font-size: 10px;
+    }
+
+    .vi-tools {
+      gap: 2px;
+    }
+
+    .vi-speaker-pill {
+      padding: 3px 4.5px;
+      gap: 2px;
+    }
+
+    .vi-pill-btn {
+      font-size: 10px;
+      padding: 3px 4.5px;
+      gap: 2.5px;
+    }
+
+    .vi-icon-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+    }
+
+    .vi-icon-btn :global(svg) {
+      width: 13px;
+      height: 13px;
     }
   }
 </style>

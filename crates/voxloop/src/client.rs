@@ -4,9 +4,10 @@ use serde::Deserialize;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use voxloop_core::{
-    API_PREFIX, CreateMessageRequest, CreateMessageResponse, DispatchWaitResponse, MessageStatus,
-    OpenUrlRequest, OpenUrlResponse, RegisterSessionRequest, ReplyRequest, ReplyResponse,
-    RoutableSession, VoiceMessage, VoicesCatalogResponse, WaitResponse,
+    API_PREFIX, BrowserActionRequest, BrowserActionResponse, CreateMessageRequest,
+    CreateMessageResponse, DeviceInfo, DispatchWaitResponse, MessageStatus, OpenUrlRequest,
+    OpenUrlResponse, RegisterSessionRequest, ReplyRequest, ReplyResponse, RoutableSession,
+    VoiceMessage, VoicesCatalogResponse, WaitResponse,
 };
 
 pub const MAX_WAIT_SLICE: Duration = Duration::from_secs(60);
@@ -468,6 +469,58 @@ impl VoiceClient {
         }
 
         resp.json::<OpenUrlResponse>()
+            .await
+            .map_err(|source| ClientError::Decode { url, source })
+    }
+
+    pub async fn browser_action(
+        &self,
+        req: &BrowserActionRequest,
+    ) -> Result<BrowserActionResponse, ClientError> {
+        let url = self.endpoint("/browser/action");
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .json(req)
+            .send()
+            .await
+            .map_err(|source| ClientError::Network {
+                url: url.clone(),
+                source,
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http { url, status, body });
+        }
+
+        resp.json::<BrowserActionResponse>()
+            .await
+            .map_err(|source| ClientError::Decode { url, source })
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>, ClientError> {
+        let url = self.endpoint("/devices");
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|source| ClientError::Network {
+                url: url.clone(),
+                source,
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http { url, status, body });
+        }
+
+        resp.json::<Vec<DeviceInfo>>()
             .await
             .map_err(|source| ClientError::Decode { url, source })
     }

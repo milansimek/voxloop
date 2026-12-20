@@ -108,14 +108,42 @@ If a voice instruction is meant for another agent or needs delegation to a speci
 - Strictly `http://` and `https://` URLs only (all other schemes are rejected at every layer).
 - Target device selection via `--device`:
   - `active` *(default)* — most recently active device (last reply, dispatch, active speaker, or connected client)
-  - `windows` | `linux` | `macos` | `android` — most recently active/connected device on that platform
-  - `<device_id>` — exact device ID
+  - `tv` | `windows` | `linux` | `macos` | `android` — most recently active/connected device on that platform
+  - `<device_id>` or custom device name (e.g. `"Living Room"`, `"Bedroom"`) — exact ID or case-insensitive device label match
 - Optional `--label "<short label>"` sets the prompt/notification label (e.g., for mobile push or Notify-only mode).
 
 ```bash
 voxloop open "https://artifacts.example.com/artifacts/release-plan/" \
   --device active \
   --label "Release plan"
+```
+
+## Remote TV browser control (`voxloop tv`)
+
+When the user has paired an Android TV or Fire OS companion device (or asks to open/control a page on their TV):
+
+- **Explicit opt-in ONLY** for opening URLs (`voxloop tv open`), just like `voxloop open`.
+- Target defaults to `--device tv` (most recently active TV), or pass `--device "<TV Name>"` / `--device <device_id>` (e.g. `--device "Living Room"` or `--device "Bedroom"`).
+
+```bash
+# List paired TV devices and their custom names
+voxloop tv devices
+
+# Open a URL on the default TV or a specific named TV
+voxloop tv open "https://artifacts.example.com/artifacts/release-plan/" --label "Release plan"
+voxloop tv open "https://example.com" --device "Bedroom"
+
+# Scroll, zoom, navigate, click, or type into focused inputs
+voxloop tv scroll down --amount 0.8
+voxloop tv scroll up
+voxloop tv scroll top
+voxloop tv zoom in
+voxloop tv zoom set 125
+voxloop tv back
+voxloop tv reload
+voxloop tv click "Continue"
+voxloop tv type "search query" --submit
+voxloop tv home
 ```
 
 ## Common Commands

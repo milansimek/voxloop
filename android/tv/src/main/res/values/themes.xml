@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VoxLoopTv" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@color/tv_ground</item>
+        <item name="android:colorBackground">@color/tv_ground</item>
+        <item name="android:statusBarColor">@color/tv_ground</item>
+        <item name="android:navigationBarColor">@color/tv_ground</item>
+        <item name="colorPrimary">@color/tv_signal</item>
+        <item name="colorPrimaryDark">@color/tv_ground</item>
+        <item name="colorAccent">@color/tv_signal</item>
+        <item name="android:textColorPrimary">@color/tv_ink</item>
+        <item name="android:textColorSecondary">@color/tv_muted</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+
+    <style name="TvControlButton">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">42dp</item>
+        <item name="android:minWidth">72dp</item>
+        <item name="android:paddingStart">14dp</item>
+        <item name="android:paddingEnd">14dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textColor">@color/tv_ink</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:background">@drawable/bg_tv_btn_secondary</item>
+        <item name="android:focusable">true</item>
+        <item name="android:clickable">true</item>
+        <item name="android:layout_marginEnd">8dp</item>
+    </style>
+</resources>

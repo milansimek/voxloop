@@ -5,15 +5,17 @@ use crate::config::{
 };
 use crate::detect::{ContextOverrides, detect_context};
 use crate::lint::check_spoken_text;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use voxloop_core::{
-    AttachmentRef, CreateMessageRequest, MAX_MESSAGE_LINKS, MessageLink, MessageMode,
-    MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
-    attachment_ext_for_mime, attachment_local_ext, clamp_link_label, derive_link_label,
-    is_http_scheme, is_valid_attachment_ext, is_valid_attachment_id, parse_duration,
+    AttachmentRef, BROWSER_ACTION_MAX_AMOUNT, BROWSER_ACTION_MAX_ZOOM_PERCENT,
+    BROWSER_ACTION_MIN_AMOUNT, BROWSER_ACTION_MIN_ZOOM_PERCENT, BrowserActionRequest,
+    CreateMessageRequest, MAX_MESSAGE_LINKS, MessageLink, MessageMode, MessageStatus,
+    OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia, attachment_ext_for_mime,
+    attachment_local_ext, clamp_link_label, derive_link_label, is_http_scheme,
+    is_valid_attachment_ext, is_valid_attachment_id, parse_duration,
     sanitized_extension_from_filename, validate_http_url,
 };
 
@@ -69,6 +71,8 @@ pub enum Command {
     Config(ConfigArgs),
     /// Open an http(s) URL in the browser on an active or targeted VoxLoop device
     Open(OpenArgs),
+    /// Control a connected VoxLoop TV browser (open URLs, scroll, zoom, click, type, navigate, list TVs)
+    Tv(TvArgs),
     /// Download an attachment by ID and print its absolute local file path
     Attachment(AttachmentArgs),
 }
@@ -296,7 +300,7 @@ pub struct OpenArgs {
     /// URL to open (strictly http:// or https://)
     pub url: String,
 
-    /// Target device: active (default), windows, linux, macos, android, or exact device_id
+    /// Target device: active (default), tv, windows, linux, macos, android, device name, or exact device_id
     #[arg(long, value_name = "DEVICE")]
     pub device: Option<String>,
 
@@ -311,6 +315,139 @@ pub struct OpenArgs {
     /// Output JSON to stdout
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TvArgs {
+    /// Target device: tv (default), device name (e.g. "Living Room"), active, or exact device_id
+    #[arg(long, global = true, value_name = "DEVICE")]
+    pub device: Option<String>,
+
+    /// Override detected agent peer name
+    #[arg(long, global = true)]
+    pub peer: Option<String>,
+
+    /// Output JSON to stdout
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub action: TvCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TvCommand {
+    /// Open an http(s) URL on the TV browser
+    Open(TvOpenArgs),
+    /// Scroll the current page on the TV browser
+    Scroll(TvScrollArgs),
+    /// Adjust zoom on the TV browser (in, out, reset, or set <50..300>)
+    Zoom(TvZoomArgs),
+    /// Navigate back in TV browser history
+    Back,
+    /// Navigate forward in TV browser history
+    Forward,
+    /// Reload the current page on the TV browser
+    Reload,
+    /// Click an element on the TV browser by visible text and/or CSS selector
+    Click(TvClickArgs),
+    /// Return the TV browser to its home screen
+    Home,
+    /// Type text into a focused input on the TV browser
+    Type(TvTypeArgs),
+    /// List registered TV devices (ID, name, online status, app version, last seen)
+    Devices,
+}
+
+#[derive(Debug, Args)]
+pub struct TvOpenArgs {
+    /// URL to open on the TV (strictly http:// or https://)
+    pub url: String,
+
+    /// Optional short label shown in prompts or notifications
+    #[arg(long, value_name = "TEXT")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TvScrollDirection {
+    Down,
+    Up,
+    Top,
+    Bottom,
+}
+
+impl TvScrollDirection {
+    fn as_action(self) -> &'static str {
+        match self {
+            Self::Down => "scroll_down",
+            Self::Up => "scroll_up",
+            Self::Top => "scroll_top",
+            Self::Bottom => "scroll_bottom",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TvScrollArgs {
+    /// Scroll direction: down, up, top, or bottom
+    #[arg(value_enum)]
+    pub direction: TvScrollDirection,
+
+    /// Scroll distance as viewport fraction (0.05..=5.0, e.g. 0.75)
+    #[arg(long, value_name = "F32")]
+    pub amount: Option<f32>,
+}
+
+#[derive(Debug, Args)]
+pub struct TvZoomArgs {
+    #[command(subcommand)]
+    pub action: TvZoomAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TvZoomAction {
+    /// Zoom in on the current page
+    In,
+    /// Zoom out on the current page
+    Out,
+    /// Reset page zoom to 100%
+    Reset,
+    /// Set page zoom to an explicit percentage (50..=300)
+    Set(TvZoomSetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TvZoomSetArgs {
+    /// Zoom percentage (50..=300)
+    #[arg(value_name = "PERCENT")]
+    pub percent: u16,
+}
+
+#[derive(Debug, Args)]
+pub struct TvClickArgs {
+    /// Visible text to click (convenience positional shorthand for --text)
+    #[arg(value_name = "TEXT")]
+    pub positional_text: Vec<String>,
+
+    /// Visible text to click
+    #[arg(long, value_name = "TEXT")]
+    pub text: Option<String>,
+
+    /// CSS selector of the element to click
+    #[arg(long, value_name = "CSS")]
+    pub selector: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct TvTypeArgs {
+    /// Text to type into the focused input on the TV
+    #[arg(required = true, value_name = "TEXT")]
+    pub text: Vec<String>,
+
+    /// Press Enter / submit the form after typing
+    #[arg(long)]
+    pub submit: bool,
 }
 
 #[derive(Debug, Args)]
@@ -349,6 +486,7 @@ async fn run_inner(cli: Cli) -> Result<i32, String> {
         Command::Whoami(args) => handle_whoami(args),
         Command::Config(args) => handle_config(args, flag_server, flag_token),
         Command::Open(args) => handle_open(args, flag_server, flag_token).await,
+        Command::Tv(args) => handle_tv(args, flag_server, flag_token).await,
         Command::Attachment(args) => handle_attachment(args, flag_server, flag_token).await,
     }
 }
@@ -1004,6 +1142,196 @@ async fn handle_open(
     Ok(EXIT_OK)
 }
 
+async fn handle_tv(
+    args: TvArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let target_device = args
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tv")
+        .to_string();
+
+    match args.action {
+        TvCommand::Open(open_args) => {
+            handle_open(
+                OpenArgs {
+                    url: open_args.url,
+                    device: Some(target_device),
+                    label: open_args.label,
+                    peer: args.peer,
+                    json: args.json,
+                },
+                flag_server,
+                flag_token,
+            )
+            .await
+        }
+        TvCommand::Devices => {
+            let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+            let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+                .map_err(|e| e.to_string())?;
+            let devices = client.list_devices().await.map_err(|e| e.to_string())?;
+            let tvs: Vec<_> = devices
+                .into_iter()
+                .filter(|d| d.platform.trim().eq_ignore_ascii_case("tv"))
+                .collect();
+
+            if args.json {
+                print_json(&tvs)?;
+                return Ok(EXIT_OK);
+            }
+
+            if tvs.is_empty() {
+                println!("No TV devices registered.");
+                return Ok(EXIT_OK);
+            }
+
+            for tv in tvs {
+                let status = if tv.online { "online" } else { "offline" };
+                let version = tv.app_version.as_deref().unwrap_or("-");
+                println!(
+                    "{:<20}  {:<22}  {:<7}  {:<10}  {}",
+                    tv.device_id,
+                    single_line_preview(&tv.label, 22),
+                    status,
+                    version,
+                    tv.last_seen_at.to_rfc3339()
+                );
+            }
+            Ok(EXIT_OK)
+        }
+        other => {
+            let mut req = BrowserActionRequest {
+                action: String::new(),
+                device: Some(target_device),
+                amount: None,
+                zoom_percent: None,
+                selector: None,
+                text: None,
+                dx: None,
+                dy: None,
+                submit: None,
+                from_peer: None,
+            };
+
+            match other {
+                TvCommand::Scroll(scroll_args) => {
+                    if let Some(amount) = scroll_args.amount
+                        && (!amount.is_finite()
+                            || !(BROWSER_ACTION_MIN_AMOUNT..=BROWSER_ACTION_MAX_AMOUNT)
+                                .contains(&amount))
+                    {
+                        return Err(format!(
+                            "invalid --amount '{amount}': expected a finite number between {BROWSER_ACTION_MIN_AMOUNT} and {BROWSER_ACTION_MAX_AMOUNT}"
+                        ));
+                    }
+                    req.action = scroll_args.direction.as_action().to_string();
+                    req.amount = scroll_args.amount;
+                }
+                TvCommand::Zoom(zoom_args) => match zoom_args.action {
+                    TvZoomAction::In => req.action = "zoom_in".to_string(),
+                    TvZoomAction::Out => req.action = "zoom_out".to_string(),
+                    TvZoomAction::Reset => req.action = "zoom_reset".to_string(),
+                    TvZoomAction::Set(set_args) => {
+                        if !(BROWSER_ACTION_MIN_ZOOM_PERCENT..=BROWSER_ACTION_MAX_ZOOM_PERCENT)
+                            .contains(&set_args.percent)
+                        {
+                            return Err(format!(
+                                "invalid zoom percent '{}': expected {BROWSER_ACTION_MIN_ZOOM_PERCENT}..={BROWSER_ACTION_MAX_ZOOM_PERCENT}",
+                                set_args.percent
+                            ));
+                        }
+                        req.action = "zoom_set".to_string();
+                        req.zoom_percent = Some(set_args.percent);
+                    }
+                },
+                TvCommand::Back => req.action = "back".to_string(),
+                TvCommand::Forward => req.action = "forward".to_string(),
+                TvCommand::Reload => req.action = "reload".to_string(),
+                TvCommand::Home => req.action = "home".to_string(),
+                TvCommand::Click(click_args) => {
+                    let pos_text = click_args.positional_text.join(" ");
+                    let pos_trimmed = pos_text.trim();
+                    let flag_text = click_args
+                        .text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if !pos_trimmed.is_empty() && flag_text.is_some() {
+                        return Err(
+                            "pass either positional text or --text for `voxloop tv click`, not both"
+                                .to_string(),
+                        );
+                    }
+                    let text = flag_text
+                        .map(str::to_string)
+                        .or_else(|| (!pos_trimmed.is_empty()).then(|| pos_trimmed.to_string()));
+                    let selector = click_args
+                        .selector
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if text.is_none() && selector.is_none() {
+                        return Err(
+                            "pass visible text (positional or --text) and/or --selector for `voxloop tv click`"
+                                .to_string(),
+                        );
+                    }
+                    req.action = "click".to_string();
+                    req.text = text;
+                    req.selector = selector;
+                }
+                TvCommand::Type(type_args) => {
+                    let joined = type_args.text.join(" ");
+                    let trimmed = joined.trim();
+                    if trimmed.is_empty() {
+                        return Err("text must not be empty for `voxloop tv type`".to_string());
+                    }
+                    req.action = "input_text".to_string();
+                    req.text = Some(trimmed.to_string());
+                    if type_args.submit {
+                        req.submit = Some(true);
+                    }
+                }
+                TvCommand::Open(_) | TvCommand::Devices => unreachable!(),
+            }
+
+            let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+            let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+                .map_err(|e| e.to_string())?;
+
+            let ctx = detect_context(ContextOverrides {
+                peer: args.peer.as_deref(),
+                project: None,
+                voice: None,
+            });
+            req.from_peer = Some(ctx.agent_peer);
+
+            let resp = client
+                .browser_action(&req)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            if args.json {
+                print_json(&resp)?;
+            } else {
+                let delivery = if resp.delivered_sse { "sse" } else { "offline" };
+                println!(
+                    "Sent {} to {} ({})",
+                    resp.action, resp.target_device, delivery
+                );
+            }
+
+            Ok(EXIT_OK)
+        }
+    }
+}
+
 async fn handle_attachment(
     args: AttachmentArgs,
     flag_server: Option<&str>,
@@ -1462,6 +1790,198 @@ mod tests {
             Command::Attachment(a) => {
                 assert_eq!(a.id, "att-01TEST123");
                 assert_eq!(a.out.as_deref(), Some(Path::new("/tmp/shot.png")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_tv_subcommands_and_global_flags() {
+        let open_cli = Cli::try_parse_from([
+            "voxloop",
+            "tv",
+            "open",
+            "https://example.com/report",
+            "--label",
+            "Report",
+            "--device",
+            "Living Room",
+            "--peer",
+            "agy-demo-1",
+            "--json",
+        ])
+        .expect("parsed tv open");
+        match open_cli.command {
+            Command::Tv(tv) => {
+                assert_eq!(tv.device.as_deref(), Some("Living Room"));
+                assert_eq!(tv.peer.as_deref(), Some("agy-demo-1"));
+                assert!(tv.json);
+                match tv.action {
+                    TvCommand::Open(o) => {
+                        assert_eq!(o.url, "https://example.com/report");
+                        assert_eq!(o.label.as_deref(), Some("Report"));
+                    }
+                    other => panic!("unexpected tv action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let scroll_cli = Cli::try_parse_from([
+            "voxloop",
+            "tv",
+            "scroll",
+            "down",
+            "--amount",
+            "0.75",
+            "--device",
+            "tv-a1b2",
+            "--json",
+        ])
+        .expect("parsed tv scroll");
+        match scroll_cli.command {
+            Command::Tv(tv) => {
+                assert_eq!(tv.device.as_deref(), Some("tv-a1b2"));
+                assert!(tv.json);
+                match tv.action {
+                    TvCommand::Scroll(s) => {
+                        assert_eq!(s.direction, TvScrollDirection::Down);
+                        assert_eq!(s.amount, Some(0.75));
+                    }
+                    other => panic!("unexpected tv action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (dir_str, expected) in [
+            ("down", TvScrollDirection::Down),
+            ("up", TvScrollDirection::Up),
+            ("top", TvScrollDirection::Top),
+            ("bottom", TvScrollDirection::Bottom),
+        ] {
+            let parsed = Cli::try_parse_from(["voxloop", "tv", "scroll", dir_str])
+                .expect("parsed scroll direction");
+            match parsed.command {
+                Command::Tv(TvArgs {
+                    action: TvCommand::Scroll(s),
+                    ..
+                }) => assert_eq!(s.direction, expected),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let zoom_set_cli = Cli::try_parse_from([
+            "voxloop",
+            "tv",
+            "zoom",
+            "set",
+            "125",
+            "--device",
+            "Bedroom",
+            "--server",
+            "https://voice.example.ts.net",
+            "--token",
+            "tok-tv",
+        ])
+        .expect("parsed tv zoom set");
+        assert_eq!(
+            zoom_set_cli.server.as_deref(),
+            Some("https://voice.example.ts.net")
+        );
+        assert_eq!(zoom_set_cli.token.as_deref(), Some("tok-tv"));
+        match zoom_set_cli.command {
+            Command::Tv(tv) => {
+                assert_eq!(tv.device.as_deref(), Some("Bedroom"));
+                match tv.action {
+                    TvCommand::Zoom(TvZoomArgs {
+                        action: TvZoomAction::Set(s),
+                    }) => assert_eq!(s.percent, 125),
+                    other => panic!("unexpected tv action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for sub in ["in", "out", "reset"] {
+            let parsed =
+                Cli::try_parse_from(["voxloop", "tv", "zoom", sub]).expect("parsed tv zoom");
+            assert!(matches!(
+                parsed.command,
+                Command::Tv(TvArgs {
+                    action: TvCommand::Zoom(_),
+                    ..
+                })
+            ));
+        }
+
+        for sub in ["back", "forward", "reload", "home", "devices"] {
+            let parsed = Cli::try_parse_from(["voxloop", "tv", sub, "--json"])
+                .unwrap_or_else(|e| panic!("failed parsing tv {sub}: {e}"));
+            match parsed.command {
+                Command::Tv(tv) => assert!(tv.json),
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let click_pos =
+            Cli::try_parse_from(["voxloop", "tv", "click", "Next", "--device", "tv"])
+                .expect("parsed positional click");
+        match click_pos.command {
+            Command::Tv(TvArgs {
+                action: TvCommand::Click(c),
+                ..
+            }) => {
+                assert_eq!(c.positional_text, vec!["Next"]);
+                assert_eq!(c.text, None);
+                assert_eq!(c.selector, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let click_sel = Cli::try_parse_from([
+            "voxloop",
+            "tv",
+            "click",
+            "--selector",
+            "button.submit",
+            "--text",
+            "Continue",
+        ])
+        .expect("parsed flag click");
+        match click_sel.command {
+            Command::Tv(TvArgs {
+                action: TvCommand::Click(c),
+                ..
+            }) => {
+                assert!(c.positional_text.is_empty());
+                assert_eq!(c.selector.as_deref(), Some("button.submit"));
+                assert_eq!(c.text.as_deref(), Some("Continue"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let type_cli = Cli::try_parse_from([
+            "voxloop",
+            "tv",
+            "type",
+            "hello",
+            "world",
+            "--submit",
+            "--device",
+            "Office",
+        ])
+        .expect("parsed tv type");
+        match type_cli.command {
+            Command::Tv(tv) => {
+                assert_eq!(tv.device.as_deref(), Some("Office"));
+                match tv.action {
+                    TvCommand::Type(t) => {
+                        assert_eq!(t.text, vec!["hello", "world"]);
+                        assert!(t.submit);
+                    }
+                    other => panic!("unexpected tv action: {other:?}"),
+                }
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -1,0 +1,1 @@
+# VoxLoop TV ProGuard rules

@@ -2,6 +2,8 @@ import {
   API_PREFIX,
   type ActiveSpeakerRequest,
   type AttachmentRef,
+  type BrowserActionRequest,
+  type BrowserActionResponse,
   type DictionaryResponse,
   type DispatchConfigResponse,
   type DispatchMatchRequest,
@@ -10,6 +12,8 @@ import {
   type DispatchSendResponse,
   type DndRequest,
   type MarkAllReadResponse,
+  type OpenUrlRequest,
+  type OpenUrlResponse,
   type PushSubscriptionRequest,
   type RegisterDeviceRequest,
   type ReplyRequest,
@@ -491,6 +495,34 @@ export async function subscribeWebPush(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(req),
+  });
+}
+
+export async function openUrlOnDevice(
+  baseUrl: string,
+  payload: OpenUrlRequest,
+): Promise<OpenUrlResponse> {
+  const cleanedLabel = payload.label?.trim();
+  const body: OpenUrlRequest = {
+    url: payload.url,
+    device: payload.device,
+    ...(cleanedLabel ? { label: cleanedLabel } : {}),
+  };
+  return requestJson<OpenUrlResponse>(apiUrl(baseUrl, '/open'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function sendBrowserAction(
+  baseUrl: string,
+  payload: BrowserActionRequest,
+): Promise<BrowserActionResponse> {
+  return requestJson<BrowserActionResponse>(apiUrl(baseUrl, '/browser/action'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   });
 }
 

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VoxLoop TV</string>
+    <string name="pairing_title">Connect VoxLoop TV</string>
+    <string name="pairing_subtitle">Scan the QR code with your phone to set server, token, and TV name</string>
+    <string name="pairing_qr_heading">Phone Quick Setup</string>
+    <string name="pairing_qr_hint">Connect your phone to the same Wi-Fi, scan the QR code, or open the address below.</string>
+    <string name="pairing_manual_heading">Manual Setup (D-pad)</string>
+    <string name="label_server_url">Server URL</string>
+    <string name="hint_server_url">https://your-server:8452</string>
+    <string name="label_token">Bearer Token (optional)</string>
+    <string name="hint_token">Leave blank if not required</string>
+    <string name="label_device_name">TV Name</string>
+    <string name="hint_device_name">Living Room TV</string>
+    <string name="btn_connect">Connect TV</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_settings">Settings / Re-pair</string>
+    <string name="standby_tips_heading">Voice Commands</string>
+    <string name="standby_recent_heading">Recent Pages</string>
+    <string name="standby_recent_empty">No pages opened yet. Ask your assistant to open a link on this TV.</string>
+    <string name="tip_open">\"Open &lt;page&gt; on my TV\"</string>
+    <string name="tip_scroll">\"Scroll down\" or \"Scroll up\"</string>
+    <string name="tip_zoom">\"Zoom in\", \"Zoom out\", or \"Reset zoom\"</string>
+    <string name="tip_click">\"Click &lt;button&gt;\" or \"Go back\"</string>
+    <string name="tip_remote">Remote: Up/Down scrolls · Menu opens controls · Back goes back</string>
+    <string name="ctrl_back">Back</string>
+    <string name="ctrl_forward">Forward</string>
+    <string name="ctrl_reload">Reload</string>
+    <string name="ctrl_zoom_out">Zoom −</string>
+    <string name="ctrl_zoom_in">Zoom +</string>
+    <string name="ctrl_desktop">Desktop</string>
+    <string name="ctrl_mobile">Mobile</string>
+    <string name="ctrl_home">Home</string>
+    <string name="ctrl_settings">Settings</string>
+    <string name="ctrl_hide">Hide</string>
+</resources>

@@ -146,6 +146,7 @@ const STORAGE_LAST_INTRO_VOICE = 'vi_last_intro_voice';
 const STORAGE_VIEW_MODE = 'voxloop.viewMode';
 const STORAGE_SESSION_ORDER = 'voxloop.sessionOrder';
 const STORAGE_KEEP_SCREEN_ON = 'voxloop.keepScreenOn';
+const STORAGE_SELECTED_TV_DEVICE_ID = 'voxloop.selectedTvDeviceId';
 const DEFAULT_INTRO_VOICE = 'us_warm_female';
 const SPLIT_VIEW_MIN_WIDTH = 580;
 
@@ -287,6 +288,25 @@ function loadKeepScreenOn(): boolean {
     return localStorage.getItem(STORAGE_KEEP_SCREEN_ON) === 'true';
   } catch {
     return false;
+  }
+}
+
+function loadSelectedTvDeviceId(): string | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_SELECTED_TV_DEVICE_ID)?.trim();
+    return raw || null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSelectedTvDeviceId(deviceId: string): void {
+  const clean = deviceId.trim();
+  if (!clean) return;
+  try {
+    localStorage.setItem(STORAGE_SELECTED_TV_DEVICE_ID, clean);
+  } catch {
+    // Ignore storage write errors
   }
 }
 
@@ -608,6 +628,8 @@ export class VoxLoopStore {
   popoverSizeSaving = $state(false);
 
   settingsOpen = $state(false);
+  tvRemoteOpen = $state(false);
+  private preferredTvDeviceId = $state<string | null>(null);
   replyBusy = $state(false);
   markingAllRead = $state(false);
   toast = $state<{ text: string; tone: 'info' | 'ok' | 'error' } | null>(null);
@@ -788,6 +810,7 @@ export class VoxLoopStore {
     this.viewMode = loadViewMode();
     this.sessionOrder = loadSessionOrder();
     this.keepScreenOn = loadKeepScreenOn();
+    this.preferredTvDeviceId = loadSelectedTvDeviceId();
     applyTheme(this.settings.theme);
 
     if (this.keepScreenOn) {
@@ -834,6 +857,55 @@ export class VoxLoopStore {
         if (aActive !== bActive) return aActive ? -1 : 1;
         return compareCreatedDesc(a.last_seen_at, b.last_seen_at);
       });
+  }
+
+  get tvDevices(): DeviceInfo[] {
+    return this.devices
+      .filter((d) => d.platform === 'tv')
+      .sort((a, b) => {
+        const aOnline = a.online === true;
+        const bOnline = b.online === true;
+        if (aOnline !== bOnline) return aOnline ? -1 : 1;
+        return compareCreatedDesc(a.last_seen_at, b.last_seen_at);
+      });
+  }
+
+  get selectedTvDeviceId(): string | null {
+    const tvs = this.tvDevices;
+    if (tvs.length === 0) return null;
+    if (this.preferredTvDeviceId) {
+      const matched = tvs.find((d) => d.device_id === this.preferredTvDeviceId);
+      if (matched) return matched.device_id;
+    }
+    return tvs[0].device_id;
+  }
+
+  get selectedTvDevice(): DeviceInfo | undefined {
+    const id = this.selectedTvDeviceId;
+    if (!id) return undefined;
+    return this.tvDevices.find((d) => d.device_id === id);
+  }
+
+  selectTvDevice(deviceId: string): void {
+    const clean = deviceId.trim();
+    if (!clean) return;
+    this.preferredTvDeviceId = clean;
+    saveSelectedTvDeviceId(clean);
+  }
+
+  openTvRemote(deviceId?: string): void {
+    if (deviceId) {
+      this.selectTvDevice(deviceId);
+    }
+    this.tvRemoteOpen = true;
+  }
+
+  closeTvRemote(): void {
+    this.tvRemoteOpen = false;
+  }
+
+  toggleTvRemote(): void {
+    this.tvRemoteOpen = !this.tvRemoteOpen;
   }
 
   get isDnd(): boolean {

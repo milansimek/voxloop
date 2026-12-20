@@ -45,23 +45,24 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 use voxloop_core::{
-    API_PREFIX, ActiveSpeakerRequest, ClientDiagnosticRequest, CreateMessageRequest,
-    CreateMessageResponse, DEFAULT_PREFERRED_VOICE_PROVIDER, DEFAULT_TTS_PAUSE_PRESET, DeviceInfo,
-    DictionaryResponse,
+    API_PREFIX, ActiveSpeakerRequest, BrowserActionEvent, BrowserActionRequest,
+    BrowserActionResponse, ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse,
+    DEFAULT_PREFERRED_VOICE_PROVIDER, DEFAULT_TTS_PAUSE_PRESET, DeviceInfo, DictionaryResponse,
     DispatchConfigResponse, DispatchMatchRequest, DispatchMatchResponse, DispatchSendRequest,
     DispatchSendResponse, DispatchWaitResponse, DndRequest, FRIENDLY_AGENT_NAMES, InboundDispatch,
     KOKORO_EN_VOICES, MAX_MESSAGE_LINKS, MAX_TTS_SPEED, MIN_TTS_SPEED, MarkAllReadResponse,
-    MessageLink, MessageMode, MessageStatus, OpenUrlEvent, OpenUrlRequest, OpenUrlResponse, PushSubscriptionRequest,
-    RegisterDeviceRequest, RegisterSessionRequest, ReplyRequest, ReplyResponse, RoutableSession,
-    SentDispatchItem, ServerConfigInfo, SessionSource, SpeakerEnrollResponse, SpeakerProfileStatus,
-    SpeakerVerifyResponse, StreamEvent, TranscribeResponse, TtsModelInfo, UpdateDictionaryRequest,
-    UpdateDispatchConfigRequest, UpdateSpeakerSettingsRequest, UpdateVoiceConfigRequest,
-    UploadAttachmentResponse, VoiceMessage, VoicePreset, VoicePreviewRequest, VoicePreviewResponse,
-    VoicesCatalogResponse, WaitResponse, clamp_link_label, derive_link_label,
-    deterministic_friendly_name_for_peer, deterministic_voice_for_peer, is_google_chirp_voice,
-    is_valid_attachment_id, new_attachment_id, new_message_id, new_open_url_id,
-    normalize_pause_preset, normalize_preferred_voice_provider, parse_duration, validate_http_url,
-    voice_matches_provider_preference,
+    MessageLink, MessageMode, MessageStatus, OpenUrlEvent, OpenUrlRequest, OpenUrlResponse,
+    PushSubscriptionRequest, RegisterDeviceRequest, RegisterSessionRequest, ReplyRequest,
+    ReplyResponse, RoutableSession, SentDispatchItem, ServerConfigInfo, SessionSource,
+    SpeakerEnrollResponse, SpeakerProfileStatus, SpeakerVerifyResponse, StreamEvent,
+    TranscribeResponse, TtsModelInfo, UpdateDictionaryRequest, UpdateDispatchConfigRequest,
+    UpdateSpeakerSettingsRequest, UpdateVoiceConfigRequest, UploadAttachmentResponse, VoiceMessage,
+    VoicePreset, VoicePreviewRequest, VoicePreviewResponse, VoicesCatalogResponse, WaitResponse,
+    clamp_link_label, derive_link_label, deterministic_friendly_name_for_peer,
+    deterministic_voice_for_peer, is_google_chirp_voice, is_valid_attachment_id, new_attachment_id,
+    new_browser_action_id, new_message_id, new_open_url_id, normalize_pause_preset,
+    normalize_preferred_voice_provider, parse_duration, validate_browser_action_request,
+    validate_http_url, voice_matches_provider_preference,
 };
 
 const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
@@ -169,7 +170,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/dispatch/match", post(match_dispatch_route))
         .route("/dispatch/send", post(send_dispatch_route))
-        .route("/open", post(open_url_route));
+        .route("/open", post(open_url_route))
+        .route("/browser/action", post(browser_action_route));
 
     let mut router = Router::new()
         .nest(API_PREFIX, api)
@@ -343,6 +345,35 @@ fn check_bearer_auth(headers: &HeaderMap, expected_token: Option<&str>) -> Resul
         return Err(ApiError::unauthorized("invalid Bearer token"));
     }
     Ok(())
+}
+
+/// Allows either a valid Bearer token (CLI / agents / external tools) OR a trusted
+/// same-origin / desktop WebView UI request (matching `register_device` / `create_dispatch`).
+/// Unauthenticated non-browser callers (no `Sec-Fetch-Site: same-origin` and no trusted desktop
+/// `Origin`) still require a valid Bearer token when `expected_token` is configured.
+fn check_bearer_or_trusted_ui(
+    headers: &HeaderMap,
+    expected_token: Option<&str>,
+) -> Result<(), ApiError> {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return check_bearer_auth(headers, expected_token);
+    }
+    if expected_token.is_none() {
+        return check_sec_fetch_site(headers);
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && is_trusted_desktop_origin(origin)
+    {
+        return Ok(());
+    }
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        && site.trim().eq_ignore_ascii_case("same-origin")
+    {
+        return Ok(());
+    }
+    Err(ApiError::unauthorized("missing Authorization Bearer token"))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -2893,8 +2924,14 @@ struct StreamQuery {
 
 fn format_sse_event(evt: &StreamEvent) -> Event {
     let mut builder = Event::default();
-    if matches!(evt, StreamEvent::OpenUrl(_)) {
-        builder = builder.event("open_url");
+    match evt {
+        StreamEvent::OpenUrl(_) => {
+            builder = builder.event("open_url");
+        }
+        StreamEvent::BrowserAction(_) => {
+            builder = builder.event("browser_action");
+        }
+        _ => {}
     }
     builder
         .json_data(evt)
@@ -2998,9 +3035,9 @@ async fn register_device(
         req.label.trim()
     };
     let platform = if req.platform.trim().is_empty() {
-        "unknown"
+        "unknown".to_string()
     } else {
-        req.platform.trim()
+        req.platform.trim().to_ascii_lowercase()
     };
     let app_version = req
         .app_version
@@ -3011,7 +3048,7 @@ async fn register_device(
     let mut device = state.store.register_device(
         req.device_id.trim(),
         label,
-        platform,
+        &platform,
         app_version.as_deref(),
         req.version_code,
     )?;
@@ -3026,6 +3063,16 @@ async fn register_device(
     state.record_device_seen(&device.device_id);
     prune_stale_devices_best_effort(&state);
     device.online = state.is_device_connected(&device.device_id);
+    if device.platform == "tv"
+        && let Ok(all_devices) = state.store.list_devices()
+    {
+        let active_speaker = state.store.active_speaker_device_id().ok().flatten();
+        let hydrated = state.hydrate_and_sort_devices(all_devices);
+        state.broadcast(StreamEvent::SpeakerChanged {
+            active_speaker_device_id: active_speaker,
+            devices: hydrated,
+        });
+    }
     Ok(Json(device))
 }
 
@@ -3668,25 +3715,172 @@ fn is_mobile_or_pwa_device(device_id: &str) -> bool {
     lower.starts_with("android-") || lower.starts_with("pwa-")
 }
 
-fn resolve_open_target_device(
+struct DeviceTargetCandidate {
+    device_id: String,
+    connected: bool,
+    is_last_active: bool,
+    last_seen: DateTime<Utc>,
+    stored_platform: Option<String>,
+    stored_label: Option<String>,
+}
+
+fn collect_device_candidates(
+    state: &AppState,
+) -> Result<HashMap<String, DeviceTargetCandidate>, ApiError> {
+    let last_active = state.last_active_device();
+    let seen_map = state.device_last_seen_map();
+    let connected_map: HashMap<String, DateTime<Utc>> =
+        state.connected_devices_by_recency().into_iter().collect();
+
+    let mut by_id: HashMap<String, DeviceTargetCandidate> = HashMap::new();
+
+    for (id, seen) in &connected_map {
+        by_id.insert(
+            id.clone(),
+            DeviceTargetCandidate {
+                device_id: id.clone(),
+                connected: true,
+                is_last_active: last_active.as_deref() == Some(id.as_str()),
+                last_seen: *seen,
+                stored_platform: None,
+                stored_label: None,
+            },
+        );
+    }
+
+    for (id, seen) in seen_map {
+        by_id
+            .entry(id.clone())
+            .and_modify(|c| {
+                if seen > c.last_seen {
+                    c.last_seen = seen;
+                }
+            })
+            .or_insert_with(|| DeviceTargetCandidate {
+                is_last_active: last_active.as_deref() == Some(id.as_str()),
+                connected: connected_map.contains_key(&id),
+                device_id: id,
+                last_seen: seen,
+                stored_platform: None,
+                stored_label: None,
+            });
+    }
+
+    for dev in state.store.list_devices()? {
+        let id = dev.device_id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let label = dev.label.trim().to_string();
+        let stored_label = (!label.is_empty()).then_some(label);
+        by_id
+            .entry(id.clone())
+            .and_modify(|c| {
+                c.stored_platform = Some(dev.platform.clone());
+                c.stored_label = stored_label.clone();
+                if dev.last_seen_at > c.last_seen {
+                    c.last_seen = dev.last_seen_at;
+                }
+            })
+            .or_insert_with(|| DeviceTargetCandidate {
+                is_last_active: last_active.as_deref() == Some(id.as_str()),
+                connected: connected_map.contains_key(&id),
+                device_id: id,
+                last_seen: dev.last_seen_at,
+                stored_platform: Some(dev.platform),
+                stored_label,
+            });
+    }
+
+    for sub in state.store.list_push_subscriptions()? {
+        let id = sub.device_id.trim().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        by_id.entry(id.clone()).or_insert_with(|| DeviceTargetCandidate {
+            is_last_active: last_active.as_deref() == Some(id.as_str()),
+            connected: connected_map.contains_key(&id),
+            device_id: id,
+            last_seen: DateTime::<Utc>::UNIX_EPOCH,
+            stored_platform: None,
+            stored_label: None,
+        });
+    }
+
+    Ok(by_id)
+}
+
+fn pick_best_candidate<'a>(
+    candidates: &'a HashMap<String, DeviceTargetCandidate>,
+    predicate: impl Fn(&DeviceTargetCandidate) -> bool,
+) -> Option<String> {
+    let mut matched: Vec<&'a DeviceTargetCandidate> =
+        candidates.values().filter(|c| predicate(c)).collect();
+    matched.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.is_last_active.cmp(&a.is_last_active))
+            .then_with(|| b.last_seen.cmp(&a.last_seen))
+            .then_with(|| a.device_id.cmp(&b.device_id))
+    });
+    matched.first().map(|c| c.device_id.clone())
+}
+
+fn resolve_target_device(
     state: &AppState,
     requested: Option<&str>,
+    allow_unregistered_exact_id: bool,
 ) -> Result<String, ApiError> {
     let selector = requested.map(str::trim).filter(|s| !s.is_empty());
 
-    match selector {
-        None => resolve_active_device(state),
-        Some(raw) if raw.eq_ignore_ascii_case("active") => resolve_active_device(state),
-        Some(raw)
-            if matches!(
-                raw.to_ascii_lowercase().as_str(),
-                "windows" | "linux" | "macos" | "android"
-            ) =>
-        {
-            let platform = raw.to_ascii_lowercase();
-            resolve_platform_device(state, &platform)
-        }
-        Some(exact_id) => Ok(exact_id.to_string()),
+    let Some(raw) = selector else {
+        return resolve_active_device(state);
+    };
+
+    if raw.eq_ignore_ascii_case("active") {
+        return resolve_active_device(state);
+    }
+
+    let candidates = collect_device_candidates(state)?;
+
+    // 1. Exact device_id match against known devices takes priority over name matching.
+    if let Some(exact) = candidates.get(raw) {
+        return Ok(exact.device_id.clone());
+    }
+
+    // 2. Platform keywords: tv, android, windows, linux, macos.
+    let lower = raw.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tv" | "windows" | "linux" | "macos" | "android"
+    ) {
+        return resolve_platform_device(&candidates, &lower);
+    }
+
+    // 3. Registered device display name (label): case-insensitive exact match first,
+    //    then case-insensitive substring match (live SSE-connected first, then last_seen).
+    if let Some(found) = pick_best_candidate(&candidates, |c| {
+        c.stored_label
+            .as_deref()
+            .is_some_and(|label| label.eq_ignore_ascii_case(raw))
+    }) {
+        return Ok(found);
+    }
+
+    if let Some(found) = pick_best_candidate(&candidates, |c| {
+        c.stored_label
+            .as_deref()
+            .is_some_and(|label| label.to_ascii_lowercase().contains(&lower))
+    }) {
+        return Ok(found);
+    }
+
+    if allow_unregistered_exact_id {
+        Ok(raw.to_string())
+    } else {
+        Err(ApiError::not_found(format!(
+            "no matching VoxLoop device found for '{raw}'; pass --device <id|name|platform> or connect a client"
+        )))
     }
 }
 
@@ -3710,102 +3904,13 @@ fn resolve_active_device(state: &AppState) -> Result<String, ApiError> {
     ))
 }
 
-fn resolve_platform_device(state: &AppState, platform: &str) -> Result<String, ApiError> {
-    struct Candidate {
-        device_id: String,
-        connected: bool,
-        is_last_active: bool,
-        last_seen: DateTime<Utc>,
-        stored_platform: Option<String>,
-    }
-
-    let last_active = state.last_active_device();
-    let seen_map = state.device_last_seen_map();
-    let connected_map: HashMap<String, DateTime<Utc>> =
-        state.connected_devices_by_recency().into_iter().collect();
-
-    let mut by_id: HashMap<String, Candidate> = HashMap::new();
-
-    for (id, seen) in &connected_map {
-        by_id.insert(
-            id.clone(),
-            Candidate {
-                device_id: id.clone(),
-                connected: true,
-                is_last_active: last_active.as_deref() == Some(id.as_str()),
-                last_seen: *seen,
-                stored_platform: None,
-            },
-        );
-    }
-
-    for (id, seen) in seen_map {
-        by_id
-            .entry(id.clone())
-            .and_modify(|c| {
-                if seen > c.last_seen {
-                    c.last_seen = seen;
-                }
-            })
-            .or_insert_with(|| Candidate {
-                is_last_active: last_active.as_deref() == Some(id.as_str()),
-                connected: connected_map.contains_key(&id),
-                device_id: id,
-                last_seen: seen,
-                stored_platform: None,
-            });
-    }
-
-    for dev in state.store.list_devices()? {
-        let id = dev.device_id.trim().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        by_id
-            .entry(id.clone())
-            .and_modify(|c| {
-                c.stored_platform = Some(dev.platform.clone());
-                if dev.last_seen_at > c.last_seen {
-                    c.last_seen = dev.last_seen_at;
-                }
-            })
-            .or_insert_with(|| Candidate {
-                is_last_active: last_active.as_deref() == Some(id.as_str()),
-                connected: connected_map.contains_key(&id),
-                device_id: id,
-                last_seen: dev.last_seen_at,
-                stored_platform: Some(dev.platform),
-            });
-    }
-
-    for sub in state.store.list_push_subscriptions()? {
-        let id = sub.device_id.trim().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        by_id.entry(id.clone()).or_insert_with(|| Candidate {
-            is_last_active: last_active.as_deref() == Some(id.as_str()),
-            connected: connected_map.contains_key(&id),
-            device_id: id,
-            last_seen: DateTime::<Utc>::UNIX_EPOCH,
-            stored_platform: None,
-        });
-    }
-
+fn resolve_platform_device(
+    candidates: &HashMap<String, DeviceTargetCandidate>,
+    platform: &str,
+) -> Result<String, ApiError> {
     let prefix = format!("{platform}-");
-    let pick_best = |predicate: &dyn Fn(&Candidate) -> bool| -> Option<String> {
-        let mut matched: Vec<&Candidate> = by_id.values().filter(|c| predicate(c)).collect();
-        matched.sort_by(|a, b| {
-            b.connected
-                .cmp(&a.connected)
-                .then_with(|| b.is_last_active.cmp(&a.is_last_active))
-                .then_with(|| b.last_seen.cmp(&a.last_seen))
-                .then_with(|| a.device_id.cmp(&b.device_id))
-        });
-        matched.first().map(|c| c.device_id.clone())
-    };
 
-    if let Some(found) = pick_best(&|c| {
+    if let Some(found) = pick_best_candidate(candidates, |c| {
         c.device_id.to_ascii_lowercase().starts_with(&prefix)
             || c.stored_platform
                 .as_deref()
@@ -3816,7 +3921,7 @@ fn resolve_platform_device(state: &AppState, platform: &str) -> Result<String, A
 
     if platform == "android"
         && let Some(found) =
-            pick_best(&|c| c.device_id.to_ascii_lowercase().starts_with("pwa-"))
+            pick_best_candidate(candidates, |c| c.device_id.to_ascii_lowercase().starts_with("pwa-"))
     {
         return Ok(found);
     }
@@ -3831,7 +3936,7 @@ async fn open_url_route(
     headers: HeaderMap,
     Json(req): Json<OpenUrlRequest>,
 ) -> Result<Json<OpenUrlResponse>, ApiError> {
-    check_bearer_auth(&headers, state.config.token.as_deref())?;
+    check_bearer_or_trusted_ui(&headers, state.config.token.as_deref())?;
 
     let clean_url =
         validate_http_url(&req.url).map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -3847,7 +3952,7 @@ async fn open_url_route(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let target_device = resolve_open_target_device(&state, req.device.as_deref())?;
+    let target_device = resolve_target_device(&state, req.device.as_deref(), true)?;
 
     let event = OpenUrlEvent {
         id: new_open_url_id(),
@@ -3877,5 +3982,73 @@ async fn open_url_route(
         target_device,
         delivered_sse,
         push_sent,
+    }))
+}
+
+async fn browser_action_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<BrowserActionRequest>,
+) -> Result<Json<BrowserActionResponse>, ApiError> {
+    check_bearer_or_trusted_ui(&headers, state.config.token.as_deref())?;
+
+    let validated =
+        validate_browser_action_request(&req).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let requested_device = req
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tv");
+    let target_device = resolve_target_device(&state, Some(requested_device), false)?;
+
+    let event = BrowserActionEvent {
+        id: new_browser_action_id(),
+        action: validated.action.to_string(),
+        target_device: target_device.clone(),
+        amount: validated.amount,
+        zoom_percent: validated.zoom_percent,
+        selector: validated.selector,
+        text: validated.text,
+        dx: validated.dx,
+        dy: validated.dy,
+        submit: validated.submit,
+        from_peer: validated.from_peer,
+        created_at: Utc::now(),
+    };
+
+    let delivered_sse = state.is_device_connected(&target_device);
+    state.broadcast(StreamEvent::BrowserAction(event.clone()));
+
+    if matches!(validated.action, "pointer_move" | "scroll_by") {
+        tracing::debug!(
+            action_id = %event.id,
+            action = %event.action,
+            target_device = %target_device,
+            delivered_sse,
+            dx = ?event.dx,
+            dy = ?event.dy,
+            from_peer = ?event.from_peer,
+            "browser action dispatched"
+        );
+    } else {
+        tracing::info!(
+            action_id = %event.id,
+            action = %event.action,
+            target_device = %target_device,
+            delivered_sse,
+            amount = ?event.amount,
+            zoom_percent = ?event.zoom_percent,
+            from_peer = ?event.from_peer,
+            "browser action dispatched"
+        );
+    }
+
+    Ok(Json(BrowserActionResponse {
+        ok: true,
+        id: event.id,
+        action: event.action,
+        target_device,
+        delivered_sse,
     }))
 }

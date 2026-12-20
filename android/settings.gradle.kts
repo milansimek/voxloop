@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "VoxLoopAndroid"
 include(":app")
+include(":tv")

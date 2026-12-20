@@ -588,6 +588,18 @@ select:focus-visible {
   border-color: color-mix(in srgb, var(--vi-accent) 46%, var(--vi-border));
 }
 
+.vi-tv-btn[aria-pressed='true'] {
+  background: var(--vi-accent-soft);
+  color: var(--vi-accent);
+  border-color: color-mix(in srgb, var(--vi-accent) 34%, var(--vi-border));
+}
+
+.vi-tv-btn[aria-pressed='true']:hover {
+  background: color-mix(in srgb, var(--vi-accent) 18%, var(--vi-surface));
+  color: var(--vi-accent);
+  border-color: color-mix(in srgb, var(--vi-accent) 46%, var(--vi-border));
+}
+
 .vi-dot {
   width: 6px;
   height: 6px;

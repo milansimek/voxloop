@@ -8,6 +8,7 @@
   import SessionsPanel from './components/SessionsPanel.svelte';
   import SessionThread from './components/SessionThread.svelte';
   import SettingsPanel from './components/SettingsPanel.svelte';
+  import TvRemoteModal from './components/TvRemoteModal.svelte';
   import { resolveAttachmentUrl } from './lib/api';
   import { AudioQueue } from './lib/audio.svelte';
   import { PttController } from './lib/ptt.svelte';
@@ -1022,6 +1023,8 @@
       if (ev.key === 'Escape') {
         if (store.lightboxAttachment) {
           store.closeLightbox();
+        } else if (store.tvRemoteOpen) {
+          store.closeTvRemote();
         } else if (ptt.isStartingRecording || ptt.phase === 'recording') {
           ptt.cancelRecording();
         } else if (ptt.phase === 'preview') {
@@ -1041,6 +1044,7 @@
       if (
         !isEditable &&
         !store.settingsOpen &&
+        !store.tvRemoteOpen &&
         (store.viewMode === 'chat' || store.activeTab === 'queue') &&
         !store.activeDispatch &&
         ev.key.toLowerCase() === 'r'
@@ -1299,6 +1303,10 @@
           <ReplyConsole {store} {ptt} {vad} {audio} />
         </div>
       </div>
+    {/if}
+
+    {#if store.tvRemoteOpen}
+      <TvRemoteModal {store} />
     {/if}
 
     {#if store.lightboxAttachment}

@@ -262,6 +262,60 @@ export interface OpenUrlEvent {
   created_at: string;
 }
 
+export interface OpenUrlRequest {
+  url: string;
+  device: string;
+  label?: string;
+}
+
+export interface OpenUrlResponse {
+  ok: boolean;
+  id: string;
+  url: string;
+  target_device: string;
+  delivered_sse: boolean;
+  push_sent: number;
+}
+
+export type BrowserActionKind =
+  | 'scroll_down'
+  | 'scroll_up'
+  | 'scroll_top'
+  | 'scroll_bottom'
+  | 'scroll_by'
+  | 'pointer_move'
+  | 'pointer_click'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'zoom_reset'
+  | 'zoom_set'
+  | 'back'
+  | 'forward'
+  | 'reload'
+  | 'click'
+  | 'input_text'
+  | 'home';
+
+export interface BrowserActionRequest {
+  action: BrowserActionKind;
+  device: string;
+  amount?: number;
+  dx?: number;
+  dy?: number;
+  zoom_percent?: number;
+  selector?: string;
+  text?: string;
+  submit?: boolean;
+}
+
+export interface BrowserActionResponse {
+  ok?: boolean;
+  id?: string;
+  action?: string;
+  target_device?: string;
+  delivered_sse?: boolean;
+}
+
 export interface VoiceMessage {
   id: string;
   mode: MessageMode;

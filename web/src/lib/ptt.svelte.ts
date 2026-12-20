@@ -2,7 +2,9 @@ import { matchDispatchTarget, transcribeAudio } from './api';
 import {
   cancelNativeRecording,
   hasNativeAudioCapture,
+  isNativeAndroidShell,
   isTauri,
+  setNativeAndroidWebMicActive,
   startNativeRecording,
   stopNativeRecording,
   subscribeNativeAudioLevel,
@@ -50,6 +52,7 @@ const HOLD_THRESHOLD_MS = 260;
 const MIN_AUDIO_MS = 180;
 const MIN_AUDIO_BYTES = 600;
 const RESTART_COOLDOWN_MS = 180;
+const NATIVE_ANDROID_MIC_SETTLE_MS = 80;
 const GET_USER_MEDIA_TIMEOUT_MS = 6000;
 const VU_INTERVAL_MS = 40;
 const IDLE_VU = [0.16, 0.16, 0.16, 0.16, 0.16];
@@ -132,6 +135,8 @@ export class PttController {
   private pcmSampleRate = 48000;
   private usingPcmFallback = false;
   private usingNativeCapture = false;
+  private nativeWebMicClaimed = false;
+  private nativeWebMicOwnerAttempt = 0;
   private nativeAudioSupported: boolean | null = null;
   private unlistenNativeLevel: (() => void) | null = null;
   private nativeLevelListenerPromise: Promise<void> | null = null;
@@ -522,6 +527,23 @@ export class PttController {
     await this.nativeLevelListenerPromise;
   }
 
+  private claimNativeAndroidWebMic(attemptId: number): void {
+    this.nativeWebMicOwnerAttempt = attemptId;
+    if (this.nativeWebMicClaimed) return;
+    this.nativeWebMicClaimed = true;
+    setNativeAndroidWebMicActive(true);
+  }
+
+  private releaseNativeAndroidWebMic(attemptId?: number): void {
+    if (!this.nativeWebMicClaimed) return;
+    if (attemptId !== undefined && this.nativeWebMicOwnerAttempt !== attemptId) {
+      return;
+    }
+    this.nativeWebMicClaimed = false;
+    this.nativeWebMicOwnerAttempt = 0;
+    setNativeAndroidWebMicActive(false);
+  }
+
   private clearRecorderStopTimer(): void {
     if (this.recorderStopTimer !== null) {
       window.clearTimeout(this.recorderStopTimer);
@@ -685,6 +707,22 @@ export class PttController {
         return;
       }
 
+      this.claimNativeAndroidWebMic(attemptId);
+      if (isNativeAndroidShell()) {
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, NATIVE_ANDROID_MIC_SETTLE_MS);
+        });
+        if (
+          attemptId !== this.startAttemptId ||
+          this.pendingCancel ||
+          this.pendingStop ||
+          (this.startingExternal && !this.externalHeld)
+        ) {
+          this.releaseNativeAndroidWebMic(attemptId);
+          return;
+        }
+      }
+
       const stream = await this.requestMicStream();
       if (
         attemptId !== this.startAttemptId ||
@@ -695,6 +733,7 @@ export class PttController {
         for (const track of stream.getTracks()) {
           track.stop();
         }
+        this.releaseNativeAndroidWebMic(attemptId);
         return;
       }
       this.stream = stream;
@@ -779,6 +818,7 @@ export class PttController {
       void this.acquireWakeLock();
     } catch (err) {
       if (attemptId !== this.startAttemptId || this.pendingCancel) {
+        this.releaseNativeAndroidWebMic(attemptId);
         return;
       }
       this.releaseMediaResources();
@@ -1421,6 +1461,8 @@ export class PttController {
       }
       this.stream = null;
     }
+
+    this.releaseNativeAndroidWebMic();
 
     this.recorder = null;
 

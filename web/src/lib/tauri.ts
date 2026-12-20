@@ -31,6 +31,15 @@ export function isNativeAndroidShell(): boolean {
   return Boolean(win.__VOXLOOP_NATIVE_ANDROID__ || win.VoxLoopAndroid);
 }
 
+export function setNativeAndroidWebMicActive(active: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.VoxLoopAndroid?.setWebMicActive?.(active);
+  } catch {
+    // Ignore bridge errors on non-Android platforms or detached WebViews
+  }
+}
+
 export function isRecordingOverlayWindow(): boolean {
   if (typeof window === 'undefined') return false;
   return new URLSearchParams(window.location.search).get('overlay') === '1';

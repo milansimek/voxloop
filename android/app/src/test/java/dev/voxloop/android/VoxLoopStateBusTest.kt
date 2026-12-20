@@ -1,0 +1,94 @@
+package dev.voxloop.android
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class VoxLoopStateBusTest {
+
+    @Test
+    fun compactBarLabelReportsReconnectingMicWhenAlwaysListeningIsIdle() {
+        val reconnecting = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            vadPhase = VadPhase.IDLE,
+        )
+        assertEquals("Reconnecting mic…", reconnecting.compactBarLabel())
+
+        val listening = reconnecting.copy(vadPhase = VadPhase.LISTENING)
+        assertEquals("Always Listening", listening.compactBarLabel())
+
+        val echoGated = reconnecting.copy(vadPhase = VadPhase.ECHO_GATED)
+        assertEquals("Always Listening", echoGated.compactBarLabel())
+
+        val speaking = reconnecting.copy(vadPhase = VadPhase.SPEAKING)
+        assertEquals("Speaking…", speaking.compactBarLabel())
+    }
+
+    @Test
+    fun compactBarLabelReportsWebMicActiveWhenPausedForWebView() {
+        val pausedForWeb = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            webMicActive = true,
+            vadPhase = VadPhase.IDLE,
+        )
+        assertEquals("Web mic active", pausedForWeb.compactBarLabel())
+        assertEquals(
+            "Hands-free paused while web microphone is active",
+            pausedForWeb.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+
+        // TTS and transcribing still take precedence over idle/web mic.
+        assertEquals("Agent Speaking", pausedForWeb.copy(isPlayingTts = true).compactBarLabel())
+        assertEquals("Sending…", pausedForWeb.copy(transcribing = true).compactBarLabel())
+    }
+
+    @Test
+    fun compactBarSubtitleDisplaysVoiceLockRejectionEvenWhenTranscriptIsBlank() {
+        val rejected = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            vadPhase = VadPhase.LISTENING,
+            lastTranscript = "",
+            lastRouteLabel = "Voice Lock ignored clip (0.48)",
+        )
+        assertEquals(
+            "Voice Lock ignored clip (0.48)",
+            rejected.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+
+        // When both route label and transcript are present, keep combined format.
+        val routed = rejected.copy(
+            lastTranscript = "run tests",
+            lastRouteLabel = "Sent to Worker",
+        )
+        assertEquals(
+            "Sent to Worker: \"run tests\"",
+            routed.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+
+        // Errors remain visible ahead of previous route labels.
+        val withError = rejected.copy(error = "Microphone interrupted; reconnecting…")
+        assertEquals(
+            "Microphone interrupted; reconnecting…",
+            withError.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+    }
+
+    @Test
+    fun compactBarSubtitleShowsReconnectingFallbackWhenIdleWithoutRouteLabel() {
+        val idleRecovering = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            vadPhase = VadPhase.IDLE,
+        )
+        assertEquals(
+            "Reconnecting hands-free microphone…",
+            idleRecovering.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+    }
+}

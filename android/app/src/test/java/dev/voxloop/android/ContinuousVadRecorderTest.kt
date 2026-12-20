@@ -219,4 +219,116 @@ class ContinuousVadRecorderTest {
         }
         assertTrue(detector.recordFrame(zeroFrame))
     }
+
+    @Test
+    fun zeroReadWatchdogTriggersAfterConsecutiveZeroReadsAndResetsOnPositiveRead() {
+        val watchdog = ZeroReadWatchdog()
+
+        repeat(ZeroReadWatchdog.DEFAULT_MAX_CONSECUTIVE_ZERO_READS - 1) { idx ->
+            assertFalse(
+                "Must not trigger on zero read ${idx + 1}",
+                watchdog.recordRead(samplesRead = 0, isRecordingState = true),
+            )
+        }
+        assertEquals(ZeroReadWatchdog.DEFAULT_MAX_CONSECUTIVE_ZERO_READS - 1, watchdog.consecutiveZeros)
+
+        // Positive read resets consecutive counter.
+        assertFalse(watchdog.recordRead(samplesRead = VadStateMachine.FRAME_SAMPLES, isRecordingState = true))
+        assertEquals(0, watchdog.consecutiveZeros)
+
+        // Full run of consecutive zero reads triggers stall recovery.
+        repeat(ZeroReadWatchdog.DEFAULT_MAX_CONSECUTIVE_ZERO_READS - 1) {
+            assertFalse(watchdog.recordRead(samplesRead = 0, isRecordingState = true))
+        }
+        assertTrue(watchdog.recordRead(samplesRead = 0, isRecordingState = true))
+    }
+
+    @Test
+    fun zeroReadWatchdogTriggersImmediatelyWhenRecorderLeavesRecordingState() {
+        val watchdog = ZeroReadWatchdog()
+        assertTrue(watchdog.recordRead(samplesRead = 0, isRecordingState = false))
+        assertTrue(
+            watchdog.recordRead(
+                samplesRead = VadStateMachine.FRAME_SAMPLES,
+                isRecordingState = false,
+            ),
+        )
+    }
+
+    @Test
+    fun clientSilenceMonitorTriggersAfterSustainedSilenceAndDefersDuringTts() {
+        val monitor = ClientSilenceMonitor(silenceThresholdMs = 1_500L)
+
+        monitor.onSilenceStateChanged(silenced = true, nowMs = 1_000L)
+        assertTrue(monitor.isCurrentlySilenced())
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 2_499L, isTtsPlaying = false))
+        assertTrue(monitor.shouldTriggerRecovery(nowMs = 2_500L, isTtsPlaying = false))
+
+        // While TTS is playing, sustained silence must not fire until threshold elapses after TTS ends.
+        monitor.reset()
+        monitor.onSilenceStateChanged(silenced = true, nowMs = 1_000L)
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 3_000L, isTtsPlaying = true))
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 4_499L, isTtsPlaying = false))
+        assertTrue(monitor.shouldTriggerRecovery(nowMs = 4_500L, isTtsPlaying = false))
+    }
+
+    @Test
+    fun clientSilenceMonitorTriggersOnPostPreemptionRecoveryTransition() {
+        val monitor = ClientSilenceMonitor(silenceThresholdMs = 1_500L)
+
+        // Brief preemption (< 1500ms) followed by unsilence should still trigger clean recovery once.
+        monitor.onSilenceStateChanged(silenced = true, nowMs = 1_000L)
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 1_200L, isTtsPlaying = false))
+        monitor.onSilenceStateChanged(silenced = false, nowMs = 1_300L)
+        assertFalse(monitor.isCurrentlySilenced())
+        assertTrue(monitor.shouldTriggerRecovery(nowMs = 1_320L, isTtsPlaying = false))
+        assertFalse(monitor.shouldTriggerRecovery(nowMs = 1_340L, isTtsPlaying = false))
+    }
+
+    @Test
+    fun sessionGuardPreventsStaleThreadTeardownFromClearingNewerActiveSession() {
+        val guard = VadSessionGuard()
+
+        val session1 = guard.tryBeginSession()
+        assertNotNull(session1)
+        assertTrue(guard.isRunning())
+        assertTrue(guard.isSessionActive(session1!!))
+
+        // Caller stops session 1, and starts session 2 before session 1's worker enters finally.
+        guard.requestStop()
+        assertFalse(guard.isRunning())
+        assertFalse(guard.isSessionActive(session1))
+
+        val session2 = guard.tryBeginSession()
+        assertNotNull(session2)
+        assertTrue(session2!! > session1)
+        assertTrue(guard.isRunning())
+        assertTrue(guard.isSessionActive(session2))
+        assertFalse(guard.isSessionActive(session1))
+
+        // Stale session 1 finally runs: must NOT take ownership or stop session 2.
+        val staleFinish = guard.finishSession(session1)
+        assertFalse(staleFinish.ownedCurrentSession)
+        assertTrue(guard.isRunning())
+        assertTrue(guard.isSessionActive(session2))
+
+        // Active session 2 exits due to unexpected interruption (not caller-stopped).
+        val activeFinish = guard.finishSession(session2)
+        assertTrue(activeFinish.ownedCurrentSession)
+        assertFalse(activeFinish.wasStoppedByCaller)
+        assertFalse(guard.isRunning())
+    }
+
+    @Test
+    fun sessionGuardDistinguishesCallerStopFromUnexpectedInterruption() {
+        val guard = VadSessionGuard()
+
+        val session = guard.tryBeginSession()!!
+        guard.requestStop()
+        val finish = guard.finishSession(session)
+
+        assertTrue(finish.ownedCurrentSession)
+        assertTrue(finish.wasStoppedByCaller)
+        assertFalse(guard.isRunning())
+    }
 }

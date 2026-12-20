@@ -46,6 +46,7 @@ export interface VoxLoopAndroidBridgeApi {
   updateNativeSetting?: (key: string, value: string) => boolean;
   requestNativePermission?: (kind: AndroidPermissionKind) => void;
   openNativeSettings?: () => void;
+  setWebMicActive?: (active: boolean) => void;
 }
 
 declare global {

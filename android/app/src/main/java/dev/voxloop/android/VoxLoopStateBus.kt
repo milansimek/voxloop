@@ -13,6 +13,7 @@ data class VoxLoopServiceState(
     val connected: Boolean = false,
     val alwaysListening: Boolean = false,
     val manualRecording: Boolean = false,
+    val webMicActive: Boolean = false,
     val floatingBubbleVisible: Boolean = false,
     val vadPhase: VadPhase = VadPhase.IDLE,
     val micLevel: Float = 0f,
@@ -31,7 +32,9 @@ data class VoxLoopServiceState(
         manualRecording -> "Recording push-to-talk…"
         isPlayingTts -> "Speaking agent message…"
         transcribing -> "Transcribing…"
+        webMicActive -> "Web mic active · Hands-free paused"
         alwaysListening && vadPhase == VadPhase.SPEAKING -> "Recording speech…"
+        alwaysListening && vadPhase == VadPhase.IDLE -> "Reconnecting microphone…"
         alwaysListening && connected -> {
             val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
             if (target != null) {
@@ -50,10 +53,58 @@ data class VoxLoopServiceState(
         manualRecording -> "Recording PTT…"
         isPlayingTts -> "Agent Speaking"
         transcribing -> "Sending…"
+        webMicActive -> "Web mic active"
         alwaysListening && vadPhase == VadPhase.SPEAKING -> "Speaking…"
+        alwaysListening && vadPhase == VadPhase.IDLE -> "Reconnecting mic…"
         alwaysListening -> "Always Listening"
         floatingBubbleVisible -> "PTT Bubble Ready"
         else -> "Paused"
+    }
+
+    fun compactBarSubtitle(isConfigured: Boolean, silenceTimeoutMs: Long): String = when {
+        !isConfigured -> "Tap settings to connect your server"
+        !error.isNullOrBlank() -> error
+        manualRecording -> {
+            val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
+            if (target != null) {
+                "Talking to $target · Tap bar or bubble to send · Tap × to cancel"
+            } else {
+                "Tap bar or bubble to send · Tap × to cancel"
+            }
+        }
+        webMicActive -> "Hands-free paused while web microphone is active"
+        alwaysListening && connected &&
+            !stickyTargetLabel.isNullOrBlank() &&
+            vadPhase == VadPhase.SPEAKING -> {
+            "Talking to $stickyTargetLabel…"
+        }
+        !transcribing && vadPhase != VadPhase.SPEAKING &&
+            (lastTranscript.isNotBlank() || lastRouteLabel.isNotBlank()) -> {
+            when {
+                lastTranscript.isNotBlank() && lastRouteLabel.isNotBlank() ->
+                    "$lastRouteLabel: \"$lastTranscript\""
+                lastTranscript.isNotBlank() ->
+                    "\"$lastTranscript\""
+                else ->
+                    lastRouteLabel
+            }
+        }
+        alwaysListening && vadPhase == VadPhase.IDLE -> {
+            "Reconnecting hands-free microphone…"
+        }
+        alwaysListening && connected -> {
+            val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
+            if (target != null) {
+                "Talking to $target · ${silenceTimeoutMs / 1000.0}s silence"
+            } else {
+                "Hands-free VAD active (${silenceTimeoutMs / 1000.0}s silence)"
+            }
+        }
+        connected && floatingBubbleVisible -> {
+            "Always Listening off · Tap floating bubble to talk · Drag to move"
+        }
+        connected -> "Connected · Tap to start hands-free mic"
+        else -> "Connecting to server…"
     }
 }
 

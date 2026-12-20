@@ -1,8 +1,10 @@
+import { isNativeAndroidShell, setNativeAndroidWebMicActive } from './tauri';
 import type { HandsFreeSensitivity, HandsFreeSilenceMs } from './types';
 
 export type VadPhase = 'off' | 'starting' | 'listening' | 'speaking' | 'gated' | 'paused';
 
 const TARGET_SAMPLE_RATE = 16000;
+const NATIVE_ANDROID_MIC_SETTLE_MS = 80;
 const PROCESSOR_BUFFER_SIZE = 1024;
 const PRE_ROLL_MS = 420;
 const ONSET_MIN_MS = 256;
@@ -258,12 +260,8 @@ export async function recordWavClip(
     throw new DOMException('Recording cancelled.', 'AbortError');
   }
 
-  const stream = await requestMonoMicStream();
-  if (opts?.signal?.aborted) {
-    for (const track of stream.getTracks()) track.stop();
-    throw new DOMException('Recording cancelled.', 'AbortError');
-  }
-
+  let nativeWebMicClaimed = false;
+  let stream: MediaStream | null = null;
   let ctx: AudioContext | null = null;
   let source: MediaStreamAudioSourceNode | null = null;
   let processor: ScriptProcessorNode | null = null;
@@ -310,91 +308,119 @@ export async function recordWavClip(
       ctx = null;
       void closing.close().catch(() => {});
     }
-    for (const track of stream.getTracks()) {
-      track.stop();
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+      stream = null;
     }
   };
 
-  return new Promise<Blob>((resolve, reject) => {
-    let finished = false;
-    let latestLevel = 0;
-    let sampleRate = TARGET_SAMPLE_RATE;
-    const chunks: Float32Array[] = [];
-
-    const detachSignals = () => {
-      opts?.signal?.removeEventListener('abort', onAbort);
-      opts?.finishSignal?.removeEventListener('abort', onFinishEarly);
-    };
-
-    const completeRecording = () => {
-      if (finished) return;
-      finished = true;
-      detachSignals();
-      cleanup();
-      opts?.onProgress?.(0, 0);
-      resolve(encodeMonoWav16k(chunks, sampleRate));
-    };
-
-    const onAbort = () => {
-      if (finished) return;
-      finished = true;
-      detachSignals();
-      cleanup();
-      reject(new DOMException('Recording cancelled.', 'AbortError'));
-    };
-
-    const onFinishEarly = () => {
-      completeRecording();
-    };
-
-    opts?.signal?.addEventListener('abort', onAbort, { once: true });
-    opts?.finishSignal?.addEventListener('abort', onFinishEarly, { once: true });
-
-    try {
-      ctx = createAudioContext16k();
-      if (ctx.state === 'suspended') {
-        void ctx.resume().catch(() => {});
+  try {
+    nativeWebMicClaimed = true;
+    setNativeAndroidWebMicActive(true);
+    if (isNativeAndroidShell()) {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, NATIVE_ANDROID_MIC_SETTLE_MS);
+      });
+      if (opts?.signal?.aborted) {
+        throw new DOMException('Recording cancelled.', 'AbortError');
       }
-      sampleRate = ctx.sampleRate;
-      source = ctx.createMediaStreamSource(stream);
-      processor = ctx.createScriptProcessor(PROCESSOR_BUFFER_SIZE, 1, 1);
-      muteGain = ctx.createGain();
-      muteGain.gain.value = 0;
+    }
 
-      processor.onaudioprocess = (ev) => {
-        if (finished) return;
-        const input = ev.inputBuffer.getChannelData(0);
-        chunks.push(new Float32Array(input));
-        const lvl = rmsToMeterLevel(computeRms(input));
-        latestLevel = lvl > latestLevel ? lvl : latestLevel * 0.72 + lvl * 0.28;
+    stream = await requestMonoMicStream();
+    if (opts?.signal?.aborted) {
+      throw new DOMException('Recording cancelled.', 'AbortError');
+    }
+
+    const activeStream = stream;
+    return await new Promise<Blob>((resolve, reject) => {
+      let finished = false;
+      let latestLevel = 0;
+      let sampleRate = TARGET_SAMPLE_RATE;
+      const chunks: Float32Array[] = [];
+
+      const detachSignals = () => {
+        opts?.signal?.removeEventListener('abort', onAbort);
+        opts?.finishSignal?.removeEventListener('abort', onFinishEarly);
       };
 
-      source.connect(processor);
-      processor.connect(muteGain);
-      muteGain.connect(ctx.destination);
-
-      const startedAt = performance.now();
-      opts?.onProgress?.(durationMs, 0);
-
-      tickTimer = window.setInterval(() => {
+      const completeRecording = () => {
         if (finished) return;
-        const elapsed = performance.now() - startedAt;
-        const remaining = Math.max(0, durationMs - elapsed);
-        opts?.onProgress?.(remaining, latestLevel);
-      }, 80);
-
-      doneTimer = window.setTimeout(() => {
-        completeRecording();
-      }, durationMs);
-    } catch (err) {
-      if (!finished) {
         finished = true;
         detachSignals();
         cleanup();
-        reject(err instanceof Error ? err : new Error('Could not start audio recording.'));
+        opts?.onProgress?.(0, 0);
+        resolve(encodeMonoWav16k(chunks, sampleRate));
+      };
+
+      const onAbort = () => {
+        if (finished) return;
+        finished = true;
+        detachSignals();
+        cleanup();
+        reject(new DOMException('Recording cancelled.', 'AbortError'));
+      };
+
+      const onFinishEarly = () => {
+        completeRecording();
+      };
+
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      opts?.finishSignal?.addEventListener('abort', onFinishEarly, { once: true });
+
+      try {
+        ctx = createAudioContext16k();
+        if (ctx.state === 'suspended') {
+          void ctx.resume().catch(() => {});
+        }
+        sampleRate = ctx.sampleRate;
+        source = ctx.createMediaStreamSource(activeStream);
+        processor = ctx.createScriptProcessor(PROCESSOR_BUFFER_SIZE, 1, 1);
+        muteGain = ctx.createGain();
+        muteGain.gain.value = 0;
+
+        processor.onaudioprocess = (ev) => {
+          if (finished) return;
+          const input = ev.inputBuffer.getChannelData(0);
+          chunks.push(new Float32Array(input));
+          const lvl = rmsToMeterLevel(computeRms(input));
+          latestLevel = lvl > latestLevel ? lvl : latestLevel * 0.72 + lvl * 0.28;
+        };
+
+        source.connect(processor);
+        processor.connect(muteGain);
+        muteGain.connect(ctx.destination);
+
+        const startedAt = performance.now();
+        opts?.onProgress?.(durationMs, 0);
+
+        tickTimer = window.setInterval(() => {
+          if (finished) return;
+          const elapsed = performance.now() - startedAt;
+          const remaining = Math.max(0, durationMs - elapsed);
+          opts?.onProgress?.(remaining, latestLevel);
+        }, 80);
+
+        doneTimer = window.setTimeout(() => {
+          completeRecording();
+        }, durationMs);
+      } catch (err) {
+        if (!finished) {
+          finished = true;
+          detachSignals();
+          cleanup();
+          reject(err instanceof Error ? err : new Error('Could not start audio recording.'));
+        }
       }
+    });
+  } finally {
+    cleanup();
+    if (nativeWebMicClaimed) {
+      nativeWebMicClaimed = false;
+      setNativeAndroidWebMicActive(false);
     }
-  });
+  }
 }
 
 export interface ContinuousVadHooks {
@@ -443,7 +469,7 @@ export class ContinuousVadEngine {
   }
 
   async start(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || isNativeAndroidShell()) return;
     if (this.active && (this.phase === 'listening' || this.phase === 'speaking' || this.phase === 'starting')) {
       return;
     }
@@ -530,6 +556,10 @@ export class ContinuousVadEngine {
   }
 
   private async openAudioPipeline(): Promise<void> {
+    if (this.disposed || isNativeAndroidShell()) {
+      this.stop();
+      return;
+    }
     const attemptId = ++this.startAttemptId;
     this.teardownAudioPipeline();
     this.phase = 'starting';

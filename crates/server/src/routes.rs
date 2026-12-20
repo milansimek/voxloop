@@ -2317,6 +2317,13 @@ async fn transcribe_audio(
             .expect("speaker centroid checked is_some");
         let score = score_against_profile(&emb, centroid, &profile.samples);
         if score < profile.threshold {
+            tracing::info!(
+                duration_ms,
+                rms,
+                score,
+                threshold = profile.threshold,
+                "transcribe rejected by speaker verification"
+            );
             return Ok(Json(TranscribeResponse {
                 text: String::new(),
                 raw_text: None,

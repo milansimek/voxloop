@@ -45,6 +45,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -76,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private var suppressBubbleSwitchListener = false
     private var pendingEnableListeningAfterMicGrant = false
     private var pendingEnableBubbleAfterMicGrant = false
+    private val webMicActiveRequested = AtomicBoolean(false)
 
     private val requestMicLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -216,7 +218,13 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        releaseWebMicIfActive()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        releaseWebMicIfActive()
         settingsDialog?.dismiss()
         settingsDialog = null
         settingsSheetView = null
@@ -271,6 +279,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 webViewPageLoaded = false
+                releaseWebMicIfActive()
                 injectNativeBootstrap(view)
             }
 
@@ -520,44 +529,20 @@ class MainActivity : AppCompatActivity() {
             state.alwaysListening -> R.color.vi_signal
             else -> R.color.vi_faint
         }
-        val level = if (state.manualRecording || state.alwaysListening) state.micLevel else 0f
+        val level = if (state.manualRecording ||
+            (state.alwaysListening && !state.webMicActive && state.vadPhase != VadPhase.IDLE)
+        ) {
+            state.micLevel
+        } else {
+            0f
+        }
         micLevelBar.update(level, meterColor)
 
         tvListenStatus.text = state.compactBarLabel()
-        tvListenSubtitle.text = when {
-            !prefs.isConfigured() -> "Tap settings to connect your server"
-            !state.error.isNullOrBlank() -> state.error
-            state.manualRecording -> {
-                val target = state.stickyTargetLabel?.takeIf { it.isNotBlank() }
-                if (target != null) {
-                    "Talking to $target · Tap bar or bubble to send · Tap × to cancel"
-                } else {
-                    "Tap bar or bubble to send · Tap × to cancel"
-                }
-            }
-            state.alwaysListening && state.connected &&
-                !state.stickyTargetLabel.isNullOrBlank() &&
-                state.vadPhase == VadPhase.SPEAKING -> {
-                "Talking to ${state.stickyTargetLabel}…"
-            }
-            state.lastTranscript.isNotBlank() && !state.transcribing && state.vadPhase != VadPhase.SPEAKING -> {
-                val prefix = if (state.lastRouteLabel.isNotBlank()) "${state.lastRouteLabel}: " else ""
-                "$prefix\"${state.lastTranscript}\""
-            }
-            state.alwaysListening && state.connected -> {
-                val target = state.stickyTargetLabel?.takeIf { it.isNotBlank() }
-                if (target != null) {
-                    "Talking to $target · ${prefs.silenceTimeoutMs / 1000.0}s silence"
-                } else {
-                    "Hands-free VAD active (${prefs.silenceTimeoutMs / 1000.0}s silence)"
-                }
-            }
-            state.connected && state.floatingBubbleVisible -> {
-                "Always Listening off · Tap floating bubble to talk · Drag to move"
-            }
-            state.connected -> "Connected · Tap to start hands-free mic"
-            else -> "Connecting to server…"
-        }
+        tvListenSubtitle.text = state.compactBarSubtitle(
+            isConfigured = prefs.isConfigured(),
+            silenceTimeoutMs = prefs.silenceTimeoutMs,
+        )
     }
 
     private fun syncUiWithConfiguration(reloadWebView: Boolean) {
@@ -1217,6 +1202,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun releaseWebMicIfActive() {
+        val hadLocal = webMicActiveRequested.compareAndSet(true, false)
+        if (hadLocal || VoxLoopStateBus.state.value.webMicActive) {
+            VoxLoopForegroundService.setWebMicActive(this, false)
+        }
+    }
+
     inner class VoxLoopAndroidBridge {
         @JavascriptInterface
         fun getDeviceId(): String = prefs.deviceId
@@ -1226,6 +1218,27 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun isAlwaysListening(): Boolean = VoxLoopStateBus.state.value.alwaysListening
+
+        @JavascriptInterface
+        fun setWebMicActive(active: Boolean) {
+            if (active) {
+                webMicActiveRequested.set(true)
+                VoxLoopForegroundService.pauseVadImmediatelyIfRunning()
+            } else {
+                webMicActiveRequested.set(false)
+            }
+            runOnUiThread {
+                val canHoldMic = !isFinishing &&
+                    !isDestroyed &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                if (active && canHoldMic) {
+                    VoxLoopForegroundService.setWebMicActive(this@MainActivity, true)
+                } else {
+                    webMicActiveRequested.set(false)
+                    VoxLoopForegroundService.setWebMicActive(this@MainActivity, false)
+                }
+            }
+        }
 
         @JavascriptInterface
         fun openExternalUrl(url: String) {

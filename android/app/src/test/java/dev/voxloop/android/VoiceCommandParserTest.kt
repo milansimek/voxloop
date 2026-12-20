@@ -1,7 +1,10 @@
 package dev.voxloop.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoiceCommandParserTest {
@@ -105,5 +108,161 @@ class VoiceCommandParserTest {
             VoiceCommandParser.formatSwitchChatMatchQuery("one two three four five six seven"),
         )
         assertEquals("", VoiceCommandParser.formatSwitchChatMatchQuery("   "))
+    }
+
+    @Test
+    fun detectsBareSessionAddressOnlyWhenExplicitEmptyBodyAndNoAttachments() {
+        assertTrue(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = "",
+                hasAttachments = false,
+            ),
+        )
+        assertTrue(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = "   ",
+                hasAttachments = false,
+            ),
+        )
+        assertTrue(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = ".",
+                hasAttachments = false,
+            ),
+        )
+        assertTrue(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = " ...?!,;: ",
+                hasAttachments = false,
+            ),
+        )
+
+        // Never intercept when attachments/shared content are present.
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = "",
+                hasAttachments = true,
+            ),
+        )
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = ".",
+                hasAttachments = true,
+            ),
+        )
+
+        // Never intercept unaddressed fallback matches.
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = false,
+                cleanedBody = "",
+                hasAttachments = false,
+            ),
+        )
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = false,
+                cleanedBody = ".",
+                hasAttachments = false,
+            ),
+        )
+
+        // Never intercept utterances that still have a message body.
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = "check server",
+                hasAttachments = false,
+            ),
+        )
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = true,
+                cleanedBody = "status?",
+                hasAttachments = false,
+            ),
+        )
+    }
+
+    @Test
+    fun parseDispatchMatchResponsePreservesEmptyCleanedBodyForBareAddress() {
+        val bareJson = """
+            {
+              "matched": {
+                "session": {
+                  "peer": "peer-scotty",
+                  "source": "agent-bus",
+                  "nickname": "Scotty"
+                }
+              },
+              "cleaned_body": "",
+              "explicit_address": true
+            }
+        """.trimIndent()
+        val bareMatch = VoxLoopApiClient.parseDispatchMatchResponse(bareJson, "Scotty.")
+        assertNotNull(bareMatch)
+        assertEquals("peer-scotty", bareMatch!!.peer)
+        assertEquals("Scotty", bareMatch.displayName)
+        assertEquals("", bareMatch.cleanedBody)
+        assertTrue(bareMatch.explicitAddress)
+        assertTrue(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = bareMatch.explicitAddress,
+                cleanedBody = bareMatch.cleanedBody,
+                hasAttachments = false,
+            ),
+        )
+
+        val messageJson = """
+            {
+              "matched": {
+                "session": {
+                  "peer": "peer-scotty",
+                  "source": "agent-bus",
+                  "nickname": "Scotty"
+                }
+              },
+              "cleaned_body": "check server",
+              "explicit_address": true
+            }
+        """.trimIndent()
+        val messageMatch = VoxLoopApiClient.parseDispatchMatchResponse(
+            messageJson,
+            "Scotty, check server",
+        )
+        assertNotNull(messageMatch)
+        assertEquals("check server", messageMatch!!.cleanedBody)
+        assertFalse(
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = messageMatch.explicitAddress,
+                cleanedBody = messageMatch.cleanedBody,
+                hasAttachments = false,
+            ),
+        )
+
+        val missingCleanedBodyJson = """
+            {
+              "matched": {
+                "session": {
+                  "peer": "peer-scotty",
+                  "source": "agent-bus",
+                  "nickname": "Scotty"
+                }
+              },
+              "explicit_address": true
+            }
+        """.trimIndent()
+        val fallbackMatch = VoxLoopApiClient.parseDispatchMatchResponse(
+            missingCleanedBodyJson,
+            "Scotty, check server",
+        )
+        assertNotNull(fallbackMatch)
+        assertEquals("Scotty, check server", fallbackMatch!!.cleanedBody)
     }
 }

@@ -274,27 +274,7 @@ class VoxLoopApiClient {
             body.put("active_notify_age_secs", activeNotifyAgeSecs)
         }
         val raw = postJson("${serverUrl.trimEnd('/')}$API_PREFIX/dispatch/match", token, body)
-        val json = JSONObject(raw)
-        val matched = json.optJSONObject("matched") ?: return null
-        val session = matched.optJSONObject("session") ?: return null
-        val peer = optNonNullString(session, "peer")
-        if (peer.isEmpty()) return null
-
-        val source = optNonNullString(session, "source").ifEmpty { "voxloop" }
-        val displayName = optNonNullString(session, "nickname")
-            .ifEmpty { optNonNullString(session, "title") }
-            .ifEmpty { optNonNullString(session, "project") }
-            .ifEmpty { peer }
-        val cleaned = optNonNullString(json, "cleaned_body").ifEmpty { transcript }
-        val explicit = json.optBoolean("explicit_address", false)
-
-        return DispatchMatchResult(
-            peer = peer,
-            source = source,
-            displayName = displayName,
-            cleanedBody = cleaned,
-            explicitAddress = explicit,
-        )
+        return parseDispatchMatchResponse(raw, transcript)
     }
 
     /**
@@ -419,10 +399,6 @@ class VoxLoopApiClient {
         return builder
     }
 
-    private fun optNonNullString(obj: JSONObject, key: String): String {
-        return if (obj.isNull(key)) "" else obj.optString(key, "").trim()
-    }
-
     private fun extractError(raw: String): String {
         if (raw.isBlank()) return "request failed"
         return try {
@@ -448,5 +424,40 @@ class VoxLoopApiClient {
         private val MEDIA_JSON = "application/json; charset=utf-8".toMediaType()
         private val MEDIA_WAV = "audio/wav".toMediaType()
         private val MEDIA_OCTET_STREAM = "application/octet-stream".toMediaType()
+
+        internal fun parseDispatchMatchResponse(
+            raw: String,
+            transcript: String,
+        ): DispatchMatchResult? {
+            val json = JSONObject(raw)
+            val matched = json.optJSONObject("matched") ?: return null
+            val session = matched.optJSONObject("session") ?: return null
+            val peer = optNonNullString(session, "peer")
+            if (peer.isEmpty()) return null
+
+            val source = optNonNullString(session, "source").ifEmpty { "voxloop" }
+            val displayName = optNonNullString(session, "nickname")
+                .ifEmpty { optNonNullString(session, "title") }
+                .ifEmpty { optNonNullString(session, "project") }
+                .ifEmpty { peer }
+            val cleaned = if (json.has("cleaned_body") && !json.isNull("cleaned_body")) {
+                json.optString("cleaned_body", "").trim()
+            } else {
+                transcript
+            }
+            val explicit = json.optBoolean("explicit_address", false)
+
+            return DispatchMatchResult(
+                peer = peer,
+                source = source,
+                displayName = displayName,
+                cleanedBody = cleaned,
+                explicitAddress = explicit,
+            )
+        }
+
+        private fun optNonNullString(obj: JSONObject, key: String): String {
+            return if (obj.isNull(key)) "" else obj.optString(key, "").trim()
+        }
     }
 }

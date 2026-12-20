@@ -116,8 +116,13 @@ class VoxLoopPrefs internal constructor(
     var serverUrl: String
         get() = prefs.getString(KEY_SERVER_URL, "")?.trim()?.trimEnd('/').orEmpty()
         set(value) {
+            val previous = serverUrl
             val normalized = UrlValidator.normalizeServerUrl(value)
-            prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
+            val editor = prefs.edit().putString(KEY_SERVER_URL, normalized)
+            if (normalized.isEmpty() || (previous.isNotEmpty() && normalized != previous)) {
+                editor.remove(KEY_HEARD_NOTIFY_IDS)
+            }
+            editor.apply()
         }
 
     var token: String
@@ -239,6 +244,13 @@ class VoxLoopPrefs internal constructor(
             prefs.edit().putBoolean(KEY_BUBBLE_SNAP_RIGHT, value).apply()
         }
 
+    var heardNotifyIds: List<String>
+        get() = parseHeardNotifyIds(prefs.getString(KEY_HEARD_NOTIFY_IDS, null))
+        set(value) {
+            val encoded = encodeHeardNotifyIds(value, MAX_PERSISTED_HEARD_NOTIFY_IDS)
+            prefs.edit().putString(KEY_HEARD_NOTIFY_IDS, encoded).apply()
+        }
+
     fun hasSavedBubblePosition(): Boolean =
         bubbleX != BUBBLE_POS_UNSET && bubbleY != BUBBLE_POS_UNSET
 
@@ -271,6 +283,42 @@ class VoxLoopPrefs internal constructor(
         private const val KEY_BUBBLE_X = "bubble_x"
         private const val KEY_BUBBLE_Y = "bubble_y"
         private const val KEY_BUBBLE_SNAP_RIGHT = "bubble_snap_right"
+        private const val KEY_HEARD_NOTIFY_IDS = "heard_notify_ids"
+
+        const val MAX_PERSISTED_HEARD_NOTIFY_IDS = 128
+
+        fun parseHeardNotifyIds(
+            raw: String?,
+            maxCount: Int = MAX_PERSISTED_HEARD_NOTIFY_IDS,
+        ): List<String> {
+            if (raw.isNullOrBlank() || maxCount <= 0) return emptyList()
+            val ordered = LinkedHashSet<String>()
+            for (part in raw.split('\n', ',')) {
+                val id = part.trim()
+                if (id.isNotEmpty()) {
+                    ordered.remove(id)
+                    ordered.add(id)
+                }
+            }
+            return if (ordered.size <= maxCount) ordered.toList() else ordered.toList().takeLast(maxCount)
+        }
+
+        fun encodeHeardNotifyIds(
+            ids: Collection<String>,
+            maxCount: Int = MAX_PERSISTED_HEARD_NOTIFY_IDS,
+        ): String {
+            if (ids.isEmpty() || maxCount <= 0) return ""
+            val ordered = LinkedHashSet<String>()
+            for (raw in ids) {
+                val id = raw.trim()
+                if (id.isNotEmpty() && !id.contains('\n') && !id.contains('\r')) {
+                    ordered.remove(id)
+                    ordered.add(id)
+                }
+            }
+            val bounded = if (ordered.size <= maxCount) ordered.toList() else ordered.toList().takeLast(maxCount)
+            return bounded.joinToString("\n")
+        }
 
         const val BUBBLE_POS_UNSET = Int.MIN_VALUE
         const val MIN_FLOATING_BUBBLE_OPACITY = 20

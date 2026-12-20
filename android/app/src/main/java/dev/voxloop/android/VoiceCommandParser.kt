@@ -74,6 +74,21 @@ object VoiceCommandParser {
     }
 
     /**
+     * Returns `true` only when a matched utterance explicitly addressed a session
+     * (`explicitAddress == true`), leaves no remaining message body after stripping
+     * trailing punctuation, and has no attachments — indicating a bare session name
+     * spoken to switch chat without sending an empty message.
+     */
+    fun isBareSessionAddress(
+        explicitAddress: Boolean,
+        cleanedBody: String,
+        hasAttachments: Boolean,
+    ): Boolean {
+        if (hasAttachments || !explicitAddress) return false
+        return cleanedBody.trim().trimEnd('.', '?', '!', ',', ';', ':').isEmpty()
+    }
+
+    /**
      * Formats a parsed switch-chat target query for `/api/v1/voice/dispatch/match` so the server's
      * explicit phonetic/fuzzy matcher handles short names (e.g. "ops") and fuzzy pronunciations
      * cleanly with `explicit_address = true`.

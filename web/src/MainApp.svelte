@@ -339,6 +339,7 @@
     onNotice: (text, tone) => store.showToast(text, tone ?? 'info'),
     getSessions: () => store.sessions,
     refreshSessions: () => store.refreshSessions(),
+    hasPendingAttachments: () => store.pendingAttachments.length > 0,
     canRecord: () => store.canCompose,
     onBeforeRecord: () => {
       vad.setExternalPause(true);

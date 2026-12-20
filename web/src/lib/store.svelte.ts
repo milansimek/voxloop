@@ -40,6 +40,8 @@ import {
   screenshotModeLabel,
 } from './screenshotTrigger';
 import {
+  isBareSessionAddress,
+  isPotentialBareSessionAddress,
   parseSwitchChatCommand,
   resolveMatchedSwitchSession,
 } from './voiceCommands';
@@ -2189,7 +2191,10 @@ export class VoxLoopStore {
           targetLabel: sent.targetLabel,
         };
         const snippet = sent.text.length > 48 ? `${sent.text.slice(0, 48)}…` : sent.text;
-        this.showToast(`Sent: "${snippet}"`, 'ok');
+        this.showToast(
+          snippet ? `Sent: "${snippet}"` : `Sent attachment to ${sent.targetLabel ?? 'session'}`,
+          'ok',
+        );
       }
     } catch (err) {
       if (this.disposed) return;
@@ -2243,8 +2248,22 @@ export class VoxLoopStore {
     const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
     const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
     const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
+    const hasPendingAttachments = this.pendingAttachments.length > 0;
 
     if (!isReplyMode && snapshot.pinnedDispatchTarget) {
+      if (!hasPendingAttachments && isPotentialBareSessionAddress(trimmed)) {
+        try {
+          const pinnedMatch = await matchDispatchTarget(this.baseUrl, trimmed);
+          if (this.disposed) return null;
+          const bareTarget = isBareSessionAddress(pinnedMatch, false);
+          if (bareTarget) {
+            this.switchChatToSession(bareTarget);
+            return null;
+          }
+        } catch {
+          // Matcher error should never block dispatching to a pinned target
+        }
+      }
       const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
       const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
         silentToast: true,
@@ -2279,9 +2298,16 @@ export class VoxLoopStore {
       await sessionsPromise;
     }
 
+    const bareTarget = isBareSessionAddress(match, hasPendingAttachments);
+    if (bareTarget) {
+      this.switchChatToSession(bareTarget);
+      return null;
+    }
+
     // 1. Explicit agent address at start of sentence ALWAYS wins
     if (match?.explicit_address && match.matched) {
-      const body = (match.cleaned_body ?? '').trim() || trimmed;
+      const cleaned = (match.cleaned_body ?? '').trim();
+      const body = hasPendingAttachments ? cleaned : cleaned || trimmed;
       if (isReplyMode && lockedReply && match.matched.session.peer === lockedReply.agent_peer) {
         const ok = await this.replyToLockedMessage(lockedReply, body, 'voice', {
           silentToast: true,

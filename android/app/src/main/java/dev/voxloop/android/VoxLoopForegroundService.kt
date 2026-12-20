@@ -122,7 +122,8 @@ class VoxLoopForegroundService : Service() {
 
     private val openUrlDeduper = RecentUrlDeduper()
     private val waitingMessages = ConcurrentHashMap<String, TrackedWaitingMessage>()
-    private val notifyAutoAckTracker = NotifyAutoAckTracker()
+    private lateinit var notifyAutoAckTracker: NotifyAutoAckTracker
+    @Volatile private var lastConfiguredServerUrl: String = ""
     private val pendingPopoverLock = Any()
     private val pendingPopoverMessages = LinkedHashMap<String, BubblePopoverMessage>()
     private val stickyRouter = StickyConversationRouter(STICKY_TARGET_TTL_MS)
@@ -163,6 +164,13 @@ class VoxLoopForegroundService : Service() {
         CrashReporter.install(this)
         activeInstance = this
         prefs = VoxLoopPrefs(this)
+        lastConfiguredServerUrl = prefs.serverUrl
+        notifyAutoAckTracker = NotifyAutoAckTracker(
+            initialHeardIds = prefs.heardNotifyIds,
+            onHeardIdsChanged = { ids ->
+                prefs.heardNotifyIds = ids
+            },
+        )
         apiClient = VoxLoopApiClient()
         notificationManager = getSystemService(NotificationManager::class.java)
         createNotificationChannels()
@@ -391,7 +399,13 @@ class VoxLoopForegroundService : Service() {
                 // Reload prefs below and reconnect if server URL or token changed.
                 micForegroundBlocked = false
                 lastKnownActiveSpeakerId = ""
-                notifyAutoAckTracker.clear()
+                val currentServerUrl = prefs.serverUrl
+                if (currentServerUrl.isEmpty() ||
+                    (lastConfiguredServerUrl.isNotEmpty() && currentServerUrl != lastConfiguredServerUrl)
+                ) {
+                    notifyAutoAckTracker.clear()
+                }
+                lastConfiguredServerUrl = currentServerUrl
                 clearStickyTarget()
             }
             ACTION_SET_WEB_MIC_ACTIVE -> {
@@ -401,6 +415,10 @@ class VoxLoopForegroundService : Service() {
         }
 
         if (!prefs.isConfigured()) {
+            if (lastConfiguredServerUrl.isNotEmpty()) {
+                notifyAutoAckTracker.clear()
+                lastConfiguredServerUrl = ""
+            }
             promoteToForeground(includeMicrophone = false, trigger = "unconfigured")
             VoxLoopStateBus.update {
                 it.copy(
@@ -422,6 +440,9 @@ class VoxLoopForegroundService : Service() {
         }
 
         val isSharedRecordingAction = intent?.action == ACTION_START_SHARED_RECORDING
+        if (lastConfiguredServerUrl.isEmpty()) {
+            lastConfiguredServerUrl = prefs.serverUrl
+        }
         val wantVad = prefs.alwaysListening && hasMicPermission()
         val wantBubble = prefs.floatingBubbleEnabled && Settings.canDrawOverlays(this)
         val wantMicFgType = hasMicPermission() &&
@@ -523,7 +544,6 @@ class VoxLoopForegroundService : Service() {
         webMicActive.set(false)
         removeAllTempBalOverlays()
         clearPendingPopovers()
-        notifyAutoAckTracker.clear()
         hideFloatingBubbleImmediate()
         manualRecordingRequested.set(false)
         clearPendingRecordingAttachments()
@@ -1361,10 +1381,14 @@ class VoxLoopForegroundService : Service() {
                 ),
             )
             cancelWebMicWatchdog()
-            synchronized(userSpeakingLock) {
+            val becameIdle = synchronized(userSpeakingLock) {
                 syncUserSpeakingGateLocked()
+                wasActive && !isRecordingOrRoutingActiveLocked()
             }
             VoxLoopStateBus.update { it.copy(webMicActive = false) }
+            if (becameIdle) {
+                sweepSupersededHeardNotifies()
+            }
             if (wasActive) {
                 scheduleVadReopenSettleLocked(WEB_MIC_RELEASE_SETTLE_MS)
             }
@@ -1557,16 +1581,25 @@ class VoxLoopForegroundService : Service() {
     }
 
     private fun updateVadSpeaking(speaking: Boolean) {
-        synchronized(userSpeakingLock) {
+        val becameIdle = synchronized(userSpeakingLock) {
+            val wasSpeaking = vadSpeaking
             vadSpeaking = speaking
             syncUserSpeakingGateLocked()
+            wasSpeaking && !speaking && !isRecordingOrRoutingActiveLocked()
+        }
+        if (becameIdle) {
+            sweepSupersededHeardNotifies()
         }
     }
 
     private fun updateManualRecording(recording: Boolean) {
-        synchronized(userSpeakingLock) {
+        val becameIdle = synchronized(userSpeakingLock) {
             manualRecording = recording
             syncUserSpeakingGateLocked()
+            !recording && !isRecordingOrRoutingActiveLocked()
+        }
+        if (becameIdle) {
+            sweepSupersededHeardNotifies()
         }
     }
 
@@ -1578,9 +1611,14 @@ class VoxLoopForegroundService : Service() {
     }
 
     private fun endTranscription() {
-        synchronized(userSpeakingLock) {
+        val becameIdle = synchronized(userSpeakingLock) {
+            val wasActive = activeTranscriptions > 0
             activeTranscriptions = (activeTranscriptions - 1).coerceAtLeast(0)
             syncUserSpeakingGateLocked()
+            wasActive && !isRecordingOrRoutingActiveLocked()
+        }
+        if (becameIdle) {
+            sweepSupersededHeardNotifies()
         }
     }
 
@@ -1593,30 +1631,32 @@ class VoxLoopForegroundService : Service() {
     }
 
     private fun isRecordingOrRoutingActive(): Boolean {
-        if (manualRecordingRequested.get() || webMicActive.get()) return true
         return synchronized(userSpeakingLock) {
-            vadSpeaking || manualRecording || activeTranscriptions > 0 || webMicActive.get()
+            isRecordingOrRoutingActiveLocked()
         }
+    }
+
+    private fun isRecordingOrRoutingActiveLocked(): Boolean {
+        return manualRecordingRequested.get() ||
+            webMicActive.get() ||
+            vadSpeaking ||
+            manualRecording ||
+            activeTranscriptions > 0
     }
 
     private fun handlePlaybackFinishedForAutoAck(messageId: String, cancelled: Boolean) {
-        val state = VoxLoopStateBus.state.value
-        val toDismiss = notifyAutoAckTracker.onPlaybackFinished(
-            messageId = messageId,
-            cancelled = cancelled,
-            waitingMessages = waitingMessages.values,
-            isActiveSpeaker = state.isActiveSpeaker,
-            isRecordingActive = isRecordingOrRoutingActive(),
-            isMessageActiveOrQueued = { ttsPlayer.isMessageActiveOrQueued(it) },
-        )
-        if (toDismiss != null) {
-            autoDismissHeardNotify(toDismiss)
-        }
+        if (cancelled || messageId.isBlank()) return
+        notifyAutoAckTracker.recordHeard(messageId, cancelled = false)
+        sweepSupersededHeardNotifies()
     }
 
-    private fun autoAckSupersededHeardNotifies(newestId: String, isActiveSpeaker: Boolean) {
-        val toDismiss = notifyAutoAckTracker.findSupersededHeardNotifies(
-            newestId = newestId,
+    private fun sweepSupersededHeardNotifies(
+        isActiveSpeaker: Boolean = VoxLoopStateBus.state.value.isActiveSpeaker,
+    ) {
+        if (serviceDestroyed || !::notifyAutoAckTracker.isInitialized || !::ttsPlayer.isInitialized) {
+            return
+        }
+        val toDismiss = notifyAutoAckTracker.drainSupersededHeardNotifies(
             waitingMessages = waitingMessages.values,
             isActiveSpeaker = isActiveSpeaker,
             isRecordingActive = isRecordingOrRoutingActive(),
@@ -1629,17 +1669,22 @@ class VoxLoopForegroundService : Service() {
 
     private fun autoDismissHeardNotify(messageId: String) {
         val serverUrl = prefs.serverUrl
-        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) {
+            notifyAutoAckTracker.onDismissFailed(messageId)
+            return
+        }
         val token = prefs.token
-        if (waitingMessages.remove(messageId) == null) return
-        removePendingPopover(messageId)
-        notifyAutoAckTracker.forget(messageId)
         Log.d(TAG, "Auto-dismissing heard superseded notify id=$messageId")
         scope.launch {
             runCatching {
                 apiClient.dismissMessage(serverUrl, token, messageId)
+            }.onSuccess {
+                waitingMessages.remove(messageId)
+                removePendingPopover(messageId)
+                notifyAutoAckTracker.forget(messageId)
             }.onFailure { err ->
                 Log.w(TAG, "Failed to auto-dismiss heard notify id=$messageId", err)
+                notifyAutoAckTracker.onDismissFailed(messageId)
             }
         }
     }
@@ -1823,6 +1868,8 @@ class VoxLoopForegroundService : Service() {
                     clearPendingPopovers()
                     ttsPlayer.clearAll()
                     mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
+                } else {
+                    sweepSupersededHeardNotifies(isActiveSpeaker = true)
                 }
             }
             "dnd_changed" -> {
@@ -1904,6 +1951,12 @@ class VoxLoopForegroundService : Service() {
                 claimActiveSpeakerAsync("empty queue snapshot")
             }
         }
+        notifyAutoAckTracker.onQueueSnapshot(
+            waitingMessages = waitingMessages.values,
+            isActiveSpeaker = isActive,
+            isMessageActiveOrQueued = { ttsPlayer.isMessageActiveOrQueued(it) },
+        )
+        sweepSupersededHeardNotifies(isActiveSpeaker = isActive)
     }
 
     private fun claimActiveSpeakerAsync(reason: String) {
@@ -1927,8 +1980,13 @@ class VoxLoopForegroundService : Service() {
         if (id.isEmpty()) return
 
         val status = optNonNullString(msg, "status")
-        if (status == "waiting") {
+        val tracked = if (status == "waiting") {
             trackWaitingMessage(msg, receivedAtElapsedMs = SystemClock.elapsedRealtime())
+        } else {
+            null
+        }
+        if (tracked != null) {
+            notifyAutoAckTracker.observeMessage(tracked.id, tracked.createdAtMs)
         }
         val unread = json.optInt("unread_count", waitingMessages.size)
         VoxLoopStateBus.update { it.copy(unreadCount = unread) }
@@ -1994,8 +2052,8 @@ class VoxLoopForegroundService : Service() {
             )
         }
 
-        if (status == "waiting") {
-            autoAckSupersededHeardNotifies(newestId = id, isActiveSpeaker = state.isActiveSpeaker)
+        if (tracked != null) {
+            sweepSupersededHeardNotifies(isActiveSpeaker = state.isActiveSpeaker)
         }
     }
 
@@ -2040,16 +2098,16 @@ class VoxLoopForegroundService : Service() {
     private fun trackWaitingMessage(
         msg: JSONObject,
         receivedAtElapsedMs: Long,
-    ) {
+    ): TrackedWaitingMessage? {
         val id = optNonNullString(msg, "id")
-        if (id.isEmpty()) return
+        if (id.isEmpty()) return null
         val mode = optNonNullString(msg, "mode").ifEmpty { "notify" }
         val peer = optNonNullString(msg, "agent_peer")
         val displayLabel = optNonNullString(msg, "sender_nickname")
             .ifEmpty { optNonNullString(msg, "session_title") }
             .ifEmpty { peer }
         val createdAtMs = parseIsoMillis(optNonNullString(msg, "created_at"))
-        waitingMessages[id] = TrackedWaitingMessage(
+        val tracked = TrackedWaitingMessage(
             id = id,
             mode = mode,
             agentPeer = peer,
@@ -2057,6 +2115,8 @@ class VoxLoopForegroundService : Service() {
             createdAtMs = createdAtMs,
             receivedAtElapsedMs = receivedAtElapsedMs,
         )
+        waitingMessages[id] = tracked
+        return tracked
     }
 
     private fun optNonNullString(obj: JSONObject, key: String): String {
@@ -2385,42 +2445,12 @@ class VoxLoopForegroundService : Service() {
             if (switchQuery != null) {
                 val matched = apiClient.matchDispatchTarget(serverUrl, token, switchQuery)
                 if (matched != null) {
-                    val sessionLabel = matched.displayName
-                    val nowElapsedMs = SystemClock.elapsedRealtime()
-                    updateStickyTarget(
-                        peer = matched.peer,
-                        source = matched.source,
-                        label = sessionLabel,
-                        nowMs = nowElapsedMs,
+                    performChatSwitch(
+                        transcript = transcript,
+                        session = matched,
+                        isPtt = isPtt,
+                        speakerScore = result.speakerScore,
                     )
-                    VoxLoopStateBus.emitChatSwitch(matched.peer, sessionLabel)
-                    val routeOutcome = "Switched chat to $sessionLabel"
-                    emitDiagnosticAsync(
-                        event = "vad_utterance_result",
-                        fields = mapOf(
-                            "isPtt" to isPtt,
-                            "textLen" to transcript.length,
-                            "speakerRejected" to false,
-                            "speakerScore" to result.speakerScore,
-                            "routeOutcome" to routeOutcome,
-                            "error" to null,
-                        ),
-                    )
-                    VoxLoopStateBus.update {
-                        it.copy(
-                            transcribing = false,
-                            lastTranscript = transcript,
-                            lastRouteLabel = "Switched chat · $sessionLabel",
-                            error = null,
-                        )
-                    }
-                    mainHandler.post {
-                        Toast.makeText(
-                            this@VoxLoopForegroundService,
-                            routeOutcome,
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
                 } else {
                     val unmatchedMsg = "No session matched \"$switchQuery\""
                     emitDiagnosticAsync(
@@ -2539,7 +2569,9 @@ class VoxLoopForegroundService : Service() {
                 recordingStartedElapsedMs = recordingStartedElapsedMs,
                 attachmentIds = attachmentIds.toList(),
                 sharedTextPrefix = sharedTextPrefix,
-            )
+                isPtt = isPtt,
+                speakerScore = result.speakerScore,
+            ) ?: return
             emitDiagnosticAsync(
                 event = "vad_utterance_result",
                 fields = mapOf(
@@ -2593,6 +2625,50 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
+    private fun performChatSwitch(
+        transcript: String,
+        session: DispatchMatchResult,
+        isPtt: Boolean,
+        speakerScore: Double?,
+    ) {
+        val sessionLabel = session.displayName
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        updateStickyTarget(
+            peer = session.peer,
+            source = session.source,
+            label = sessionLabel,
+            nowMs = nowElapsedMs,
+        )
+        VoxLoopStateBus.emitChatSwitch(session.peer, sessionLabel)
+        val routeOutcome = "Switched chat to $sessionLabel"
+        emitDiagnosticAsync(
+            event = "vad_utterance_result",
+            fields = mapOf(
+                "isPtt" to isPtt,
+                "textLen" to transcript.length,
+                "speakerRejected" to false,
+                "speakerScore" to speakerScore,
+                "routeOutcome" to routeOutcome,
+                "error" to null,
+            ),
+        )
+        VoxLoopStateBus.update {
+            it.copy(
+                transcribing = false,
+                lastTranscript = transcript,
+                lastRouteLabel = "Switched chat · $sessionLabel",
+                error = null,
+            )
+        }
+        mainHandler.post {
+            Toast.makeText(
+                this@VoxLoopForegroundService,
+                routeOutcome,
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
     private fun routeTranscript(
         serverUrl: String,
         token: String,
@@ -2601,7 +2677,9 @@ class VoxLoopForegroundService : Service() {
         recordingStartedElapsedMs: Long,
         attachmentIds: List<String> = emptyList(),
         sharedTextPrefix: String? = null,
-    ): String {
+        isPtt: Boolean = false,
+        speakerScore: Double? = null,
+    ): String? {
         val nowMs = SystemClock.elapsedRealtime()
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = waitingMessages.values,
@@ -2639,6 +2717,23 @@ class VoxLoopForegroundService : Service() {
                 token = token,
                 transcript = transcript,
             )
+        }
+
+        val hasAttachments = attachmentIds.isNotEmpty() || !sharedTextPrefix.isNullOrBlank()
+        if (match != null &&
+            VoiceCommandParser.isBareSessionAddress(
+                explicitAddress = match.explicitAddress,
+                cleanedBody = match.cleanedBody,
+                hasAttachments = hasAttachments,
+            )
+        ) {
+            performChatSwitch(
+                transcript = transcript,
+                session = match,
+                isPtt = isPtt,
+                speakerScore = speakerScore,
+            )
+            return null
         }
 
         val attachmentSuffix = when {

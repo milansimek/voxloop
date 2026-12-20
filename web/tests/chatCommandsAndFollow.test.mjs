@@ -121,6 +121,7 @@ let VoxLoopStore;
 let PttController;
 let parseSwitchChatCommand;
 let resolveMatchedSwitchSession;
+let isBareSessionAddress;
 
 let fetchLog = [];
 let mockHandlers = {};
@@ -273,6 +274,7 @@ before(async () => {
   const pttMod = await viteServer.ssrLoadModule('/src/lib/ptt.svelte.ts');
   parseSwitchChatCommand = voiceCmdMod.parseSwitchChatCommand;
   resolveMatchedSwitchSession = voiceCmdMod.resolveMatchedSwitchSession;
+  isBareSessionAddress = voiceCmdMod.isBareSessionAddress;
   VoxLoopStore = storeMod.VoxLoopStore;
   PttController = pttMod.PttController;
 });
@@ -717,6 +719,461 @@ describe('Voice "Switch chat <name>" interception', () => {
       fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
       false,
     );
+    store.destroy();
+  });
+});
+
+describe('Bare-session-name chat switching', () => {
+  it('isBareSessionAddress returns matched session only when explicit, body-free, and no attachments pending', () => {
+    const scotty = makeSession('agy-ops-3337', { nickname: 'Scotty', title: 'Ops Agent' });
+    const mobile = makeSession('claude-mobile-designer', {
+      title: 'Mobile Designer',
+      project: 'mobile-designer',
+    });
+
+    // Empty cleaned_body + 0 attachments -> switches
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+          candidates: [],
+          address_phrase: 'Scotty',
+          cleaned_body: '',
+          explicit_address: true,
+          routed_by: 'rules',
+        },
+        false,
+      )?.peer,
+      'agy-ops-3337',
+    );
+
+    // Server implicit bare match (address_phrase: null, cleaned_body: "Scotty.") -> switches
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+          candidates: [],
+          address_phrase: null,
+          cleaned_body: 'Scotty.',
+          explicit_address: true,
+          routed_by: 'rules',
+        },
+        false,
+      )?.peer,
+      'agy-ops-3337',
+    );
+
+    // Leading filler + multi-word session title ("Hey Mobile Designer!") -> switches
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: mobile, score: 115, reason: 'title match' },
+          candidates: [],
+          address_phrase: null,
+          cleaned_body: 'Hey Mobile Designer!',
+          explicit_address: true,
+          routed_by: 'rules',
+        },
+        false,
+      )?.peer,
+      'claude-mobile-designer',
+    );
+
+    // Pending attachment -> NEVER switch-only
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: mobile, score: 115, reason: 'title match' },
+          candidates: [],
+          address_phrase: 'Mobile Designer',
+          cleaned_body: '',
+          explicit_address: true,
+          routed_by: 'rules',
+        },
+        true,
+      ),
+      null,
+    );
+
+    // Real body after address ("Scotty, check the server.") -> NOT bare switch
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+          candidates: [],
+          address_phrase: 'Scotty',
+          cleaned_body: 'check the server.',
+          explicit_address: true,
+          routed_by: 'rules',
+        },
+        false,
+      ),
+      null,
+    );
+
+    // Unpunctuated real body ("Scotty check the server.") -> NOT bare switch
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+          candidates: [],
+          address_phrase: null,
+          cleaned_body: 'Scotty check the server.',
+          explicit_address: true,
+          routed_by: 'rules',
+        },
+        false,
+      ),
+      null,
+    );
+
+    // Unaddressed match -> NOT bare switch
+    assert.equal(
+      isBareSessionAddress(
+        {
+          matched: { session: scotty, score: 60, reason: 'default session' },
+          candidates: [],
+          address_phrase: null,
+          cleaned_body: '',
+          explicit_address: false,
+          routed_by: 'default',
+        },
+        false,
+      ),
+      null,
+    );
+  });
+
+  it('PttController switches chat on bare "Scotty." with 0 attachments without dispatching or replying', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.transcribe = async () => ({
+      text: 'Scotty.',
+      inference_ms: 24,
+      duration_ms: 650,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+      candidates: [{ session: scotty, score: 130, reason: 'name match (Scotty)' }],
+      address_phrase: 'Scotty',
+      cleaned_body: '',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    const switchedSessions = [];
+    let replyCalls = 0;
+    let dispatchCalls = 0;
+
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        pinnedDispatchTarget: null,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => true,
+      getSessions: () => [makeSession('session-a'), scotty],
+      refreshSessions: async () => [makeSession('session-a'), scotty],
+      hasPendingAttachments: () => false,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => {
+        replyCalls += 1;
+        return true;
+      },
+      onCommitDispatch: async () => {
+        dispatchCalls += 1;
+        return true;
+      },
+      onSwitchChat: (session) => {
+        switchedSessions.push(session);
+      },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(12);
+
+    assert.equal(ptt.phase, 'idle');
+    assert.equal(switchedSessions.length, 1);
+    assert.equal(switchedSessions[0].peer, 'scotty');
+    assert.equal(replyCalls, 0);
+    assert.equal(dispatchCalls, 0);
+    ptt.destroy();
+  });
+
+  it('PttController switches chat on bare "Scotty." even in reply mode when no attachments are pending', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.transcribe = async () => ({
+      text: 'Scotty.',
+      inference_ms: 22,
+      duration_ms: 600,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+      candidates: [{ session: scotty, score: 130, reason: 'name match (Scotty)' }],
+      address_phrase: null,
+      cleaned_body: 'Scotty.',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    const switchedSessions = [];
+    let replyCalls = 0;
+    let dispatchCalls = 0;
+
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'reply',
+        replyMessage: {
+          id: 'msg-a',
+          mode: 'notify',
+          agent_peer: 'session-a',
+          label: 'Session A',
+          source: 'voxloop',
+          created_at: '2026-12-20T15:00:00.000Z',
+        },
+        pinnedDispatchTarget: null,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => true,
+      getSessions: () => [makeSession('session-a'), scotty],
+      refreshSessions: async () => [makeSession('session-a'), scotty],
+      hasPendingAttachments: () => false,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => {
+        replyCalls += 1;
+        return true;
+      },
+      onCommitDispatch: async () => {
+        dispatchCalls += 1;
+        return true;
+      },
+      onSwitchChat: (session) => {
+        switchedSessions.push(session);
+      },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(12);
+
+    assert.equal(ptt.phase, 'idle');
+    assert.equal(switchedSessions.length, 1);
+    assert.equal(switchedSessions[0].peer, 'scotty');
+    assert.equal(replyCalls, 0);
+    assert.equal(dispatchCalls, 0);
+    ptt.destroy();
+  });
+
+  it('PttController does NOT switch-only on bare "Mobile Designer" when a screenshot attachment is pending', async () => {
+    const mobile = makeSession('mobile-designer', {
+      title: 'Mobile Designer',
+      project: 'mobile-designer',
+    });
+    mockHandlers.transcribe = async () => ({
+      text: 'Mobile Designer',
+      inference_ms: 25,
+      duration_ms: 700,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: mobile, score: 120, reason: 'title match' },
+      candidates: [{ session: mobile, score: 120, reason: 'title match' }],
+      address_phrase: 'Mobile Designer',
+      cleaned_body: '',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    const switchedSessions = [];
+    const dispatches = [];
+
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        pinnedDispatchTarget: null,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => true,
+      getSessions: () => [mobile],
+      refreshSessions: async () => [mobile],
+      hasPendingAttachments: () => true,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => true,
+      onCommitDispatch: async (target, text) => {
+        dispatches.push({ peer: target.peer, text });
+        return true;
+      },
+      onSwitchChat: (session) => {
+        switchedSessions.push(session);
+      },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(12);
+
+    assert.equal(ptt.phase, 'idle');
+    assert.equal(switchedSessions.length, 0);
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].peer, 'mobile-designer');
+    assert.equal(dispatches[0].text, '');
+    ptt.destroy();
+  });
+
+  it('PttController dispatches normally for "Scotty, check the server." instead of switch-only', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.transcribe = async () => ({
+      text: 'Scotty, check the server.',
+      inference_ms: 26,
+      duration_ms: 950,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+      candidates: [{ session: scotty, score: 130, reason: 'name match (Scotty)' }],
+      address_phrase: 'Scotty',
+      cleaned_body: 'check the server.',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    const switchedSessions = [];
+    const dispatches = [];
+
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        pinnedDispatchTarget: null,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => true,
+      getSessions: () => [scotty],
+      refreshSessions: async () => [scotty],
+      hasPendingAttachments: () => false,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => true,
+      onCommitDispatch: async (target, text) => {
+        dispatches.push({ peer: target.peer, text });
+        return true;
+      },
+      onSwitchChat: (session) => {
+        switchedSessions.push(session);
+      },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(12);
+
+    assert.equal(ptt.phase, 'idle');
+    assert.equal(switchedSessions.length, 0);
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].peer, 'scotty');
+    assert.equal(dispatches[0].text, 'check the server.');
+    ptt.destroy();
+  });
+
+  it('VoxLoopStore Hands-Free switches chat on bare "Scotty." with 0 attachments and sends attachment when pending', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    const mobile = makeSession('mobile-designer', {
+      title: 'Mobile Designer',
+      project: 'mobile-designer',
+    });
+    mockHandlers.sessions = async () => [makeSession('session-a'), scotty, mobile];
+
+    const store = new VoxLoopStore();
+    store.sessions = [makeSession('session-a'), scotty, mobile];
+    store.openChatView('session-a');
+
+    // 1. Bare "Scotty." with 0 attachments while pinned to session-a -> switches chat, no dispatch
+    mockHandlers.transcribe = async () => ({
+      text: 'Scotty.',
+      inference_ms: 24,
+      duration_ms: 600,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: scotty, score: 130, reason: 'name match (Scotty)' },
+      candidates: [{ session: scotty, score: 130, reason: 'name match (Scotty)' }],
+      address_phrase: 'Scotty',
+      cleaned_body: '',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+
+    assert.equal(store.viewMode, 'chat');
+    assert.equal(store.activeThreadPeer, 'scotty');
+    assert.equal(
+      fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
+      false,
+    );
+
+    // 2. Bare "Mobile Designer" WITH pending screenshot -> sends attachment to Mobile Designer
+    store.setPinnedDispatchTarget(null);
+    store.addPendingAttachment({
+      id: 'att-shot-1',
+      url: '/attachments/att-shot-1',
+      mime: 'image/png',
+      filename: 'screenshot.png',
+      width: 1280,
+      height: 720,
+      bytes: 42000,
+    });
+    mockHandlers.transcribe = async () => ({
+      text: 'Mobile Designer',
+      inference_ms: 25,
+      duration_ms: 650,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: mobile, score: 120, reason: 'title match' },
+      candidates: [{ session: mobile, score: 120, reason: 'title match' }],
+      address_phrase: 'Mobile Designer',
+      cleaned_body: '',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+
+    const dispatchReq = fetchLog.find((req) => req.url.endsWith('/dispatch/send'));
+    assert.ok(dispatchReq, 'expected /dispatch/send when pending attachment is present');
+    assert.equal(dispatchReq.body.peer, 'mobile-designer');
+    assert.deepEqual(dispatchReq.body.attachment_ids, ['att-shot-1']);
+    assert.equal(store.pendingAttachments.length, 0);
     store.destroy();
   });
 });

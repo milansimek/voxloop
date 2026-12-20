@@ -8230,6 +8230,7 @@ html[data-overlay='true'] #app {
   .vi-settings-pill,
   .vi-settings-nav-item,
   .vi-view-btn,
+  .vi-follow-btn,
   .vi-conv-row,
   .vi-conv[data-dragging='true'] .vi-conv-row:not([data-dragging='true']):not([data-settling='true']),
   .vi-conv-row[data-dragging='true'],

@@ -47,6 +47,16 @@ const CONVERSATIONAL_LEAD_INS: &[&str] = &[
     "ok", "oh", "yo", "hi", "uh", "um", "so",
 ];
 
+/// Pure greeting and hesitation lead-ins permitted at the start of a bare session-switch
+/// utterance (excludes affirmative/action words like "okay", "alright", "oh yeah", "please").
+const BARE_GREETING_LEAD_INS: &[&str] = &["hello", "umm", "hey", "yo", "hi", "uh", "um"];
+
+/// Pure hesitation and address-wrapper tokens allowed alongside matched session tokens in a
+/// bare session-switch utterance (e.g. "The VoxLoop session", "My Growth Dashboard tab").
+const BARE_ADDRESS_WRAPPER_WORDS: &[&str] = &[
+    "um", "uh", "umm", "the", "session", "agent", "project", "tab", "my", "our",
+];
+
 /// Spoken self-correction pivots detected within the opening clause (longest phrases first).
 const SELF_CORRECTION_PIVOTS: &[&[&str]] = &[
     &["actually", "no", "wait"],
@@ -109,6 +119,7 @@ struct ScoredCandidate {
     matched_first_token: bool,
     matched_nickname: bool,
     max_matched_token_len: usize,
+    matched_query_tokens: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,11 +415,7 @@ fn match_clause_or_opening(
                         });
                     }
                     let matched = candidates.first().cloned();
-                    let cleaned_body = if extracted.body.trim().is_empty() {
-                        original_trimmed.to_string()
-                    } else {
-                        extracted.body.trim().to_string()
-                    };
+                    let cleaned_body = extracted.body.trim().to_string();
                     return Some(DispatchMatchResponse {
                         matched,
                         candidates,
@@ -456,11 +463,17 @@ fn match_clause_or_opening(
                     });
                 }
                 let matched = candidates.first().cloned();
+                let (address_phrase, cleaned_body) = if is_bare_session_address(working_input, best)
+                {
+                    (Some(original_trimmed.to_string()), String::new())
+                } else {
+                    (None, original_trimmed.to_string())
+                };
                 return Some(DispatchMatchResponse {
                     matched,
                     candidates,
-                    address_phrase: None,
-                    cleaned_body: original_trimmed.to_string(),
+                    address_phrase,
+                    cleaned_body,
                     explicit_address: true,
                     routed_by: Some("rules".to_string()),
                 });
@@ -526,7 +539,7 @@ pub async fn match_dispatch_via_llm(
     let system_prompt = "You route spoken voice transcripts to one of the live coding agent sessions. \
 Return ONLY a JSON object with keys: \"peer\" (exact peer string from sessions, or null if the message is unaddressed/generic), \
 \"explicit_address\" (boolean: true ONLY if the speaker explicitly named or referenced a specific session, false if inferred from active_notify_peer or null), \
-\"cleaned_body\" (the transcript with any opening addressee removed, or the original transcript if unaddressed), \
+\"cleaned_body\" (the transcript with any opening addressee removed, \"\" if the speaker ONLY named a session with no message body, or the original transcript if unaddressed), \
 \"reason\" (short explanation). Never invent a peer that is not in the sessions list.";
 
     let user_payload = json!({
@@ -645,13 +658,13 @@ Return ONLY a JSON object with keys: \"peer\" (exact peer string from sessions, 
         }
     }
 
-    let cleaned_body = decision
-        .cleaned_body
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| transcript.trim())
-        .to_string();
+    let (address_phrase, cleaned_body) = match decision.cleaned_body.as_deref().map(str::trim) {
+        Some("") if decision.explicit_address => {
+            (Some(transcript.trim().to_string()), String::new())
+        }
+        Some(body) if !body.is_empty() => (None, body.to_string()),
+        _ => (None, transcript.trim().to_string()),
+    };
 
     debug!(
         peer = %session.peer,
@@ -662,7 +675,7 @@ Return ONLY a JSON object with keys: \"peer\" (exact peer string from sessions, 
     Some(DispatchMatchResponse {
         matched: Some(matched_candidate),
         candidates,
-        address_phrase: None,
+        address_phrase,
         cleaned_body,
         explicit_address: decision.explicit_address,
         routed_by: Some("llm".to_string()),
@@ -687,10 +700,21 @@ fn strip_markdown_json_fence(raw: &str) -> &str {
 /// Strip leading conversational fillers (`"yo"`, `"hi"`, `"hey"`, `"okay"`, `"oh yeah"`, etc.),
 /// allowing trailing commas/punctuation and repeating up to 4 times.
 fn strip_conversational_lead_ins(input: &str) -> &str {
+    strip_lead_in_phrases(input, CONVERSATIONAL_LEAD_INS)
+}
+
+/// Strip only pure greeting/hesitation lead-ins (`"hey"`, `"hi"`, `"hello"`, `"yo"`, `"um"`,
+/// `"uh"`, `"umm"`) so affirmative/action lead-ins (`"okay"`, `"alright"`, `"oh yeah"`, `"please"`)
+/// are never silently discarded as a bare session switch.
+fn strip_bare_greeting_lead_ins(input: &str) -> &str {
+    strip_lead_in_phrases(input, BARE_GREETING_LEAD_INS)
+}
+
+fn strip_lead_in_phrases<'a>(input: &'a str, phrases: &[&str]) -> &'a str {
     let mut current = input.trim_start();
     for _ in 0..4 {
         let mut matched = false;
-        for &phrase in CONVERSATIONAL_LEAD_INS {
+        for &phrase in phrases {
             if let Some(after) = strip_lead_in_phrase(current, phrase) {
                 current = after;
                 matched = true;
@@ -702,6 +726,58 @@ fn strip_conversational_lead_ins(input: &str) -> &str {
         }
     }
     current
+}
+
+fn has_second_sentence_with_words(input: &str) -> bool {
+    let trimmed = input.trim();
+    for (idx, ch) in trimmed.char_indices() {
+        let is_break = matches!(ch, '\n' | '!' | '?')
+            || (ch == '.' && {
+                let next = idx + 1;
+                next == trimmed.len() || trimmed[next..].starts_with(char::is_whitespace)
+            });
+        if is_break {
+            let rest = &trimmed[idx + ch.len_utf8()..];
+            return rest.chars().any(char::is_alphanumeric);
+        }
+    }
+    false
+}
+
+/// Returns `true` when the entire utterance contains ONLY the matched session address
+/// (plus optional leading greetings like `"hey"`/`"hi"` and pure address-wrapper tokens like
+/// `"the"`, `"session"`, `"agent"`, `"project"`, `"tab"`, `"my"`, `"our"`, and trailing
+/// punctuation) with no message body, no content prepositions, and no second sentence.
+fn is_bare_session_address(working_input: &str, best: &ScoredCandidate) -> bool {
+    if best.matched_query_tokens.is_empty() {
+        return false;
+    }
+    let after_greetings = strip_bare_greeting_lead_ins(working_input).trim();
+    if after_greetings.is_empty() || has_second_sentence_with_words(after_greetings) {
+        return false;
+    }
+
+    let all_tokens = merge_compound_tokens(tokenize(after_greetings));
+    if all_tokens.is_empty()
+        || all_tokens
+            .iter()
+            .any(|tok| CONTENT_PREPOSITIONS.contains(&tok.as_str()))
+    {
+        return false;
+    }
+
+    let mut matched_count = 0usize;
+    for tok in &all_tokens {
+        if best.matched_query_tokens.iter().any(|m| m == tok) {
+            matched_count += 1;
+        } else if BARE_ADDRESS_WRAPPER_WORDS.contains(&tok.as_str()) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+
+    matched_count > 0
 }
 
 fn strip_lead_in_phrase<'a>(input: &'a str, phrase: &str) -> Option<&'a str> {
@@ -1596,6 +1672,7 @@ fn score_one_session(
             if !nickname_joined.is_empty() && query_joined == nickname_joined {
                 lexical_score = lexical_score.saturating_add(95);
                 matched_tokens = unique_query.len();
+                matched_flags.fill(true);
                 matched_nickname = true;
                 best_field = Some("name");
             } else if let Some(phrase) = project_phrase {
@@ -1611,12 +1688,14 @@ fn score_one_session(
                     lexical_score = lexical_score.saturating_add(25);
                 }
                 matched_tokens = unique_query.len();
+                matched_flags.fill(true);
                 if best_field != Some("name") {
                     best_field = Some("project");
                 }
             } else if query_joined == peer_joined {
                 lexical_score = lexical_score.saturating_add(70);
                 matched_tokens = unique_query.len();
+                matched_flags.fill(true);
                 if best_field != Some("name") {
                     best_field = Some("peer");
                 }
@@ -1682,6 +1761,7 @@ fn score_one_session(
                 if let Some((field, pts)) = best_joined_fuzzy {
                     lexical_score = lexical_score.saturating_add(pts);
                     matched_tokens = unique_query.len();
+                    matched_flags.fill(true);
                     matched_first_token = true;
                     if field == "name" {
                         matched_nickname = true;
@@ -1725,6 +1805,12 @@ fn score_one_session(
         session.listening,
     );
 
+    let matched_query_tokens: Vec<String> = unique_query
+        .iter()
+        .zip(matched_flags.iter())
+        .filter_map(|(&qt, &matched)| matched.then(|| qt.to_string()))
+        .collect();
+
     ScoredCandidate {
         candidate: DispatchCandidate {
             session: session.clone(),
@@ -1736,6 +1822,7 @@ fn score_one_session(
         matched_first_token,
         matched_nickname,
         max_matched_token_len,
+        matched_query_tokens,
     }
 }
 
@@ -3175,5 +3262,247 @@ mod tests {
         );
         assert!(resp.explicit_address);
         assert_eq!(resp.cleaned_body, "please describe all details by voice.");
+    }
+
+    #[test]
+    fn returns_empty_cleaned_body_for_bare_session_addresses_and_preserves_body_for_non_bare() {
+        let now = Utc::now();
+        let make = |peer: &str,
+                    harness: HarnessKind,
+                    project: &str,
+                    title: &str,
+                    nickname: Option<&str>| RoutableSession {
+            id: format!("voxloop:{peer}"),
+            peer: peer.to_string(),
+            harness,
+            host: "dev-box".to_string(),
+            project: project.to_string(),
+            title: Some(title.to_string()),
+            nickname: nickname.map(str::to_string),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        };
+        let sessions = vec![
+            make("agy-voxloop-c658", HarnessKind::Agy, "voxloop", "VoxLoop", None),
+            make(
+                "agy-growth-9419",
+                HarnessKind::Agy,
+                "acme-platform",
+                "Growth Dashboard",
+                None,
+            ),
+            make(
+                "claude-mobile-fcc3",
+                HarnessKind::Claude,
+                "mobile-designer",
+                "Mobile Designer",
+                Some("Scotty"),
+            ),
+            make(
+                "agy-main-ws",
+                HarnessKind::Agy,
+                "workspace",
+                "Main Workspace",
+                None,
+            ),
+            make(
+                "agy-agent-bus-1111",
+                HarnessKind::Agy,
+                "agent-bus",
+                "Agent Bus",
+                None,
+            ),
+        ];
+
+        // Bare session names (with optional greeting lead-ins, wrapper words, and trailing punctuation)
+        // must return explicit_address=true, address_phrase=Some(...), and cleaned_body="".
+        for (utterance, expected_peer) in [
+            ("VoxLoop", "agy-voxloop-c658"),
+            ("VoxLoop.", "agy-voxloop-c658"),
+            ("VoxLoop:", "agy-voxloop-c658"),
+            ("Hey VoxLoop", "agy-voxloop-c658"),
+            ("Hey VoxLoop.", "agy-voxloop-c658"),
+            ("Hey VoxLoop,", "agy-voxloop-c658"),
+            ("Hi, VoxLoop!", "agy-voxloop-c658"),
+            ("The VoxLoop session", "agy-voxloop-c658"),
+            ("My VoxLoop tab.", "agy-voxloop-c658"),
+            ("Growth Dashboard", "agy-growth-9419"),
+            ("Growth Dashboard.", "agy-growth-9419"),
+            ("Hey Growth Dashboard.", "agy-growth-9419"),
+            ("Scotty", "claude-mobile-fcc3"),
+            ("Scotty.", "claude-mobile-fcc3"),
+            ("Hey Scotty", "claude-mobile-fcc3"),
+            ("Mobile Designer", "claude-mobile-fcc3"),
+            ("Main Workspace", "agy-main-ws"),
+            ("Agent Bus", "agy-agent-bus-1111"),
+            ("Main no wait, VoxLoop.", "agy-voxloop-c658"),
+        ] {
+            let resp = match_dispatch_at_with_fallback(
+                utterance,
+                &sessions,
+                now,
+                Some("Main Workspace"),
+                Some("agy-growth-9419"),
+                Some(10),
+            );
+            assert_eq!(
+                resp.matched
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("expected match for bare '{utterance}'"))
+                    .session
+                    .peer,
+                expected_peer,
+                "wrong peer for bare '{utterance}'"
+            );
+            assert!(
+                resp.explicit_address,
+                "expected explicit_address=true for bare '{utterance}'"
+            );
+            assert_eq!(
+                resp.address_phrase.as_deref(),
+                Some(utterance),
+                "expected address_phrase for bare '{utterance}'"
+            );
+            assert_eq!(
+                resp.cleaned_body, "",
+                "expected empty cleaned_body for bare '{utterance}', got '{}'",
+                resp.cleaned_body
+            );
+        }
+
+        // Non-bare utterances with action/stopword/answer/preposition/second-sentence content
+        // must NEVER return an empty cleaned_body.
+        for (utterance, expected_peer, expected_body) in [
+            ("VoxLoop check", "agy-voxloop-c658", "VoxLoop check"),
+            ("VoxLoop yes", "agy-voxloop-c658", "VoxLoop yes"),
+            ("VoxLoop wait", "agy-voxloop-c658", "VoxLoop wait"),
+            ("VoxLoop what", "agy-voxloop-c658", "VoxLoop what"),
+            ("VoxLoop ok", "agy-voxloop-c658", "VoxLoop ok"),
+            ("VoxLoop okay", "agy-voxloop-c658", "VoxLoop okay"),
+            ("VoxLoop hello", "agy-voxloop-c658", "VoxLoop hello"),
+            ("Okay, VoxLoop", "agy-voxloop-c658", "Okay, VoxLoop"),
+            ("Agent Bus check", "agy-agent-bus-1111", "Agent Bus check"),
+            (
+                "Growth Dashboard how",
+                "agy-growth-9419",
+                "Growth Dashboard how",
+            ),
+            (
+                "Growth Dashboard for today",
+                "agy-growth-9419",
+                "Growth Dashboard for today",
+            ),
+            (
+                "VoxLoop. Check the build.",
+                "agy-voxloop-c658",
+                "Check the build.",
+            ),
+            (
+                "VoxLoop? Check the build.",
+                "agy-voxloop-c658",
+                "VoxLoop? Check the build.",
+            ),
+            (
+                "VoxLoop, check the build",
+                "agy-voxloop-c658",
+                "check the build",
+            ),
+        ] {
+            let resp = match_dispatch_at(utterance, &sessions, now);
+            assert_eq!(
+                resp.matched
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("expected match for '{utterance}'"))
+                    .session
+                    .peer,
+                expected_peer,
+                "wrong peer for '{utterance}'"
+            );
+            assert!(
+                resp.explicit_address,
+                "expected explicit_address=true for '{utterance}'"
+            );
+            assert_eq!(
+                resp.cleaned_body, expected_body,
+                "unexpected cleaned_body for '{utterance}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_dispatch_preserves_empty_cleaned_body_only_for_explicit_bare_address() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let next_response = Arc::new(Mutex::new(json!({
+            "peer": "agy-voxloop-c658",
+            "explicit_address": true,
+            "cleaned_body": "",
+            "reason": "bare session switch"
+        })));
+        let state = next_response.clone();
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                let state = state.clone();
+                async move {
+                    let payload = state.lock().unwrap().clone();
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": payload.to_string()
+                            }
+                        }]
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let now = Utc::now();
+        let sessions = sample_sessions(now);
+        let stage1 = match_dispatch_at("Box loop", &sessions, now);
+        let base_url = format!("http://{addr}");
+        let cfg = DispatchLlmConfig {
+            base_url: &base_url,
+            model: "test-model",
+            api_key: None,
+            timeout_ms: 2000,
+        };
+
+        // 1. Explicit bare address from LLM keeps cleaned_body="" and sets address_phrase.
+        let bare = match_dispatch_via_llm(&cfg, "Box loop", &sessions, None, None, &stage1)
+            .await
+            .expect("expected LLM bare match");
+        assert!(bare.explicit_address);
+        assert_eq!(bare.address_phrase.as_deref(), Some("Box loop"));
+        assert_eq!(bare.cleaned_body, "");
+        assert_eq!(bare.matched.unwrap().session.peer, "agy-voxloop-c658");
+
+        // 2. Non-explicit LLM route with empty cleaned_body still falls back to original transcript.
+        *next_response.lock().unwrap() = json!({
+            "peer": "agy-voxloop-c658",
+            "explicit_address": false,
+            "cleaned_body": "",
+            "reason": "active notify reply"
+        });
+        let unaddressed =
+            match_dispatch_via_llm(&cfg, "Yes go ahead", &sessions, Some("agy-voxloop-c658"), Some(5), &stage1)
+                .await
+                .expect("expected LLM non-explicit match");
+        assert!(!unaddressed.explicit_address);
+        assert!(unaddressed.address_phrase.is_none());
+        assert_eq!(unaddressed.cleaned_body, "Yes go ahead");
     }
 }

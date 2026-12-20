@@ -120,56 +120,120 @@
     </div>
   </div>
 
-  <div class="vi-view-switch" role="group" aria-label="View mode" data-no-drag>
-    <button
-      type="button"
-      class="vi-view-btn"
-      data-no-drag
-      aria-pressed={!store.settingsOpen && store.viewMode === 'inbox'}
-      title="Queue & Inbox view"
-      onclick={() => store.setViewMode('inbox')}
-    >
-      <svg
-        class="vi-view-ico"
-        width="12"
-        height="12"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2.1"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
+  <div class="vi-head-center" data-no-drag>
+    <div class="vi-view-switch" role="group" aria-label="View mode" data-no-drag>
+      <button
+        type="button"
+        class="vi-view-btn"
+        data-no-drag
+        aria-pressed={!store.settingsOpen && store.viewMode === 'inbox'}
+        title="Queue & Inbox view"
+        onclick={() => store.setViewMode('inbox')}
       >
-        <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
-        <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
-      </svg>
-      <span>Inbox</span>
-    </button>
-    <button
-      type="button"
-      class="vi-view-btn"
-      data-no-drag
-      aria-pressed={!store.settingsOpen && store.viewMode === 'chat'}
-      title="Fixed-order Conversations view"
-      onclick={() => store.setViewMode('chat')}
-    >
-      <svg
-        class="vi-view-ico"
-        width="12"
-        height="12"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2.1"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
+        <svg
+          class="vi-view-ico"
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.1"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+          <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+        </svg>
+        <span>Inbox</span>
+      </button>
+      <button
+        type="button"
+        class="vi-view-btn"
+        data-no-drag
+        aria-pressed={!store.settingsOpen && store.viewMode === 'chat'}
+        title="Fixed-order Conversations view"
+        onclick={() => store.setViewMode('chat')}
       >
-        <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-      </svg>
-      <span>Chat</span>
-    </button>
+        <svg
+          class="vi-view-ico"
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.1"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+        </svg>
+        <span>Chat</span>
+      </button>
+    </div>
+
+    {#if store.viewMode === 'chat' && !store.settingsOpen}
+      <div class="vi-follow-group" role="group" aria-label="Auto-follow chat" data-no-drag>
+        <span class="vi-follow-caption" aria-hidden="true">Auto-follow</span>
+        <div class="vi-follow-pills">
+          <button
+            type="button"
+            class="vi-follow-btn"
+            data-no-drag
+            aria-pressed={store.settings.chatFollowOutgoing}
+            aria-label="Auto-switch chat to sessions you message"
+            title="Auto-switch chat to sessions you message (click to toggle)"
+            onclick={() =>
+              store.updateSettings({ chatFollowOutgoing: !store.settings.chatFollowOutgoing })}
+          >
+            <svg
+              class="vi-follow-ico"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="7" y1="17" x2="17" y2="7" />
+              <polyline points="8 7 17 7 17 16" />
+            </svg>
+            <span class="vi-follow-label">Sent</span>
+          </button>
+          <button
+            type="button"
+            class="vi-follow-btn"
+            data-no-drag
+            aria-pressed={store.settings.chatFollowIncoming}
+            aria-label="Auto-switch chat when an agent replies"
+            title="Auto-switch chat when an agent replies (click to toggle)"
+            onclick={() =>
+              store.updateSettings({ chatFollowIncoming: !store.settings.chatFollowIncoming })}
+          >
+            <svg
+              class="vi-follow-ico"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <line x1="17" y1="7" x2="7" y2="17" />
+              <polyline points="16 17 7 17 7 8" />
+            </svg>
+            <span class="vi-follow-label">Replies</span>
+          </button>
+        </div>
+      </div>
+    {/if}
   </div>
 
   <div class="vi-tools">
@@ -369,6 +433,14 @@
     flex-shrink: 0;
   }
 
+  .vi-head-center {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
   .vi-view-switch {
     display: inline-flex;
     align-items: center;
@@ -378,6 +450,72 @@
     border: 1px solid var(--vi-border);
     gap: 2px;
     flex-shrink: 0;
+  }
+
+  .vi-follow-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .vi-follow-caption {
+    display: none;
+    font-size: 11px;
+    font-weight: 560;
+    color: var(--vi-faint);
+    white-space: nowrap;
+  }
+
+  .vi-follow-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .vi-follow-btn {
+    appearance: none;
+    border: 1px solid var(--vi-border);
+    background: var(--vi-well);
+    color: var(--vi-muted);
+    font-size: 11px;
+    font-weight: 580;
+    line-height: 1.2;
+    padding: 4px 8px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .vi-follow-btn:hover {
+    background: var(--vi-well-hover);
+    color: var(--vi-ink);
+  }
+
+  .vi-follow-btn[aria-pressed='true'] {
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+    border-color: color-mix(in srgb, var(--vi-accent) 34%, var(--vi-border));
+  }
+
+  .vi-follow-btn[aria-pressed='true']:hover {
+    background: color-mix(in srgb, var(--vi-accent) 18%, var(--vi-surface));
+    color: var(--vi-accent);
+    border-color: color-mix(in srgb, var(--vi-accent) 46%, var(--vi-border));
+  }
+
+  .vi-follow-ico {
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .vi-follow-btn[aria-pressed='true'] .vi-follow-ico {
+    opacity: 1;
   }
 
   .vi-view-btn {
@@ -421,6 +559,53 @@
   .vi-speaker-ico {
     display: none;
     flex-shrink: 0;
+  }
+
+  @media (min-width: 580px) and (max-width: 740px) {
+    .vi-follow-label {
+      display: none;
+    }
+
+    .vi-follow-btn {
+      padding: 4px 6px;
+      gap: 0;
+    }
+
+    .vi-speaker-suffix {
+      display: none;
+    }
+  }
+
+  @media (max-width: 579px) {
+    .vi-head {
+      flex-wrap: wrap;
+      row-gap: 6px;
+    }
+
+    .vi-brand {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+
+    .vi-head-center {
+      display: contents;
+    }
+
+    .vi-follow-group {
+      order: 3;
+      flex: 1 0 100%;
+      justify-content: space-between;
+      padding-top: 2px;
+    }
+
+    .vi-follow-caption {
+      display: inline;
+    }
+
+    .vi-follow-btn {
+      padding: 3.5px 8px;
+      font-size: 11px;
+    }
   }
 
   @media (max-width: 560px) {

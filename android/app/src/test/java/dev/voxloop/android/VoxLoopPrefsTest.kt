@@ -172,6 +172,39 @@ class VoxLoopPrefsTest {
         assertEquals("", thirdSession.screenshotFolderUri)
     }
 
+    @Test
+    fun heardNotifyIdsPersistBoundedFifoAndClearOnlyWhenServerUrlChanges() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        firstSession.serverUrl = "https://server-a.example.com"
+        assertTrue(firstSession.heardNotifyIds.isEmpty())
+
+        val ids = (1..140).map { "msg-$it" }
+        firstSession.heardNotifyIds = ids
+
+        val secondSession = VoxLoopPrefs(backing)
+        val restored = secondSession.heardNotifyIds
+        assertEquals(VoxLoopPrefs.MAX_PERSISTED_HEARD_NOTIFY_IDS, restored.size)
+        assertEquals("msg-13", restored.first())
+        assertEquals("msg-140", restored.last())
+
+        // Re-saving same server URL (with trailing slash difference) or changing token preserves heard IDs.
+        secondSession.serverUrl = "https://server-a.example.com/"
+        secondSession.token = "new-token-123"
+        assertEquals(restored, VoxLoopPrefs(backing).heardNotifyIds)
+
+        // Switching to a different server URL clears heard IDs.
+        secondSession.serverUrl = "https://server-b.example.com"
+        assertTrue(VoxLoopPrefs(backing).heardNotifyIds.isEmpty())
+
+        // Clearing server URL (logout/reset) also clears heard IDs.
+        secondSession.heardNotifyIds = listOf("msg-x", "msg-y")
+        assertEquals(listOf("msg-x", "msg-y"), VoxLoopPrefs(backing).heardNotifyIds)
+        secondSession.serverUrl = ""
+        assertTrue(VoxLoopPrefs(backing).heardNotifyIds.isEmpty())
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

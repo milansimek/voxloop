@@ -25,6 +25,8 @@ import {
 } from './types';
 import { encodeMonoWav16k } from './vad.svelte';
 import {
+  isBareSessionAddress,
+  isPotentialBareSessionAddress,
   parseSwitchChatCommand,
   resolveMatchedSwitchSession,
 } from './voiceCommands';
@@ -74,6 +76,7 @@ export interface PttControllerHooks {
   onNotice?: (text: string, tone?: 'info' | 'ok' | 'error') => void;
   getSessions: () => RoutableSession[];
   refreshSessions: () => Promise<RoutableSession[]>;
+  hasPendingAttachments?: () => boolean;
   canRecord: () => boolean;
   onBeforeRecord: () => void;
   onCommitReply: (
@@ -448,7 +451,8 @@ export class PttController {
   async commitPreview(): Promise<void> {
     if (this.phase !== 'preview' || this.submitting) return;
     const text = this.previewText.trim();
-    if (!text) {
+    const hasAttachments = this.hooks.hasPendingAttachments?.() ?? false;
+    if (!text && !hasAttachments) {
       this.cancelPreview();
       return;
     }
@@ -1155,6 +1159,14 @@ export class PttController {
         if (rerouted) {
           return;
         }
+      } else if (
+        !(this.hooks.hasPendingAttachments?.() ?? false) &&
+        isPotentialBareSessionAddress(trimmed)
+      ) {
+        const switched = await this.tryBareSessionSwitch(trimmed);
+        if (switched) {
+          return;
+        }
       }
 
       if (!this.hooks.canCommitReply(lockedReply)) {
@@ -1219,6 +1231,25 @@ export class PttController {
     }
   }
 
+  private async tryBareSessionSwitch(transcript: string): Promise<boolean> {
+    if (this.hooks.hasPendingAttachments?.()) return false;
+    if (!isPotentialBareSessionAddress(transcript)) return false;
+    this.phase = 'matching';
+    this.error = null;
+    try {
+      const res = await matchDispatchTarget(this.hooks.getBaseUrl(), transcript);
+      const bareTarget = isBareSessionAddress(res, false);
+      if (!bareTarget) return false;
+      this.lockedCapture = null;
+      this.clearDispatchState();
+      this.phase = 'idle';
+      this.hooks.onSwitchChat?.(bareTarget);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async tryReplySmartOverride(
     transcript: string,
     lockedReply: LockedReplyMessageSnapshot,
@@ -1243,6 +1274,18 @@ export class PttController {
             }
           : undefined,
       );
+
+      const hasAttachments = this.hooks.hasPendingAttachments?.() ?? false;
+      if (allowAutoSendZero && !hasAttachments && isPotentialBareSessionAddress(transcript)) {
+        const bareTarget = isBareSessionAddress(res, false);
+        if (bareTarget) {
+          this.lockedCapture = null;
+          this.clearDispatchState();
+          this.phase = 'idle';
+          this.hooks.onSwitchChat?.(bareTarget);
+          return true;
+        }
+      }
 
       let targetSession: RoutableSession | null = null;
       let body = '';
@@ -1294,8 +1337,9 @@ export class PttController {
       const routingNote = isSticky
         ? '60s lock'
         : (formatMatchReason(res, targetSession) ?? 'explicit address');
+      const canSendBody = Boolean(body) || hasAttachments;
 
-      if (allowAutoSendZero && previewSecs === 0 && body) {
+      if (allowAutoSendZero && previewSecs === 0 && canSendBody) {
         const ok = await this.hooks.onCommitDispatch(targetSession, body, {
           routingNote,
         });
@@ -1309,7 +1353,7 @@ export class PttController {
         return true;
       }
 
-      if (body) {
+      if (canSendBody) {
         const durationSecs: PreviewSecs =
           !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
         this.enterPreview(body, durationSecs);
@@ -1401,8 +1445,17 @@ export class PttController {
 
     const previewSecs = this.hooks.getPreviewSecs();
     const pinned = lockedSnapshot?.pinnedDispatchTarget ?? null;
+    const hasAttachments = this.hooks.hasPendingAttachments?.() ?? false;
 
     if (pinned) {
+      if (!forcePaused && allowAutoSendZero && !hasAttachments && isPotentialBareSessionAddress(transcript)) {
+        const switched = await this.tryBareSessionSwitch(transcript);
+        if (switched) {
+          return;
+        }
+        this.phase = 'matching';
+        this.previewMode = 'dispatch';
+      }
       this.dispatchMatch = null;
       this.dispatchCandidates = [];
       this.addressPhrase = null;
@@ -1436,6 +1489,17 @@ export class PttController {
       const res = await matchDispatchTarget(this.hooks.getBaseUrl(), transcript);
       if (!hadSessions) {
         await sessionsPromise;
+      }
+
+      if (!forcePaused && allowAutoSendZero) {
+        const bareTarget = isBareSessionAddress(res, hasAttachments);
+        if (bareTarget) {
+          this.lockedCapture = null;
+          this.clearDispatchState();
+          this.phase = 'idle';
+          this.hooks.onSwitchChat?.(bareTarget);
+          return;
+        }
       }
 
       this.dispatchMatch = res;
@@ -1474,8 +1538,9 @@ export class PttController {
       }
 
       const finalBody = forcePaused ? body || transcript : body;
+      const canSendBody = Boolean(finalBody) || hasAttachments;
 
-      if (!forcePaused && allowAutoSendZero && previewSecs === 0 && this.selectedTarget && finalBody) {
+      if (!forcePaused && allowAutoSendZero && previewSecs === 0 && this.selectedTarget && canSendBody) {
         const ok = await this.hooks.onCommitDispatch(
           this.selectedTarget,
           finalBody,
@@ -1491,7 +1556,7 @@ export class PttController {
         return;
       }
 
-      if (!forcePaused && this.selectedTarget && finalBody) {
+      if (!forcePaused && this.selectedTarget && canSendBody) {
         const durationSecs: PreviewSecs =
           !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
         this.enterPreview(finalBody, durationSecs);

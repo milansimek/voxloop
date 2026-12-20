@@ -1523,6 +1523,17 @@ export class VoxLoopStore {
     this.pendingAttachments = [];
   }
 
+  private pruneConsumedPendingAttachments(attachments: AttachmentRef[] | undefined): void {
+    if (!attachments || attachments.length === 0 || this.pendingAttachments.length === 0) {
+      return;
+    }
+    const sentIds = new Set(attachments.map((a) => a.id));
+    const next = this.pendingAttachments.filter((a) => !sentIds.has(a.id));
+    if (next.length !== this.pendingAttachments.length) {
+      this.pendingAttachments = next;
+    }
+  }
+
   async addAttachmentFromBlob(blob: Blob, filename?: string): Promise<AttachmentRef | null> {
     if (!this.canCompose) {
       this.showToast('Configure server URL before attaching files.', 'error');
@@ -2972,6 +2983,14 @@ export class VoxLoopStore {
         );
         this.messages = this.sortMessages(event.messages);
         this.dispatches = this.sortDispatches(event.dispatches ?? []);
+        if (this.pendingAttachments.length > 0) {
+          for (const msg of this.messages) {
+            this.pruneConsumedPendingAttachments(msg.reply_attachments);
+          }
+          for (const disp of this.dispatches) {
+            this.pruneConsumedPendingAttachments(disp.attachments);
+          }
+        }
         this.devices = event.devices;
         this.activeSpeakerDeviceId = event.active_speaker_device_id;
         this.setUnreadCount(event.unread_count);
@@ -3061,6 +3080,7 @@ export class VoxLoopStore {
 
       case 'message_replied': {
         this.upsertMessage(event.message);
+        this.pruneConsumedPendingAttachments(event.message.reply_attachments);
         this.setUnreadCount(event.unread_count);
         this.messageRemovedListener?.(event.message.id);
         this.advanceSelectionAfterResolve(event.message.id);
@@ -3077,6 +3097,7 @@ export class VoxLoopStore {
 
       case 'dispatch_sent': {
         this.upsertDispatch(event.dispatch);
+        this.pruneConsumedPendingAttachments(event.dispatch.attachments);
         break;
       }
 

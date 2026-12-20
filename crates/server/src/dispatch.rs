@@ -1568,26 +1568,46 @@ fn score_one_session(
     // "fox loop" vs "voxloop" / "VoxLoop").
     if is_target_clause && !unique_query.is_empty() {
         let query_joined = unique_query.concat();
+        let non_harness_joined: String = unique_query
+            .iter()
+            .filter(|qt| match_field_score(qt, &harness_tokens, 40, 28, 34, 24, true, false) == 0)
+            .copied()
+            .collect();
         let nickname_joined = nickname_tokens.concat();
         let project_joined = project_tokens.concat();
         let peer_joined = peer_tokens.concat();
         let title_joined = title_tokens.concat();
 
         if !query_joined.is_empty() {
+            let project_phrase = if (!project_is_generic || allow_full_fuzzy)
+                && query_joined == project_joined
+            {
+                Some(query_joined.as_str())
+            } else if (!project_is_generic || allow_full_fuzzy)
+                && !non_harness_joined.is_empty()
+                && non_harness_joined != query_joined
+                && non_harness_joined == project_joined
+            {
+                Some(non_harness_joined.as_str())
+            } else {
+                None
+            };
+
             if !nickname_joined.is_empty() && query_joined == nickname_joined {
                 lexical_score = lexical_score.saturating_add(95);
                 matched_tokens = unique_query.len();
                 matched_nickname = true;
                 best_field = Some("name");
-            } else if (!project_is_generic || allow_full_fuzzy) && query_joined == project_joined {
+            } else if let Some(phrase) = project_phrase {
                 lexical_score = lexical_score.saturating_add(80);
                 // When multiple sessions share the same project repo (e.g. "mobile-designer"),
                 // break ties in favor of the session whose own title or peer name also matches
-                // the spoken address (e.g. "Mobile designer 3D" vs "Designer Magento integration").
-                if query_joined.len() >= 4 && !title_joined.is_empty() && title_joined.contains(&query_joined) {
+                // the spoken address (e.g. "Mobile designer 3D" / "Cloud Mobile Designer" vs
+                // "Designer Magento integration").
+                if phrase.len() >= 4 && !title_joined.is_empty() && title_joined.contains(phrase) {
                     lexical_score = lexical_score.saturating_add(35);
                 }
-                if query_joined.len() >= 4 && !peer_joined.is_empty() && peer_joined.contains(&query_joined) {
+                if phrase.len() >= 4 && !peer_joined.is_empty() && peer_joined.contains(phrase) {
                     lexical_score = lexical_score.saturating_add(25);
                 }
                 matched_tokens = unique_query.len();
@@ -3113,5 +3133,47 @@ mod tests {
                 guard.matched
             );
         }
+    }
+
+    #[test]
+    fn breaks_sibling_project_tie_when_harness_prefix_precedes_project_name() {
+        let now = Utc::now();
+        let make = |peer: &str, title: &str| RoutableSession {
+            id: format!("voxloop:{peer}"),
+            peer: peer.to_string(),
+            harness: HarnessKind::Claude,
+            host: "dev-box".to_string(),
+            project: "mobile-designer".to_string(),
+            title: Some(title.to_string()),
+            nickname: None,
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        };
+        let sessions = vec![
+            make("claude-mobile-designer", "Mobile designer 3D"),
+            make("claude-designer-magento", "Designer Magento integration"),
+            make("claude-designer-review", "Designer code maturity review"),
+        ];
+
+        let resp = match_dispatch_at(
+            "Cloud Mobile Designer, please describe all details by voice.",
+            &sessions,
+            now,
+        );
+        assert_eq!(
+            resp.matched
+                .as_ref()
+                .expect("expected claude-mobile-designer match")
+                .session
+                .peer,
+            "claude-mobile-designer"
+        );
+        assert!(resp.explicit_address);
+        assert_eq!(resp.cleaned_body, "please describe all details by voice.");
     }
 }

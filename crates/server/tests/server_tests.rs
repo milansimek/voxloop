@@ -41,7 +41,7 @@ use voxloop_server::push::{WebPushManager, encrypt_aes128gcm};
 use voxloop_server::routes::build_router;
 use voxloop_server::state::AppState;
 use voxloop_server::store::{Store, StoredPushSubscription};
-use voxloop_server::stt::{decode_audio_to_pcm16k, passes_speech_gate};
+use voxloop_server::stt::{SttService, decode_audio_to_pcm16k, passes_speech_gate};
 use voxloop_server::tts::{
     CompositeTtsProvider, SynthesizeOptions, TtsProvider, prepend_silence_to_audio,
 };
@@ -68,6 +68,10 @@ fn test_config(tmp: &TempDir, token: Option<&str>, tts_provider: TtsProviderKind
         dispatch_llm_model: None,
         dispatch_llm_api_key: None,
         dispatch_llm_timeout_ms: 1500,
+        stt_base_url: None,
+        stt_api_key: None,
+        stt_model: "whisper-large-v3-turbo".to_string(),
+        stt_timeout_secs: 15,
     }
 }
 
@@ -1307,7 +1311,6 @@ async fn replying_to_notify_message_forwards_dispatch_to_agent_peer() {
 #[tokio::test]
 async fn voice_control_catalog_config_persistence_and_preview_cache() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let synth_calls = Arc::new(AtomicUsize::new(0));
     let synth_calls_clone = Arc::clone(&synth_calls);
@@ -1369,7 +1372,7 @@ async fn voice_control_catalog_config_persistence_and_preview_cache() {
         "mock-qwen3-tts",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -1581,7 +1584,6 @@ async fn wait_for_message_audio(
 
 #[tokio::test]
 async fn bluetooth_lead_in_and_new_message_intro_announcement() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     // 1. Direct ffmpeg helper checks with real 100ms WAV input
     let sample_wav = make_silent_wav_16k(1600);
@@ -1630,7 +1632,7 @@ async fn bluetooth_lead_in_and_new_message_intro_announcement() {
         "mock-tts",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -2300,7 +2302,6 @@ async fn dispatch_default_target_config_persists_routes_unaddressed_and_clears()
 
 #[tokio::test]
 async fn per_voice_speed_config_persists_forwards_to_tts_and_resets() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured_bodies);
@@ -2361,7 +2362,7 @@ async fn per_voice_speed_config_persists_forwards_to_tts_and_resets() {
         "mock-tts",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -2621,7 +2622,6 @@ async fn per_voice_speed_config_persists_forwards_to_tts_and_resets() {
 #[tokio::test]
 async fn parallel_intro_playback_sse_audio_ready_cache_hit_and_migration() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     // 1. Verify idempotent ALTER TABLE migration for pre-existing messages table lacking intro columns
     let mig_tmp = TempDir::new().unwrap();
@@ -2710,7 +2710,7 @@ async fn parallel_intro_playback_sse_audio_ready_cache_hit_and_migration() {
         "mock-tts",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -2825,7 +2825,6 @@ async fn parallel_intro_playback_sse_audio_ready_cache_hit_and_migration() {
 
 #[tokio::test]
 async fn live_tts_model_switching_and_model_aware_audio_cache() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     #[derive(Clone)]
     struct MockSidecarState {
@@ -2936,7 +2935,7 @@ async fn live_tts_model_switching_and_model_aware_audio_cache() {
         "stale-startup-model",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -3391,7 +3390,6 @@ async fn message_links_round_trip_and_validate_schemes() {
 
 #[tokio::test]
 async fn per_message_speed_override_forwards_to_tts_and_isolates_audio_cache() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured_bodies);
@@ -3427,7 +3425,7 @@ async fn per_message_speed_override_forwards_to_tts_and_isolates_audio_cache() {
         "mock-tts",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -4105,7 +4103,6 @@ async fn per_session_voice_override_persistence_precedence_and_last_voice_id() {
 #[tokio::test]
 async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_toggle() {
     use std::collections::HashSet;
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let captured_inputs: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured_inputs);
@@ -4144,7 +4141,7 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
         "mock-tts",
         Some("nova_warm".to_string()),
     ));
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let state = AppState::with_components(config, store, Some(tts), stt, push)
         .with_agent_bus_enabled(false);
@@ -4508,7 +4505,6 @@ async fn friendly_agent_callsigns_auto_assign_override_self_rename_intro_and_tog
 
 #[tokio::test]
 async fn pause_preset_config_validation_upstream_forwarding_and_cache_isolation() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = Arc::clone(&captured_bodies);
@@ -4560,7 +4556,7 @@ async fn pause_preset_config_validation_upstream_forwarding_and_cache_isolation(
     config.default_voice = Some("nova_warm".to_string());
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let tts: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{tts_addr}"),
         None,
@@ -4837,7 +4833,6 @@ async fn pause_preset_config_validation_upstream_forwarding_and_cache_isolation(
 
 #[tokio::test]
 async fn composite_tts_merges_catalog_routes_voices_and_isolates_caches() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let qwen_active_model: Arc<Mutex<String>> = Arc::new(Mutex::new("qwen3-tts-0.6b".to_string()));
     let qwen_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4948,7 +4943,7 @@ async fn composite_tts_merges_catalog_routes_voices_and_isolates_caches() {
     let config = test_config(&tmp, None, TtsProviderKind::OpenaiCompat);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{qwen_addr}"),
         None,
@@ -5246,7 +5241,6 @@ async fn composite_tts_merges_catalog_routes_voices_and_isolates_caches() {
 
 #[tokio::test]
 async fn composite_tts_catalog_falls_back_to_secondary_when_primary_unavailable() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let failing_qwen = Router::new().route(
         "/v1/audio/voices",
@@ -5262,7 +5256,7 @@ async fn composite_tts_catalog_falls_back_to_secondary_when_primary_unavailable(
     let config = test_config(&tmp, None, TtsProviderKind::OpenaiCompat);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{qwen_addr}"),
         None,
@@ -5303,7 +5297,6 @@ async fn composite_tts_catalog_falls_back_to_secondary_when_primary_unavailable(
 #[tokio::test]
 async fn google_chirp_voices_endpoint_discovers_and_caches_live_catalog() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let voices_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&voices_hits);
@@ -5361,7 +5354,7 @@ async fn google_chirp_voices_endpoint_discovers_and_caches_live_catalog() {
     let config = test_config(&tmp, None, TtsProviderKind::GoogleChirp);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let google: Arc<dyn TtsProvider> = Arc::new(GoogleChirpProvider::new(
         format!("http://{google_addr}"),
         GoogleTtsAuth::ApiKey("test-key".to_string()),
@@ -5411,7 +5404,6 @@ async fn google_chirp_voices_endpoint_discovers_and_caches_live_catalog() {
 
 #[tokio::test]
 async fn google_chirp_ssml_and_pause_preset_isolation_end_to_end() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let google_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let calls_clone = Arc::clone(&google_calls);
@@ -5437,7 +5429,7 @@ async fn google_chirp_ssml_and_pause_preset_isolation_end_to_end() {
     let config = test_config(&tmp, None, TtsProviderKind::GoogleChirp);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let google: Arc<dyn TtsProvider> = Arc::new(GoogleChirpProvider::new(
         format!("http://{google_addr}"),
         GoogleTtsAuth::ApiKey("test-key".to_string()),
@@ -5539,7 +5531,6 @@ async fn google_chirp_ssml_and_pause_preset_isolation_end_to_end() {
 
 #[tokio::test]
 async fn per_session_speed_override_config_precedence_and_composite_tts_forwarding() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let qwen_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let google_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5587,7 +5578,7 @@ async fn per_session_speed_override_config_precedence_and_composite_tts_forwardi
     config.lead_in_ms = 0;
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{qwen_addr}"),
         None,
@@ -5898,7 +5889,6 @@ async fn per_session_speed_override_config_precedence_and_composite_tts_forwardi
 
 #[tokio::test]
 async fn voice_preview_honors_optional_speed_and_isolates_cache() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let qwen_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let google_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5945,7 +5935,7 @@ async fn voice_preview_honors_optional_speed_and_isolates_cache() {
     let config = test_config(&tmp, None, TtsProviderKind::OpenaiCompat);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{qwen_addr}"),
         None,
@@ -6125,7 +6115,6 @@ async fn voice_preview_honors_optional_speed_and_isolates_cache() {
 
 #[tokio::test]
 async fn bundled_static_voice_previews_serve_instantly_and_bypass_on_custom_params() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let qwen_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let google_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -6212,7 +6201,7 @@ async fn bundled_static_voice_previews_serve_instantly_and_bypass_on_custom_para
     config.voice_previews_dir = Some(previews_dir);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     // Active Qwen model is 1.7B-Base
     let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{qwen_addr}"),
@@ -7588,14 +7577,15 @@ fn make_tone_wav_16k(num_samples: u32) -> Vec<u8> {
 
 #[tokio::test]
 async fn custom_stt_dictionary_persists_guards_csrf_and_rewrites_transcribe_preserving_raw_text() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, None, TtsProviderKind::None);
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
     let raw_transcript = "Um, check anti-gravity and main claw on tail scale, please.";
-    let stt = Arc::new(ParakeetOrtEngine::with_mock_transcript(raw_transcript));
+    let stt = Arc::new(SttService::local_only(
+        voxloop_server::stt::parakeet::ParakeetOrtEngine::with_mock_transcript(raw_transcript),
+    ));
     let state = AppState::with_components(config, store, None, stt, push)
         .with_agent_bus_enabled(false);
     let app = build_router(state);
@@ -7772,7 +7762,6 @@ async fn custom_stt_dictionary_persists_guards_csrf_and_rewrites_transcribe_pres
 
 #[tokio::test]
 async fn preferred_voice_provider_policy_filters_catalog_and_routes_messages() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let qwen_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let google_calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -7886,7 +7875,7 @@ async fn preferred_voice_provider_policy_filters_catalog_and_routes_messages() {
     config.intro_voice = None;
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let primary: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{qwen_addr}"),
         None,
@@ -8229,7 +8218,7 @@ async fn preferred_voice_provider_policy_filters_catalog_and_routes_messages() {
         .unwrap();
     let local_push =
         WebPushManager::load_or_generate(&local_store, local_cfg.vapid_subject.clone()).unwrap();
-    let local_stt = Arc::new(ParakeetOrtEngine::new(local_cfg.parakeet_dir()));
+    let local_stt = Arc::new(SttService::new(&local_cfg));
     let local_state = AppState::with_components(local_cfg, local_store, None, local_stt, local_push)
         .with_agent_bus_enabled(false);
     let local_app = build_router(local_state);
@@ -9505,7 +9494,6 @@ async fn device_auto_prune_removes_stale_offline_and_preserves_online() {
 
 #[tokio::test]
 async fn assigned_voice_and_style_hint_propagate_to_register_create_and_wait_responses() {
-    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
 
     let mock_tts = Router::new()
         .route(
@@ -9563,7 +9551,7 @@ async fn assigned_voice_and_style_hint_propagate_to_register_create_and_wait_res
     config.intro_voice = None;
     let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
     let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
-    let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+    let stt = Arc::new(SttService::new(&config));
     let tts: Arc<dyn TtsProvider> = Arc::new(OpenAiCompatProvider::new(
         format!("http://{tts_addr}"),
         None,
@@ -10899,4 +10887,215 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
         .await
         .unwrap();
     assert_eq!(csrf_result.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn remote_openai_compat_stt_sends_session_and_dictionary_prompt_and_falls_back_on_error() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use voxloop_server::stt::openai_compat::OpenAiCompatStt;
+    use voxloop_server::stt::parakeet::ParakeetOrtEngine;
+
+    let fail_remote = Arc::new(AtomicBool::new(false));
+    let seen_prompt: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let fail_clone = Arc::clone(&fail_remote);
+    let prompt_clone = Arc::clone(&seen_prompt);
+    let auth_clone = Arc::clone(&seen_auth);
+
+    let mock_stt_app = Router::new().route(
+        "/v1/audio/transcriptions",
+        post(move |headers: HeaderMap, mut multipart: axum::extract::Multipart| {
+            let fail = Arc::clone(&fail_clone);
+            let prompt_slot = Arc::clone(&prompt_clone);
+            let auth_slot = Arc::clone(&auth_clone);
+            async move {
+                if fail.load(Ordering::SeqCst) {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({ "error": "temporary overload" })),
+                    );
+                }
+
+                *auth_slot.lock().unwrap() = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+
+                while let Ok(Some(field)) = multipart.next_field().await {
+                    if field.name() == Some("prompt") {
+                        *prompt_slot.lock().unwrap() = field.text().await.ok();
+                    } else {
+                        let _ = field.bytes().await;
+                    }
+                }
+
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "text": "Um, ask Atlas to deploy NebulaDB on tail scale.",
+                        "language": "en",
+                        "inference_ms": 64
+                    })),
+                )
+            }
+        }),
+    );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_stt_app).await.unwrap();
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut config = test_config(&tmp, None, TtsProviderKind::None);
+    config.stt_base_url = Some(format!("http://{mock_addr}"));
+    config.stt_api_key = Some("stt-secret-token".to_string());
+    config.stt_model = "whisper-large-v3-turbo".to_string();
+
+    let store = Store::open(&config.db_path(), &config.audio_dir()).unwrap();
+    let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone()).unwrap();
+
+    // Seed an active session and a custom dictionary entry so prompt biasing picks them up.
+    store
+        .upsert_session(&RegisterSessionRequest {
+            peer: "agy-demo-c658".to_string(),
+            harness: HarnessKind::Claude,
+            host: "dev-box".to_string(),
+            project: "NebulaProject".to_string(),
+            title: Some("Release Manager".to_string()),
+            nickname: Some("Atlas".to_string()),
+            listening: true,
+        })
+        .unwrap();
+
+    let remote = OpenAiCompatStt::new(
+        format!("http://{mock_addr}"),
+        config.stt_model.clone(),
+        config.stt_api_key.clone(),
+        Duration::from_secs(5),
+    );
+    let stt = Arc::new(SttService::with_parts(
+        Some(remote),
+        ParakeetOrtEngine::with_mock_transcript("fallback parakeet transcript"),
+    ));
+    let state = AppState::with_components(config, store, None, stt, push)
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let base = format!("http://{addr}{API_PREFIX}");
+    let client = reqwest::Client::new();
+
+    // 1. /config reports the configured remote STT model name.
+    let cfg_info: ServerConfigInfo = client
+        .get(format!("{base}/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cfg_info.stt_engine, "whisper-large-v3-turbo");
+
+    // 2. Add a custom dictionary entry so it is included in both prompt biasing and post-rewrite.
+    let dict_resp = client
+        .put(format!("{base}/dictionary"))
+        .json(&UpdateDictionaryRequest {
+            enabled: Some(true),
+            use_builtin_dev_terms: Some(true),
+            entries: Some(vec![DictionaryEntry {
+                from: "nebula db".to_string(),
+                to: "NebulaDB".to_string(),
+                enabled: true,
+            }]),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dict_resp.status(), StatusCode::OK);
+
+    // 3. POST /transcribe forwards WAV + prompt + Bearer auth to remote STT and applies post-processing.
+    let wav = make_tone_wav_16k(8_000);
+    let form = reqwest::multipart::Form::new().part(
+        "audio",
+        reqwest::multipart::Part::bytes(wav.clone())
+            .file_name("clip.wav")
+            .mime_str("audio/wav")
+            .unwrap(),
+    );
+    let out: TranscribeResponse = client
+        .post(format!("{base}/transcribe?strip_fillers=true"))
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        out.raw_text.as_deref(),
+        Some("Um, ask Atlas to deploy NebulaDB on tail scale.")
+    );
+    assert_eq!(out.text, "Ask Atlas to deploy NebulaDB on Tailscale.");
+    assert_eq!(out.language.as_deref(), Some("en"));
+    assert_eq!(out.inference_ms, 64);
+
+    assert_eq!(
+        seen_auth.lock().unwrap().as_deref(),
+        Some("Bearer stt-secret-token")
+    );
+    let prompt = seen_prompt
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("remote STT should receive prompt bias");
+    assert!(prompt.contains("Atlas"), "missing session nickname in {prompt}");
+    assert!(
+        prompt.contains("Release Manager"),
+        "missing session title in {prompt}"
+    );
+    assert!(
+        prompt.contains("NebulaProject"),
+        "missing session project in {prompt}"
+    );
+    assert!(
+        prompt.contains("NebulaDB"),
+        "missing user dictionary term in {prompt}"
+    );
+    assert!(
+        prompt.contains("Tailscale"),
+        "missing built-in dev term in {prompt}"
+    );
+    assert!(
+        !prompt.contains("agy-demo-c658"),
+        "bare session ID should be excluded from {prompt}"
+    );
+
+    // 4. When remote STT fails with 503, POST /transcribe falls back cleanly to local Parakeet.
+    fail_remote.store(true, Ordering::SeqCst);
+    let fallback_form = reqwest::multipart::Form::new().part(
+        "audio",
+        reqwest::multipart::Part::bytes(wav)
+            .file_name("clip.wav")
+            .mime_str("audio/wav")
+            .unwrap(),
+    );
+    let fallback_out: TranscribeResponse = client
+        .post(format!("{base}/transcribe"))
+        .multipart(fallback_form)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fallback_out.text, "fallback parakeet transcript");
 }

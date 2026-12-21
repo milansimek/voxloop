@@ -13,6 +13,7 @@ use crate::speaker::{MIN_EMBED_SAMPLES, score_against_profile};
 use crate::state::AppState;
 use crate::store::{StoreError, StoredAttachment, StoredPushSubscription};
 use crate::stt::filler::strip_filler_words;
+use crate::stt::openai_compat::build_stt_prompt;
 use crate::stt::{
     SILENCE_RMS_FLOOR, SttError, clip_duration_ms, decode_audio_to_pcm16k, passes_speech_gate,
     rms_energy,
@@ -437,7 +438,7 @@ async fn get_config(State(state): State<AppState>) -> Json<ServerConfigInfo> {
     Json(ServerConfigInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         tts_provider,
-        stt_engine: state.stt.engine_name().to_string(),
+        stt_engine: state.stt.engine_name(),
         default_preview_secs: state.config.default_preview_secs,
         vapid_public_key: Some(state.push.public_key_b64().to_string()),
         voices: KOKORO_EN_VOICES.iter().map(|s| (*s).to_string()).collect(),
@@ -2335,6 +2336,30 @@ async fn update_dictionary_route(
     }))
 }
 
+fn collect_session_stt_terms(state: &AppState) -> Vec<String> {
+    let mut terms = Vec::new();
+
+    for nickname in effective_session_nicknames(state).into_values() {
+        terms.push(nickname);
+    }
+
+    if let Ok(sessions) = state.store.list_recent_sessions(SESSION_MAX_AGE_SECS) {
+        for session in sessions {
+            if let Some(nick) = session.nickname {
+                terms.push(nick);
+            }
+            if let Some(title) = session.title {
+                terms.push(title);
+            }
+            if !session.project.trim().is_empty() {
+                terms.push(session.project);
+            }
+        }
+    }
+
+    terms
+}
+
 async fn transcribe_audio(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2371,6 +2396,10 @@ async fn transcribe_audio(
         }));
     }
 
+    let dict_config = state.store.get_dictionary_config()?;
+    let session_terms = collect_session_stt_terms(&state);
+    let stt_prompt = build_stt_prompt(&dict_config, &session_terms);
+
     let profile = state.store.get_speaker_profile()?;
     let should_verify = profile.enabled
         && profile.centroid.is_some()
@@ -2385,7 +2414,9 @@ async fn transcribe_audio(
         let started = std::time::Instant::now();
         let (emb_res, stt_res) = tokio::join!(
             state.speaker.embed_pcm16k(Arc::clone(&pcm)),
-            state.stt.transcribe_pcm16k(Arc::clone(&pcm), duration_ms),
+            state
+                .stt
+                .transcribe_pcm16k(Arc::clone(&pcm), duration_ms, stt_prompt.as_deref()),
         );
         let emb = emb_res.map_err(map_speaker_error)?;
         let centroid = profile
@@ -2420,7 +2451,7 @@ async fn transcribe_audio(
     } else {
         state
             .stt
-            .transcribe_pcm16k(pcm, duration_ms)
+            .transcribe_pcm16k(pcm, duration_ms, stt_prompt.as_deref())
             .await
             .map_err(map_stt_error)?
     };
@@ -2431,7 +2462,6 @@ async fn transcribe_audio(
         result.text = strip_filler_words(&result.text, result.language.as_deref());
     }
 
-    let dict_config = state.store.get_dictionary_config()?;
     result.text = apply_dictionary(&result.text, &dict_config);
 
     if result.text.trim().is_empty() {

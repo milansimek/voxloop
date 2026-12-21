@@ -1,14 +1,84 @@
 pub mod filler;
+pub mod openai_compat;
 pub mod parakeet;
 
+use crate::config::ServerConfig;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use voxloop_core::TranscribeResponse;
 
 pub const STT_SAMPLE_RATE: u32 = 16_000;
 pub const MIN_CLIP_DURATION_MS: u64 = 350;
 pub const SILENCE_RMS_FLOOR: f32 = 0.003;
+
+/// Unified STT service supporting an optional remote OpenAI-compatible endpoint
+/// with automatic fallback to the local Parakeet ONNX recognizer.
+pub struct SttService {
+    remote: Option<openai_compat::OpenAiCompatStt>,
+    local: parakeet::ParakeetOrtEngine,
+}
+
+impl SttService {
+    pub fn new(config: &ServerConfig) -> Self {
+        let local = parakeet::ParakeetOrtEngine::new(config.parakeet_dir());
+        let remote = config.stt_base_url.as_deref().map(|url| {
+            openai_compat::OpenAiCompatStt::new(
+                url,
+                config.stt_model.clone(),
+                config.stt_api_key.clone(),
+                Duration::from_secs(config.stt_timeout_secs),
+            )
+        });
+        Self { remote, local }
+    }
+
+    pub fn local_only(local: parakeet::ParakeetOrtEngine) -> Self {
+        Self {
+            remote: None,
+            local,
+        }
+    }
+
+    pub fn with_parts(
+        remote: Option<openai_compat::OpenAiCompatStt>,
+        local: parakeet::ParakeetOrtEngine,
+    ) -> Self {
+        Self { remote, local }
+    }
+
+    pub fn engine_name(&self) -> String {
+        if let Some(ref remote) = self.remote {
+            remote.model().to_string()
+        } else {
+            self.local.engine_name().to_string()
+        }
+    }
+
+    pub async fn transcribe_pcm16k(
+        &self,
+        pcm: Arc<Vec<f32>>,
+        duration_ms: u64,
+        prompt: Option<&str>,
+    ) -> Result<TranscribeResponse, SttError> {
+        if let Some(ref remote) = self.remote {
+            match remote.transcribe_pcm16k(&pcm, duration_ms, prompt).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        model = %remote.model(),
+                        "remote STT failed; falling back to local Parakeet"
+                    );
+                }
+            }
+        }
+        self.local.transcribe_pcm16k(pcm, duration_ms).await
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum SttError {

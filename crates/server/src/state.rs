@@ -2,7 +2,7 @@ use crate::config::ServerConfig;
 use crate::push::{PushError, WebPushManager};
 use crate::speaker::SpeakerVerifier;
 use crate::store::{Store, StoreError};
-use crate::stt::parakeet::ParakeetOrtEngine;
+use crate::stt::SttService;
 use crate::tts::{TtsError, TtsProvider, build_tts_provider};
 use chrono::{DateTime, Utc};
 use std::collections::{HashMap, HashSet};
@@ -66,7 +66,7 @@ pub struct AppState {
     pub agent_bus_cache: Arc<tokio::sync::Mutex<Option<(Instant, Vec<RoutableSession>)>>>,
     pub enable_agent_bus: bool,
     pub tts: Option<Arc<dyn TtsProvider>>,
-    pub stt: Arc<ParakeetOrtEngine>,
+    pub stt: Arc<SttService>,
     pub speaker: Arc<SpeakerVerifier>,
     pub push: WebPushManager,
 }
@@ -119,7 +119,7 @@ impl AppState {
     pub fn from_config(config: ServerConfig) -> Result<Self, StateInitError> {
         let store = Store::open(&config.db_path(), &config.audio_dir())?;
         let tts = build_tts_provider(&config)?;
-        let stt = Arc::new(ParakeetOrtEngine::new(config.parakeet_dir()));
+        let stt = Arc::new(SttService::new(&config));
         let speaker = Arc::new(SpeakerVerifier::new(config.data_dir.clone()));
         let push = WebPushManager::load_or_generate(&store, config.vapid_subject.clone())?;
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -147,7 +147,7 @@ impl AppState {
         config: ServerConfig,
         store: Store,
         tts: Option<Arc<dyn TtsProvider>>,
-        stt: Arc<ParakeetOrtEngine>,
+        stt: Arc<SttService>,
         push: WebPushManager,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
@@ -471,6 +471,10 @@ mod tests {
             dispatch_llm_model: None,
             dispatch_llm_api_key: None,
             dispatch_llm_timeout_ms: 1500,
+            stt_base_url: None,
+            stt_api_key: None,
+            stt_model: "whisper-large-v3-turbo".to_string(),
+            stt_timeout_secs: 15,
         };
         AppState::from_config(config)
             .unwrap()

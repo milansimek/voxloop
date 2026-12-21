@@ -13,6 +13,7 @@
   } from '../lib/androidBridge';
   import { applyDictionaryClient, normalizeDictionaryKey } from '../lib/dictionary';
   import { findVoicePreset, type VoxLoopStore } from '../lib/store.svelte';
+  import { formatSttEngineName } from '../lib/sttEngine';
   import {
     BLUETOOTH_WAKE_OPTIONS,
     DEFAULT_UI_ZOOM,
@@ -257,13 +258,15 @@
 
     return [
       {
-        name: 'Parakeet v3',
+        id: 'stt',
+        name: formatSttEngineName(sttRaw),
         role: 'Speech-to-text',
         state: sttRaw ? ('ready' as const) : ('offline' as const),
         statusText: sttRaw ? 'Ready' : cfg ? 'Configured' : 'Unknown',
         detail: sttRaw || 'Waiting for server',
       },
       {
+        id: 'speaker',
         name: 'CAM++',
         role: 'Speaker voice lock',
         state: store.speakerStatus
@@ -289,6 +292,7 @@
           : 'Speaker verification',
       },
       {
+        id: 'cloud-tts',
         name: 'Chirp 3: HD',
         role: 'Cloud TTS',
         state: hasChirp ? ('ready' as const) : ('muted' as const),
@@ -301,6 +305,7 @@
               : 'Local voices only',
       },
       {
+        id: 'local-tts',
         name: 'Qwen3-TTS',
         role: 'Local TTS',
         state: hasQwen ? ('ready' as const) : ('muted' as const),
@@ -2931,10 +2936,10 @@
             </div>
 
             <div class="vi-engine-grid" role="list" aria-label="Speech engine health">
-              {#each engineHealthTiles as engine (engine.name)}
+              {#each engineHealthTiles as engine (engine.id)}
                 <div class="vi-engine-tile" role="listitem">
                   <div class="vi-engine-tile-top">
-                    <span class="vi-engine-name">{engine.name}</span>
+                    <span class="vi-engine-name" title={engine.name}>{engine.name}</span>
                     <span class="vi-engine-status" data-state={engine.state}>
                       <span class="vi-engine-dot" aria-hidden="true"></span>
                       <span>{engine.statusText}</span>

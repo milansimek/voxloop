@@ -135,6 +135,22 @@ pub struct ServeArgs {
     /// Timeout in milliseconds for Stage-2 dispatch LLM routing calls
     #[arg(long, env = "DISPATCH_LLM_TIMEOUT_MS", default_value_t = 1500)]
     pub dispatch_llm_timeout_ms: u64,
+
+    /// Optional OpenAI-compatible STT base URL (e.g. http://127.0.0.1:8790 or https://api.openai.com/v1)
+    #[arg(long, env = "STT_BASE_URL")]
+    pub stt_base_url: Option<String>,
+
+    /// Optional Bearer API key for remote OpenAI-compatible STT endpoints
+    #[arg(long, env = "STT_API_KEY")]
+    pub stt_api_key: Option<String>,
+
+    /// Model identifier sent to the remote OpenAI-compatible STT endpoint
+    #[arg(long, env = "STT_MODEL", default_value = "whisper-large-v3-turbo")]
+    pub stt_model: String,
+
+    /// Request timeout in seconds for remote OpenAI-compatible STT calls before falling back to local Parakeet
+    #[arg(long, env = "STT_TIMEOUT_SECS", default_value_t = 15)]
+    pub stt_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -165,6 +181,10 @@ pub struct ServerConfig {
     pub dispatch_llm_model: Option<String>,
     pub dispatch_llm_api_key: Option<String>,
     pub dispatch_llm_timeout_ms: u64,
+    pub stt_base_url: Option<String>,
+    pub stt_api_key: Option<String>,
+    pub stt_model: String,
+    pub stt_timeout_secs: u64,
 }
 
 impl ServerConfig {
@@ -238,6 +258,16 @@ impl ServerConfig {
             args.dispatch_llm_timeout_ms
         };
 
+        let stt_base_url = trim_non_empty(args.stt_base_url);
+        let stt_api_key = trim_non_empty(args.stt_api_key);
+        let stt_model = trim_non_empty(Some(args.stt_model))
+            .unwrap_or_else(|| "whisper-large-v3-turbo".to_string());
+        let stt_timeout_secs = if args.stt_timeout_secs == 0 {
+            15
+        } else {
+            args.stt_timeout_secs
+        };
+
         Self {
             bind: args.bind,
             data_dir,
@@ -254,6 +284,10 @@ impl ServerConfig {
             dispatch_llm_model,
             dispatch_llm_api_key,
             dispatch_llm_timeout_ms,
+            stt_base_url,
+            stt_api_key,
+            stt_model,
+            stt_timeout_secs,
         }
     }
 
@@ -346,6 +380,55 @@ mod tests {
         let override_cli = Cli::try_parse_from(["voxloop-server", "--lead-in-ms", "500"])
             .expect("override args");
         assert_eq!(override_cli.serve.lead_in_ms, 500);
+    }
+
+    #[test]
+    fn parses_remote_stt_cli_flags_and_normalizes_empty_values() {
+        let default_cli = Cli::try_parse_from(["voxloop-server"]).expect("default args");
+        let default_cfg = ServerConfig::from_serve_args(default_cli.serve);
+        assert_eq!(default_cfg.stt_base_url, None);
+        assert_eq!(default_cfg.stt_api_key, None);
+        assert_eq!(default_cfg.stt_model, "whisper-large-v3-turbo");
+        assert_eq!(default_cfg.stt_timeout_secs, 15);
+
+        let custom_cli = Cli::try_parse_from([
+            "voxloop-server",
+            "--stt-base-url",
+            "  http://127.0.0.1:8790/v1  ",
+            "--stt-api-key",
+            "  sk-demo-key  ",
+            "--stt-model",
+            "whisper-1",
+            "--stt-timeout-secs",
+            "25",
+        ])
+        .expect("custom STT args");
+        let custom_cfg = ServerConfig::from_serve_args(custom_cli.serve);
+        assert_eq!(
+            custom_cfg.stt_base_url.as_deref(),
+            Some("http://127.0.0.1:8790/v1")
+        );
+        assert_eq!(custom_cfg.stt_api_key.as_deref(), Some("sk-demo-key"));
+        assert_eq!(custom_cfg.stt_model, "whisper-1");
+        assert_eq!(custom_cfg.stt_timeout_secs, 25);
+
+        let blank_cli = Cli::try_parse_from([
+            "voxloop-server",
+            "--stt-base-url",
+            "   ",
+            "--stt-api-key",
+            "",
+            "--stt-model",
+            "   ",
+            "--stt-timeout-secs",
+            "0",
+        ])
+        .expect("blank STT args");
+        let blank_cfg = ServerConfig::from_serve_args(blank_cli.serve);
+        assert_eq!(blank_cfg.stt_base_url, None);
+        assert_eq!(blank_cfg.stt_api_key, None);
+        assert_eq!(blank_cfg.stt_model, "whisper-large-v3-turbo");
+        assert_eq!(blank_cfg.stt_timeout_secs, 15);
     }
 
     #[test]

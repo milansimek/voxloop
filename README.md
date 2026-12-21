@@ -44,9 +44,9 @@ When you run three or four coding agents in parallel (Claude Code, Codex, Antigr
 ## Highlights
 
 - **All-Rust runtime (zero Node.js in production)** — Single `voxloop-server` binary (`axum` + SQLite WAL + SSE + pure-Rust RFC 8291/8292 Web Push), static `voxloop` CLI, and native Tauri v2 desktop companion.
-- **100% local speech (STT + TTS)** —
-  - **STT:** In-process **NVIDIA Parakeet TDT 0.6B v3 (INT8 ONNX)** via `ort` — automatic English + Dutch recognition across 25 European languages (~100–300 ms on CPU) with optional spoken filler cleanup (`um`, `uh`, `like`).
-  - **TTS:** Local **Kokoro-82M Q8** out of the box, plus pluggable adapters for **Google Cloud Text-to-Speech (`Chirp 3: HD`)**, **local Qwen3-TTS** (`0.6B` & `1.7B` live model switcher, 33 voices, instant A/B demos via `openai_compat`), any **OpenAI-compatible `/v1/audio/speech`** server, **Fish Audio**, **Deepgram Aura-2**, and **ElevenLabs**.
+- **100% local speech (STT + TTS) — plus pluggable remote GPU / cloud sidecars** —
+  - **STT:** In-process **NVIDIA Parakeet TDT 0.6B v3 (INT8 ONNX)** via `ort` (~100–300 ms on CPU across 25 European languages) with optional spoken filler cleanup (`um`, `uh`, `like`), **plus pluggable OpenAI-compatible STT** (self-hosted CUDA **Whisper Large v3 Turbo** or cloud **`gpt-4o-transcribe`**) with automatic **Dictionary + active-session prompt biasing** and transparent fallback to local Parakeet v3 if the remote host is offline — see [`docs/remote-gpu-inference.md`](docs/remote-gpu-inference.md).
+  - **TTS:** Local **Kokoro-82M Q8** out of the box, plus pluggable adapters for **Google Cloud Text-to-Speech (`Chirp 3: HD`)**, **local / remote CUDA Qwen3-TTS** (`0.6B` & `1.7B` live model switcher, 33 voices, instant A/B demos via `openai_compat`; see [`docs/remote-gpu-inference.md`](docs/remote-gpu-inference.md)), any **OpenAI-compatible `/v1/audio/speech`** server, **Fish Audio**, **Deepgram Aura-2**, and **ElevenLabs**.
 - **Parallel Intro Playback** — Cached `"New message from <session>."` starts playing immediately while the message body synthesizes, paired with configurable Bluetooth wake lead-in so earbuds never clip the first syllable.
 - **Smart Routing for outbound voice commands** — Phonetic/fuzzy session matching, spoken self-correction handling (*"no wait, send that to mobile-app"*), automatic notify-card reply routing, and an optional OpenAI-compatible Stage-2 LLM router (`DISPATCH_LLM_URL` / `DISPATCH_LLM_MODEL`).
 - **Screenshots & Universal Dev File Attachments (up to 50 MiB)** —
@@ -68,7 +68,7 @@ When you run three or four coding agents in parallel (Claude Code, Codex, Antigr
 - **Android TV / Fire OS Companion App & Phone Touchpad Remote (`android/tv/`):** Lightweight zero-Play-Services companion browser (`dev.voxloop.tv`) with a 24/7 background auto-launch service, instant QR-code LAN phone pairing, Web TV Remote with a 60 FPS virtual pointer overlay, one-handed scroll rail + 2-finger scroll + 60 FPS momentum scrolling, and an expandable **TV Picture** panel with live 6-channel GPU `ColorMatrix` controls (**Contrast**, **Brightness**, **Saturation**, **Warmth**, **Black floor**, **White ceiling** + `Standard` / `16–235` / `Soft` / `Vivid` presets).
 - **Remote Desktop Window Control & Live Screenshots (`voxloop window`):** Control desktop windows remotely from your phone, earbuds, or coding agents over SSE + native KDE Plasma 6 KWin scripting / X11 fallback (`list`, `focus`, `minimize`, `maximize`, `minimize-all`, `restore-all`, `close`, `launch`, and `screenshot` for active window, monitor, full desktop, or a specific window title with automatic local PNG download for agents).
 - **Mobile & Playback Upgrades:** Keep Screen On (Android wake lock + browser Wake Lock API), pitch-preserving incoming TTS playback speed (`1×`–`1.5×`), Chat view `↗ Sent` / `↙ Replies` follow toggles, bare-session-name voice chat switching, `Recent | Active | A–Z` session sorting, and improved Android Hands-Free VAD & auto-ack reliability.
-- **Harness-agnostic** — Works with **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Hermes**, and any CLI coding agent via standalone `voxloop listen` across any host, with optional local `agent-bus` peer discovery on the server host.
+- **Harness-agnostic + native Hermes Agent Gateway Plugin** — Works with **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Hermes**, and any CLI coding agent via standalone `voxloop listen` across any host, with optional local `agent-bus` peer discovery on the server host, plus a native **Hermes Agent Gateway Plugin** ([`integrations/hermes-plugin/`](integrations/hermes-plugin/)) for direct bidirectional voice messaging with Hermes Agent sessions.
 
 ---
 
@@ -184,7 +184,7 @@ flowchart LR
     API["Axum HTTP + SSE\n+ Static Svelte 5 PWA"]
     DB[("SQLite WAL\nMessages & Sessions")]
     TTS["TTS Engine\nKokoro-82M / Chirp 3: HD / Qwen3-TTS /\nOpenAI / Fish / Deepgram / 11Labs"]
-    STT["Parakeet TDT 0.6B v3\nINT8 ONNX STT + ffmpeg"]
+    STT["STT Engine\nParakeet v3 ONNX + OpenAI-Compat\n(Whisper Turbo / gpt-4o-transcribe)"]
     ROUTE["Smart Dispatch Router\nFuzzy + Optional Stage-2 LLM"]
     PUSH["Web Push\nRFC 8291 / 8292"]
     API <--> DB
@@ -219,6 +219,8 @@ flowchart LR
 | `android/tv/` | Lightweight zero-Play-Services Android TV / Fire OS companion browser (`dev.voxloop.tv`) with 24/7 auto-launch service, QR-code LAN pairing, 60 FPS virtual pointer overlay, and 6-channel GPU `ColorMatrix` picture controls |
 | `web/` | Svelte 5 + TypeScript + Vite PWA & desktop/mobile UI (5-category responsive Settings, Web TV Remote, attachment paste/drop/chips, live connected devices) |
 | `skill/SKILL.md` | Agent skill teaching spoken-style phrasing, background `voxloop listen`, attachment handling, `tv` / `window` remote control, and link/choice etiquette |
+| `integrations/hermes-plugin/` | Native **Hermes Agent Gateway Plugin** bridging Hermes Agent sessions directly to VoxLoop for hands-free bidirectional voice Q&A and notifications |
+| `scripts/sidecars/` | Reference GPU sidecar server & `systemd --user` templates for remote CUDA Whisper Large v3 Turbo STT and CUDA Qwen3-TTS (see [`docs/remote-gpu-inference.md`](docs/remote-gpu-inference.md)) |
 
 ---
 
@@ -295,6 +297,10 @@ All flags can be passed either via CLI (`voxloop-server serve --help`) or enviro
 | `VOXLOOP_TOKEN` | *(unset)* | Optional Bearer write token protecting agent CLI write endpoints |
 | `VOXLOOP_VAPID_SUBJECT` | `mailto:voxloop@example.com` | Contact URI for Web Push VAPID JWTs |
 | `VOXLOOP_DEFAULT_PREVIEW_SECS` | `5` | Default editable countdown seconds after STT before auto-send |
+| `STT_BASE_URL` | *(unset)* | Optional OpenAI-compatible `/v1/audio/transcriptions` base URL (e.g. remote CUDA Whisper Large v3 Turbo sidecar or `https://api.openai.com`) with automatic Dictionary + active-session prompt biasing and local Parakeet v3 fallback (see [`docs/remote-gpu-inference.md`](docs/remote-gpu-inference.md)) |
+| `STT_API_KEY` | *(unset)* | Optional Bearer API key for remote OpenAI-compatible STT endpoints |
+| `STT_MODEL` | `whisper-large-v3-turbo` | Model identifier sent to the remote OpenAI-compatible STT endpoint (e.g. `whisper-large-v3-turbo` or `gpt-4o-transcribe`) |
+| `STT_TIMEOUT_SECS` | `15` | Timeout in seconds for remote OpenAI-compatible STT requests before automatically falling back to local Parakeet v3 |
 | `TTS_PROVIDER` | `local_kokoro` | `local_kokoro`, `google_chirp`, `openai_compat`, `fish_audio`, `deepgram`, `elevenlabs`, or `none` |
 | `TTS_DEFAULT_VOICE` | *(auto per peer)* | Override deterministic per-peer voice assignment |
 | `TTS_INTRO_VOICE` | `bf_emma` | Announcer voice for `"New message from <session>."` (`none` disables) |

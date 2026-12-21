@@ -1,0 +1,38 @@
+# VoxLoop Whisper Large v3 Turbo CUDA STT sidecar (systemd user service)
+#
+# Install on your GPU host:
+#   mkdir -p ~/.config/systemd/user
+#   cp voxloop-whisper-stt.service.example ~/.config/systemd/user/voxloop-whisper-stt.service
+#   # Replace 100.64.0.10 with your GPU host's Tailscale/LAN IP (or 127.0.0.1 if local)
+#   # Adjust python3.12 in LD_LIBRARY_PATH if your uv venv uses a different Python minor version
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now voxloop-whisper-stt.service
+#
+# Keep running after logout / reboot without an interactive login session:
+#   sudo loginctl enable-linger "$USER"
+
+[Unit]
+Description=Whisper Large v3 Turbo CUDA OpenAI-Compatible STT Sidecar for VoxLoop
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/voxloop/whisper-stt
+# Use a local pre-downloaded CTranslate2 model directory or "Systran/faster-whisper-large-v3-turbo"
+Environment=WHISPER_MODEL=%h/.local/share/voxloop/whisper-stt/models/large-v3-turbo
+Environment=WHISPER_MODEL_ID=whisper-large-v3-turbo
+Environment=WHISPER_DEVICE=cuda
+# Use int8_float32 on Turing / GTX 16-series GPUs; float16 or int8_float16 on Ampere/Ada/Hopper
+Environment=WHISPER_COMPUTE_TYPE=int8_float32
+Environment=WHISPER_BEAM_SIZE=5
+# Bind to your Tailscale or private LAN IP (avoid 0.0.0.0 on untrusted networks)
+Environment=WHISPER_STT_HOST=100.64.0.10
+Environment=WHISPER_STT_PORT=8790
+Environment=LD_LIBRARY_PATH=%h/.local/share/voxloop/whisper-stt/.venv/lib/python3.12/site-packages/nvidia/cublas/lib:%h/.local/share/voxloop/whisper-stt/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib:%h/.local/share/voxloop/whisper-stt/.venv/lib/python3.12/site-packages/nvidia/cuda_nvrtc/lib
+ExecStart=%h/.local/share/voxloop/whisper-stt/.venv/bin/python %h/.local/share/voxloop/whisper-stt/server.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

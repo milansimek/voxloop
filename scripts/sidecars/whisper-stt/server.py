@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""OpenAI-compatible Whisper Large v3 Turbo STT sidecar for VoxLoop.
+
+Exposes:
+  - GET  /health
+  - GET  /v1/models
+  - POST /v1/audio/transcriptions  (multipart/form-data: file, model, prompt, language, response_format)
+
+Optimizations:
+  - Fast-path PCM16 16 kHz WAV decoding via stdlib `wave` (skips PyAV overhead for VoxLoop uploads).
+  - Single encoder pass for clips <= 29.5 s: encode once, detect language on the same encoder
+    output when `language` is omitted, then decode with beam search and prompt conditioning.
+  - Repetition-loop fallback guard and silence hallucination suppression.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import re
+import threading
+import time
+import wave
+from contextlib import asynccontextmanager
+from typing import Dict, Optional, Tuple
+
+import anyio
+import numpy as np
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse, PlainTextResponse
+from faster_whisper import WhisperModel
+from faster_whisper.audio import decode_audio, pad_or_trim
+from faster_whisper.tokenizer import _LANGUAGE_CODES, Tokenizer
+from faster_whisper.transcribe import get_compression_ratio, get_suppressed_tokens
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="[voxloop-whisper-stt] %(asctime)s %(levelname)s %(message)s",
+)
+logger = logging.getLogger("voxloop-whisper-stt")
+
+HOST = os.environ.get("WHISPER_STT_HOST", "127.0.0.1")
+PORT = int(os.environ.get("WHISPER_STT_PORT", "8790"))
+MODEL_SOURCE = (
+    os.environ.get("WHISPER_MODEL")
+    or os.environ.get("WHISPER_MODEL_DIR")
+    or "Systran/faster-whisper-large-v3-turbo"
+)
+MODEL_ID = os.environ.get("WHISPER_MODEL_ID", "whisper-large-v3-turbo")
+DEVICE = os.environ.get("WHISPER_DEVICE", "cuda")
+
+# `int8_float32` runs ~4x faster than `int8_float16` on Turing / GTX 16-series GPUs
+# (sm_75 without FP16 Tensor Cores, where FP16 falls back to slow emulated paths),
+# while keeping VRAM around ~1 GiB. On Ampere/Ada/Hopper GPUs (RTX 30/40/50),
+# `float16` or `int8_float16` can be used for maximum Tensor Core throughput.
+COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "int8_float32")
+BEAM_SIZE = int(os.environ.get("WHISPER_BEAM_SIZE", "5"))
+
+SAMPLE_RATE = 16000
+SINGLE_ENCODE_MAX_SEC = 29.5
+MAX_PROMPT_TOKENS = 220
+
+SILENCE_HALLUCINATIONS = frozenset(
+    {
+        "",
+        "thank you",
+        "thanks for watching",
+        "thank you for watching",
+        "thanks for listening",
+        "thank you for listening",
+        "thanks",
+        "you",
+        "bye",
+        "bye-bye",
+        "goodbye",
+        "subtitles by the amara.org community",
+        "amara.org",
+        "sous-titres par la communauté d'amara.org",
+    }
+)
+
+_PUNCT_STRIP_RE = re.compile(r"^[\s.,!?;:\-…\"'()\[\]]+|[\s.,!?;:\-…\"'()\[\]]+$")
+
+_model: Optional[WhisperModel] = None
+_gpu_lock = threading.Lock()
+_tokenizer_cache: Dict[str, Tuple[Tokenizer, Tuple[int, ...]]] = {}
+
+
+def _get_tokenizer(model: WhisperModel, lang: str) -> Tuple[Tokenizer, Tuple[int, ...]]:
+    cached = _tokenizer_cache.get(lang)
+    if cached is not None:
+        return cached
+    tokenizer = Tokenizer(
+        model.hf_tokenizer,
+        model.model.is_multilingual,
+        task="transcribe",
+        language=lang,
+    )
+    suppressed = tuple(get_suppressed_tokens(tokenizer, (-1,)) or ())
+    _tokenizer_cache[lang] = (tokenizer, suppressed)
+    return tokenizer, suppressed
+
+
+def _normalize_language(language: Optional[str]) -> Optional[str]:
+    if not language:
+        return None
+    code = language.strip().lower()
+    if not code or code == "auto":
+        return None
+    if code in _LANGUAGE_CODES:
+        return code
+    base = code.split("-")[0].split("_")[0]
+    if base in _LANGUAGE_CODES:
+        return base
+    return None
+
+
+def _decode_audio_bytes(raw_bytes: bytes) -> np.ndarray:
+    """Fast path for 16 kHz PCM16 WAV (avoids PyAV overhead), fallback to PyAV for other formats."""
+    if len(raw_bytes) >= 44 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                framerate = wf.getframerate()
+                comptype = wf.getcomptype()
+                if (
+                    comptype == "NONE"
+                    and sampwidth == 2
+                    and framerate == SAMPLE_RATE
+                    and channels in (1, 2)
+                ):
+                    frames = wf.readframes(wf.getnframes())
+                    pcm = np.frombuffer(frames, dtype=np.int16)
+                    if channels == 2:
+                        pcm = pcm.reshape(-1, 2).mean(axis=1)
+                    return pcm.astype(np.float32) / 32768.0
+        except Exception:
+            pass
+
+    return decode_audio(io.BytesIO(raw_bytes), sampling_rate=SAMPLE_RATE)
+
+
+def _is_silence_hallucination(text: str, no_speech_prob: float, rms: float) -> bool:
+    if no_speech_prob > 0.85 and rms < 0.015:
+        return True
+    normalized = _PUNCT_STRIP_RE.sub("", text).strip().lower()
+    if normalized in SILENCE_HALLUCINATIONS:
+        if rms < 0.004 or (no_speech_prob > 0.70 and rms < 0.025):
+            return True
+    return False
+
+
+def _single_encode_transcribe(
+    model: WhisperModel,
+    audio: np.ndarray,
+    language: Optional[str],
+    prompt: Optional[str],
+) -> Tuple[str, str, float]:
+    """Single encoder pass: encode -> detect_language (if needed) -> generate."""
+    features = model.feature_extractor(audio)
+    segment = pad_or_trim(features, model.feature_extractor.nb_max_frames)
+    encoder_output = model.encode(segment)
+
+    lang = language
+    if lang is None:
+        if model.model.is_multilingual:
+            lang_results = model.model.detect_language(encoder_output)
+            top_token = lang_results[0][0][0]
+            if top_token.startswith("<|") and top_token.endswith("|>"):
+                detected = top_token[2:-2]
+                lang = detected if detected in _LANGUAGE_CODES else "en"
+            else:
+                lang = "en"
+        else:
+            lang = "en"
+
+    tokenizer, suppressed_tokens = _get_tokenizer(model, lang)
+
+    prompt_ids = []
+    if prompt and prompt.strip():
+        encoded = tokenizer.encode(" " + prompt.strip())
+        if len(encoded) > MAX_PROMPT_TOKENS:
+            encoded = encoded[:MAX_PROMPT_TOKENS]
+        if encoded:
+            prompt_ids.append(tokenizer.sot_prev)
+            prompt_ids.extend(encoded)
+
+    prompt_ids.extend(tokenizer.sot_sequence)
+    prompt_ids.append(tokenizer.no_timestamps)
+
+    result = model.model.generate(
+        encoder_output,
+        [prompt_ids],
+        beam_size=BEAM_SIZE,
+        patience=1.0,
+        length_penalty=1.0,
+        repetition_penalty=1.0,
+        no_repeat_ngram_size=0,
+        max_length=model.max_length,
+        return_scores=True,
+        return_no_speech_prob=True,
+        suppress_blank=True,
+        suppress_tokens=suppressed_tokens,
+    )[0]
+
+    text = tokenizer.decode(result.sequences_ids[0]).strip()
+    no_speech_prob = float(result.no_speech_prob)
+
+    # Guard against rare greedy/beam repetition loops without penalizing normal latency.
+    if text and get_compression_ratio(text) > 2.4:
+        fallback = model.model.generate(
+            encoder_output,
+            [prompt_ids],
+            beam_size=1,
+            num_hypotheses=1,
+            sampling_topk=0,
+            sampling_temperature=0.2,
+            length_penalty=1.0,
+            repetition_penalty=1.1,
+            no_repeat_ngram_size=0,
+            max_length=model.max_length,
+            return_scores=True,
+            return_no_speech_prob=True,
+            suppress_blank=True,
+            suppress_tokens=suppressed_tokens,
+        )[0]
+        fb_text = tokenizer.decode(fallback.sequences_ids[0]).strip()
+        if fb_text and get_compression_ratio(fb_text) < get_compression_ratio(text):
+            text = fb_text
+            no_speech_prob = float(fallback.no_speech_prob)
+
+    return text, lang, no_speech_prob
+
+
+def _long_audio_transcribe(
+    model: WhisperModel,
+    audio: np.ndarray,
+    language: Optional[str],
+    prompt: Optional[str],
+) -> Tuple[str, str, float]:
+    """Fallback for clips > 29.5 seconds using faster-whisper chunked transcribe."""
+    prompt_arg = None
+    if prompt and prompt.strip():
+        tokenizer, _ = _get_tokenizer(model, language or "en")
+        encoded = tokenizer.encode(" " + prompt.strip())
+        if len(encoded) > MAX_PROMPT_TOKENS:
+            encoded = encoded[:MAX_PROMPT_TOKENS]
+        prompt_arg = tokenizer.decode(encoded).strip() or None
+
+    segments, info = model.transcribe(
+        audio,
+        language=language,
+        beam_size=BEAM_SIZE,
+        without_timestamps=True,
+        initial_prompt=prompt_arg,
+        vad_filter=False,
+    )
+    seg_list = list(segments)
+    text = " ".join(s.text.strip() for s in seg_list if s.text.strip()).strip()
+    avg_no_speech = (
+        float(np.mean([s.no_speech_prob for s in seg_list])) if seg_list else 1.0
+    )
+    return text, info.language or (language or "en"), avg_no_speech
+
+
+def _transcribe_sync(
+    raw_bytes: bytes,
+    language: Optional[str],
+    prompt: Optional[str],
+) -> Dict[str, object]:
+    if _model is None:
+        raise RuntimeError("Whisper model is not loaded")
+
+    t0 = time.perf_counter()
+    audio = _decode_audio_bytes(raw_bytes)
+    if audio.size == 0:
+        return {
+            "text": "",
+            "language": _normalize_language(language) or "en",
+            "duration": 0.0,
+            "inference_ms": 0,
+        }
+
+    duration = float(audio.shape[0]) / SAMPLE_RATE
+    rms = float(np.sqrt(np.mean(np.square(audio))))
+    norm_lang = _normalize_language(language)
+
+    with _gpu_lock:
+        if duration <= SINGLE_ENCODE_MAX_SEC:
+            text, detected_lang, no_speech_prob = _single_encode_transcribe(
+                _model, audio, norm_lang, prompt
+            )
+        else:
+            text, detected_lang, no_speech_prob = _long_audio_transcribe(
+                _model, audio, norm_lang, prompt
+            )
+
+    if _is_silence_hallucination(text, no_speech_prob, rms):
+        logger.info(
+            "Suppressed silence hallucination: text=%r no_speech_prob=%.3f rms=%.5f",
+            text,
+            no_speech_prob,
+            rms,
+        )
+        text = ""
+
+    inference_ms = int(round((time.perf_counter() - t0) * 1000.0))
+    logger.info(
+        "transcribed dur=%.2fs lang=%s rms=%.4f nsp=%.2f ms=%d chars=%d",
+        duration,
+        detected_lang,
+        rms,
+        no_speech_prob,
+        inference_ms,
+        len(text),
+    )
+    return {
+        "text": text,
+        "language": detected_lang,
+        "duration": round(duration, 2),
+        "inference_ms": inference_ms,
+    }
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _model
+    t0 = time.perf_counter()
+    logger.info(
+        "Loading WhisperModel from %s (device=%s, compute_type=%s, beam_size=%d)",
+        MODEL_SOURCE,
+        DEVICE,
+        COMPUTE_TYPE,
+        BEAM_SIZE,
+    )
+    _model = WhisperModel(MODEL_SOURCE, device=DEVICE, compute_type=COMPUTE_TYPE)
+    load_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Warm up CUDA/cuBLAS/cuDNN kernels with a 0.5s silence clip via single-encode path.
+    tw = time.perf_counter()
+    warmup_audio = np.zeros(int(SAMPLE_RATE * 0.5), dtype=np.float32)
+    with _gpu_lock:
+        _single_encode_transcribe(_model, warmup_audio, None, None)
+    warmup_ms = (time.perf_counter() - tw) * 1000.0
+    logger.info(
+        "WhisperModel ready (load=%.1fms, warmup=%.1fms) listening on %s:%d",
+        load_ms,
+        warmup_ms,
+        HOST,
+        PORT,
+    )
+    yield
+    _model = None
+
+
+app = FastAPI(title="VoxLoop Whisper STT", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {
+        "ok": _model is not None,
+        "model": MODEL_ID,
+        "compute_type": COMPUTE_TYPE,
+        "device": DEVICE,
+    }
+
+
+@app.get("/v1/models")
+async def list_models():
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": MODEL_ID,
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": "voxloop",
+            }
+        ],
+    }
+
+
+@app.post("/v1/audio/transcriptions")
+async def create_transcription(
+    file: UploadFile = File(...),
+    model: Optional[str] = Form(default=None),
+    prompt: Optional[str] = Form(default=None),
+    language: Optional[str] = Form(default=None),
+    response_format: Optional[str] = Form(default="json"),
+):
+    del model  # Accepted for OpenAI client compatibility; always served by loaded model.
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio file")
+
+    try:
+        result = await anyio.to_thread.run_sync(
+            _transcribe_sync, raw_bytes, language, prompt
+        )
+    except Exception as exc:
+        logger.exception("Transcription failed")
+        raise HTTPException(status_code=500, detail=f"Transcription failed: {exc}") from exc
+
+    if response_format == "text":
+        return PlainTextResponse(str(result["text"]))
+    return JSONResponse(result)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=HOST, port=PORT, log_level="info")

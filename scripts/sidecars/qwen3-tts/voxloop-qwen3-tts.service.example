@@ -1,0 +1,39 @@
+# VoxLoop Qwen3-TTS CUDA sidecar (systemd user service)
+#
+# Install on your GPU host:
+#   mkdir -p ~/.config/systemd/user
+#   cp voxloop-qwen3-tts.service.example ~/.config/systemd/user/voxloop-qwen3-tts.service
+#   # Replace 100.64.0.10 with your GPU host's Tailscale/LAN IP (or 127.0.0.1 if local)
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now voxloop-qwen3-tts.service
+#
+# Keep running after logout / reboot without an interactive login session:
+#   sudo loginctl enable-linger "$USER"
+
+[Unit]
+Description=Qwen3-TTS-12Hz CUDA OpenAI-Compatible Sidecar for VoxLoop
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/voxloop/qwen3-tts
+Environment=QWEN3_TTS_DIR=%h/.local/share/voxloop/qwen3-tts
+Environment=QWEN3_TTS_MODEL_PATH=%h/.local/share/voxloop/qwen3-tts/models/qwen-talker-1.7b-base-Q4_K_M.gguf
+Environment=QWEN3_TTS_CODEC_PATH=%h/.local/share/voxloop/qwen3-tts/models/qwen-tokenizer-12hz-Q8_0.gguf
+Environment=QWEN3_TTS_MODEL_ALIAS=qwen3-tts-12hz-1.7b-base
+Environment=QWEN3_TTS_DEVICE=CUDA0
+Environment=QWEN3_TTS_LANG=English
+Environment=QWEN3_TTS_DEFAULT_VOICE=bm_george
+Environment=QWEN3_TTS_TEMPO=1.12
+# Bind to your Tailscale or private LAN IP (avoid 0.0.0.0 on untrusted networks)
+Environment=BIND_HOST=100.64.0.10
+Environment=BIND_PORT=8789
+Environment=BACKEND_HOST=127.0.0.1
+Environment=BACKEND_PORT=18789
+ExecStart=/usr/bin/python3 %h/.local/share/voxloop/qwen3-tts/server.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

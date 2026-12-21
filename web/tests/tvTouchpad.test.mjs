@@ -122,24 +122,32 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
   });
 
   describe('delta normalization', () => {
-    it('normalizes pointer deltas relative to pad dimensions with 1.4x default sensitivity', () => {
-      const d = tvTouchpad.normalizePointerDelta(100, -50, 280, 200);
+    it('normalizes pointer deltas relative to pad dimensions with 1.8x default sensitivity', () => {
+      const d = tvTouchpad.normalizePointerDelta(100, -50, 360, 200);
       assert.equal(d.dx, 0.5);
-      assert.equal(d.dy, -0.35);
+      assert.equal(d.dy, -0.45);
 
       const clamped = tvTouchpad.normalizePointerDelta(5000, -5000, 100, 100);
       assert.equal(clamped.dx, 2);
       assert.equal(clamped.dy, -2);
     });
 
-    it('normalizes scroll deltas using natural scroll direction and clamps within bounds', () => {
-      // Dragging finger upward (deltaPxY = -100) scrolls content downward (dy > 0)
-      const d = tvTouchpad.normalizeScrollDelta(0, -100, 320, 200);
-      assert.equal(d.dx, 0);
-      assert.equal(d.dy, 0.8);
+    it('normalizes scroll deltas using direct scroll direction (2.6x) and clamps within bounds', () => {
+      // Direct scroll: dragging finger DOWN (deltaPxY > 0) scrolls DOWN (positive dy)
+      const down = tvTouchpad.normalizeScrollDelta(0, 100, 320, 200);
+      assert.equal(down.dx, 0);
+      assert.equal(down.dy, 1.3);
 
-      const clamped = tvTouchpad.normalizeScrollDelta(0, -10000, 100, 100);
-      assert.equal(clamped.dy, 5);
+      // Direct scroll: dragging finger UP (deltaPxY < 0) scrolls UP (negative dy)
+      const up = tvTouchpad.normalizeScrollDelta(0, -100, 320, 200);
+      assert.equal(up.dx, 0);
+      assert.equal(up.dy, -1.3);
+
+      const clampedDown = tvTouchpad.normalizeScrollDelta(0, 10000, 100, 100);
+      assert.equal(clampedDown.dy, 5);
+
+      const clampedUp = tvTouchpad.normalizeScrollDelta(0, -10000, 100, 100);
+      assert.equal(clampedUp.dy, -5);
     });
   });
 
@@ -168,36 +176,63 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       assert.equal(tracker.pointerUp(2, 100, 100, 2150), null);
     });
 
-    it('emits scroll_by for 2-finger drag and suppresses cursor jump or tap on finger release', () => {
+    it('emits direct-direction scroll_by for 2-finger drag and suppresses cursor jump or tap on finger release', () => {
       const tracker = new tvTouchpad.TouchpadGestureTracker();
       tracker.pointerDown(1, 100, 150, 1000);
       tracker.pointerDown(2, 160, 150, 1010);
 
-      // Both fingers move upward by 40px -> natural scroll down (dy > 0)
-      const scroll1 = tracker.pointerMove(1, 100, 110, 300, 200);
-      assert.equal(scroll1?.kind, 'scroll_by');
-      assert.ok(scroll1.dy > 0);
+      // Both fingers move DOWN by 40px -> direct scroll DOWN (dy > 0)
+      const scrollDown1 = tracker.pointerMove(1, 100, 190, 300, 200);
+      assert.equal(scrollDown1?.kind, 'scroll_by');
+      assert.ok(scrollDown1.dy > 0);
 
-      const scroll2 = tracker.pointerMove(2, 160, 110, 300, 200);
-      assert.equal(scroll2?.kind, 'scroll_by');
-      assert.ok(scroll2.dy > 0);
+      const scrollDown2 = tracker.pointerMove(2, 160, 190, 300, 200);
+      assert.equal(scrollDown2?.kind, 'scroll_by');
+      assert.ok(scrollDown2.dy > 0);
+
+      // Both fingers move UP by 40px -> direct scroll UP (dy < 0)
+      const scrollUp1 = tracker.pointerMove(1, 100, 150, 300, 200);
+      assert.equal(scrollUp1?.kind, 'scroll_by');
+      assert.ok(scrollUp1.dy < 0);
+
+      const scrollUp2 = tracker.pointerMove(2, 160, 150, 300, 200);
+      assert.equal(scrollUp2?.kind, 'scroll_by');
+      assert.ok(scrollUp2.dy < 0);
 
       // Lift first finger, residual move on second finger must NOT jump cursor
-      assert.equal(tracker.pointerUp(1, 100, 110, 1080), null);
-      assert.equal(tracker.pointerMove(2, 165, 112, 300, 200), null);
+      assert.equal(tracker.pointerUp(1, 100, 150, 1080), null);
+      assert.equal(tracker.pointerMove(2, 165, 152, 300, 200), null);
       // Lift second finger must NOT fire pointer_click
-      assert.equal(tracker.pointerUp(2, 165, 112, 1100), null);
+      assert.equal(tracker.pointerUp(2, 165, 152, 1100), null);
+    });
+
+    it('cleans up stale pointers on pointerCancel without blocking subsequent gestures', () => {
+      const tracker = new tvTouchpad.TouchpadGestureTracker();
+      tracker.pointerDown(10, 100, 100, 1000);
+      tracker.pointerDown(11, 140, 100, 1005);
+      tracker.pointerCancel(10);
+      tracker.pointerCancel(11);
+      assert.equal(tracker.activeCount, 0);
+
+      // Subsequent single-finger move and quick tap work cleanly
+      tracker.pointerDown(12, 80, 80, 1200);
+      const move = tracker.pointerMove(12, 110, 80, 300, 200);
+      assert.equal(move?.kind, 'pointer_move');
+      assert.ok(move.dx > 0);
+      tracker.pointerUp(12, 110, 80, 1300);
+
+      tracker.pointerDown(13, 50, 50, 1400);
+      assert.deepEqual(tracker.pointerUp(13, 51, 51, 1460), { kind: 'pointer_click' });
     });
   });
 
   describe('CoalescedActionDispatcher', () => {
-    it('coalesces rapid deltas into 40ms batches without losing motion', async () => {
+    it('coalesces rapid deltas into 22ms batches without losing motion', async () => {
       let nowMs = 1000;
       const timers = [];
       const sent = [];
 
       const dispatcher = new tvTouchpad.CoalescedActionDispatcher({
-        intervalMs: 40,
         now: () => nowMs,
         setTimer: (fn, ms) => {
           const entry = { fn, fireAt: nowMs + ms, cancelled: false };
@@ -217,19 +252,20 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       await new Promise((r) => setTimeout(r, 0));
       assert.deepEqual(sent, [{ kind: 'pointer_move', dx: 0.1, dy: 0.05 }]);
 
-      // Three deltas inside the 40ms window coalesce into one batch
-      nowMs = 1010;
+      // Three deltas inside the 22ms window coalesce into one batch
+      nowMs = 1006;
       dispatcher.enqueue('pointer_move', 0.05, 0.02);
-      nowMs = 1020;
+      nowMs = 1012;
       dispatcher.enqueue('pointer_move', 0.07, 0.03);
-      nowMs = 1030;
+      nowMs = 1018;
       dispatcher.enqueue('pointer_move', 0.08, 0.05);
       assert.equal(sent.length, 1);
 
-      // Advance clock to 1040ms and trigger the scheduled timer
-      nowMs = 1040;
+      // Advance clock to 1022ms and trigger the scheduled timer
+      nowMs = 1022;
       const activeTimer = timers.find((t) => !t.cancelled);
       assert.ok(activeTimer);
+      assert.equal(activeTimer.fireAt, 1022);
       activeTimer.fn();
       await new Promise((r) => setTimeout(r, 0));
 
@@ -246,7 +282,7 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       let resolveFirst;
 
       const dispatcher = new tvTouchpad.CoalescedActionDispatcher({
-        intervalMs: 40,
+        intervalMs: 22,
         now: () => nowMs,
         setTimer: (fn) => {
           fn();
@@ -267,10 +303,10 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       dispatcher.enqueue('scroll_by', 0, 0.2);
       assert.equal(sent.length, 1);
 
-      // Even after 120ms (> 40ms), while request #1 is in flight, deltas accumulate instead of queuing concurrent HTTP calls
-      nowMs = 5060;
+      // Even after 80ms (> 22ms), while request #1 is in flight, deltas accumulate instead of queuing concurrent HTTP calls
+      nowMs = 5040;
       dispatcher.enqueue('scroll_by', 0, 0.3);
-      nowMs = 5120;
+      nowMs = 5080;
       dispatcher.enqueue('scroll_by', 0, 0.4);
       assert.equal(sent.length, 1);
 
@@ -281,6 +317,53 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       assert.deepEqual(sent, [
         { kind: 'scroll_by', dx: 0, dy: 0.2 },
         { kind: 'scroll_by', dx: 0, dy: 0.7 },
+      ]);
+      dispatcher.dispose();
+    });
+
+    it('resets inFlight cleanly after async rejection, timeout abort, or synchronous throw without stalling', async () => {
+      let nowMs = 10000;
+      const sent = [];
+      let attempt = 0;
+
+      const dispatcher = new tvTouchpad.CoalescedActionDispatcher({
+        intervalMs: 22,
+        now: () => nowMs,
+        setTimer: (fn) => {
+          fn();
+          return 0;
+        },
+        clearTimer: () => {},
+        send: (delta) => {
+          attempt += 1;
+          sent.push(delta);
+          if (attempt === 1) {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            return Promise.reject(abortErr);
+          }
+          if (attempt === 2) {
+            throw new Error('synchronous transport failure');
+          }
+          return Promise.resolve();
+        },
+      });
+
+      // Attempt 1: async rejection (e.g. AbortController timeout)
+      dispatcher.enqueue('scroll_by', 0, 0.4);
+      nowMs = 10030;
+      dispatcher.enqueue('scroll_by', 0, 0.5);
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Attempt 2 threw synchronously when flushed after attempt 1; attempt 3 must still work cleanly!
+      nowMs = 10060;
+      dispatcher.enqueue('pointer_move', 0.25, -0.15);
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.deepEqual(sent, [
+        { kind: 'scroll_by', dx: 0, dy: 0.4 },
+        { kind: 'scroll_by', dx: 0, dy: 0.5 },
+        { kind: 'pointer_move', dx: 0.25, dy: -0.15 },
       ]);
       dispatcher.dispose();
     });
@@ -327,6 +410,36 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
           body: { action: 'input_text', device: 'tv-1', text: 'weather', submit: true },
         },
       ]);
+    });
+
+    it('aborts sendBrowserAction when timeoutMs elapses', async () => {
+      const origFetch = globalThis.fetch;
+      let receivedSignal = null;
+      globalThis.fetch = (_url, init) => {
+        receivedSignal = init?.signal ?? null;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      };
+
+      try {
+        await assert.rejects(
+          () =>
+            apiMod.sendBrowserAction(
+              'https://vox.example.com',
+              { action: 'scroll_by', device: 'tv-1', dx: 0, dy: 0.8 },
+              { timeoutMs: 25 },
+            ),
+          (err) => err instanceof Error && err.name === 'AbortError',
+        );
+        assert.ok(receivedSignal?.aborted);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     });
   });
 

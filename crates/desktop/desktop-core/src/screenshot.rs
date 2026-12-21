@@ -502,8 +502,6 @@ pub fn linux_capture_tool_order(
                 Grim,
                 GnomeScreenshot,
                 Xfce4Screenshooter,
-                Import,
-                Scrot,
             ]
         } else {
             vec![
@@ -525,8 +523,6 @@ pub fn linux_capture_tool_order(
                 Grim,
                 Xfce4Screenshooter,
                 Spectacle,
-                Import,
-                Scrot,
             ]
         } else {
             vec![
@@ -547,8 +543,6 @@ pub fn linux_capture_tool_order(
             Spectacle,
             GnomeScreenshot,
             Xfce4Screenshooter,
-            Import,
-            Scrot,
         ]
     } else if is_xfce {
         if is_wayland {
@@ -558,8 +552,6 @@ pub fn linux_capture_tool_order(
                 Grim,
                 Spectacle,
                 GnomeScreenshot,
-                Import,
-                Scrot,
             ]
         } else {
             vec![
@@ -579,8 +571,6 @@ pub fn linux_capture_tool_order(
             Grim,
             XdgDesktopPortal,
             Xfce4Screenshooter,
-            Import,
-            Scrot,
         ]
     } else {
         vec![
@@ -997,7 +987,9 @@ mod platform {
                 );
             };
 
-            match run_command("spectacle", &["-b", "-n", flag, "-o", path_str]) {
+            // Always pass `-i` (`--new-instance`) so an already-open Spectacle GUI window
+            // (e.g. an unsaved screenshot) does not hijack the single-instance D-Bus call.
+            match run_command("spectacle", &["-i", "-b", "-n", flag, "-o", path_str]) {
                 ToolRun::NotFound => return ToolAttempt::Unavailable,
                 ToolRun::Failed(err) => {
                     last_error = Some(err);
@@ -1022,7 +1014,7 @@ mod platform {
                                         break;
                                     };
                                     if let ToolRun::Ran(mon_out) =
-                                        run_command("spectacle", &["-b", "-n", "-m", "-o", mon_path])
+                                        run_command("spectacle", &["-i", "-b", "-n", "-m", "-o", mon_path])
                                         && let ToolAttempt::Captured(mon_shot) = finalize_temp_capture(
                                             "spectacle",
                                             &mon_tmp,
@@ -1399,7 +1391,7 @@ else:
     fn capture_screen_mode(mode: ScreenshotMode) -> Result<CapturedScreenshot, String> {
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
         let tools = linux_capture_tool_order(desktop.as_deref(), is_wayland_session());
-        let mut last_error: Option<String> = None;
+        let mut errors: Vec<String> = Vec::new();
 
         for tool in tools {
             let attempt = match tool {
@@ -1416,12 +1408,16 @@ else:
                 ToolAttempt::Captured(shot) => return Ok(shot),
                 ToolAttempt::Cancelled => return Err("Screenshot cancelled".to_string()),
                 ToolAttempt::Unavailable => {}
-                ToolAttempt::Failed(err) => last_error = Some(err),
+                ToolAttempt::Failed(err) => {
+                    if !errors.contains(&err) {
+                        errors.push(err);
+                    }
+                }
             }
         }
 
-        if let Some(err) = last_error {
-            return Err(err);
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
         }
 
         if mode == ScreenshotMode::Region {
@@ -2410,10 +2406,12 @@ mod tests {
     fn linux_capture_tool_order_matches_desktop_environments() {
         use LinuxScreenshotTool::*;
 
-        // KDE Plasma (Wayland & X11) -> spectacle first.
+        // KDE Plasma (Wayland & X11) -> spectacle first; never run X11-only import/scrot on Wayland.
         let kde_wayland = linux_capture_tool_order(Some("KDE"), true);
         assert_eq!(kde_wayland.first(), Some(&Spectacle));
         assert!(kde_wayland.contains(&XdgDesktopPortal));
+        assert!(!kde_wayland.contains(&Import));
+        assert!(!kde_wayland.contains(&Scrot));
         assert_eq!(
             linux_capture_tool_order(Some("plasma"), false).first(),
             Some(&Spectacle)

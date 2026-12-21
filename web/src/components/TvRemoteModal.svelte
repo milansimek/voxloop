@@ -5,7 +5,10 @@
   import {
     COALESCE_INTERVAL_MS,
     CoalescedActionDispatcher,
+    HIGH_FREQ_ACTION_TIMEOUT_MS,
     SCROLL_RAIL_SENSITIVITY,
+    SCROLL_STEP_AMOUNT,
+    TOUCHPAD_SCROLL_SENSITIVITY,
     TouchpadGestureTracker,
     normalizeScrollDelta,
     normalizeTvUrl,
@@ -63,9 +66,15 @@
               dy: delta.dy,
             };
       try {
-        await sendBrowserAction(store.baseUrl, payload);
+        await sendBrowserAction(store.baseUrl, payload, {
+          timeoutMs: HIGH_FREQ_ACTION_TIMEOUT_MS,
+        });
       } catch (err) {
-        flashStatus(err instanceof Error ? err.message : 'TV action failed', 'error');
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        flashStatus(
+          isAbort ? 'TV request timed out' : err instanceof Error ? err.message : 'TV action failed',
+          'error',
+        );
       }
     },
   });
@@ -128,9 +137,28 @@
     }
   }
 
+  function resetPadState(): void {
+    tracker.reset();
+    padTouchCount = 0;
+    padActive = false;
+    padHalo = { ...padHalo, visible: false };
+  }
+
+  function resetRailState(): void {
+    railPointerId = null;
+    railDragging = false;
+    railOffsetY = 0;
+  }
+
+  function handleWindowBlur(): void {
+    resetPadState();
+    resetRailState();
+  }
+
   function handleSelectTv(deviceId: string): void {
     dispatcher.clear();
-    tracker.reset();
+    resetPadState();
+    resetRailState();
     store.selectTvDevice(deviceId);
     const chosen = store.tvDevices.find((d) => d.device_id === deviceId);
     flashStatus(`Controlling ${chosen?.label?.trim() || deviceId}`, 'neutral');
@@ -204,6 +232,9 @@
   function handlePadPointerDown(ev: PointerEvent): void {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
     ev.preventDefault();
+    if (railPointerId !== null) {
+      resetRailState();
+    }
     try {
       padEl?.setPointerCapture(ev.pointerId);
     } catch {
@@ -271,8 +302,8 @@
     const rect = padEl?.getBoundingClientRect();
     const width = rect && rect.width > 0 ? rect.width : 300;
     const height = rect && rect.height > 0 ? rect.height : 240;
-    // Wheel deltaY > 0 already means scroll down, so invert before passing to natural-scroll normalizer.
-    const { dx, dy } = normalizeScrollDelta(-ev.deltaX, -ev.deltaY, width, height, 1.2);
+    // Direct scroll: wheel deltaY > 0 scrolls down (positive dy).
+    const { dx, dy } = normalizeScrollDelta(ev.deltaX, ev.deltaY, width, height, TOUCHPAD_SCROLL_SENSITIVITY);
     dispatcher.enqueue('scroll_by', dx, dy);
   }
 
@@ -286,6 +317,9 @@
   function handleRailPointerDown(ev: PointerEvent): void {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
     ev.preventDefault();
+    if (tracker.activeCount > 0) {
+      resetPadState();
+    }
     try {
       railEl?.setPointerCapture(ev.pointerId);
     } catch {
@@ -303,8 +337,8 @@
     const deltaY = ev.clientY - railLastY;
     railLastY = ev.clientY;
     const rect = railEl?.getBoundingClientRect();
-    const height = rect && rect.height > 0 ? rect.height : 160;
-    railOffsetY = Math.max(-18, Math.min(18, railOffsetY + deltaY * 0.45));
+    const height = rect && rect.height > 0 ? rect.height : 260;
+    railOffsetY = Math.max(-32, Math.min(32, railOffsetY + deltaY * 0.45));
     const { dy } = normalizeScrollDelta(0, deltaY, 1, height, SCROLL_RAIL_SENSITIVITY);
     dispatcher.enqueue('scroll_by', 0, dy);
   }
@@ -318,17 +352,15 @@
     } catch {
       // Ignore release errors
     }
-    railPointerId = null;
-    railDragging = false;
-    railOffsetY = 0;
+    resetRailState();
     dispatcher.flushNow();
   }
 
   function handleRailWheel(ev: WheelEvent): void {
     ev.preventDefault();
     const rect = railEl?.getBoundingClientRect();
-    const height = rect && rect.height > 0 ? rect.height : 160;
-    const { dy } = normalizeScrollDelta(0, -ev.deltaY, 1, height, 1.2);
+    const height = rect && rect.height > 0 ? rect.height : 260;
+    const { dy } = normalizeScrollDelta(0, ev.deltaY, 1, height, SCROLL_RAIL_SENSITIVITY);
     dispatcher.enqueue('scroll_by', 0, dy);
   }
 
@@ -339,6 +371,8 @@
     if (rippleTimer !== null) clearTimeout(rippleTimer);
   });
 </script>
+
+<svelte:window onblur={handleWindowBlur} />
 
 <div
   class="vi-tv-backdrop"
@@ -357,7 +391,7 @@
     }
   }}
 >
-  <div class="vi-tv-sheet">
+  <div class="vi-tv-modal">
     <header class="vi-tv-head">
       <div class="vi-tv-head-left">
         <div class="vi-tv-head-icon" aria-hidden="true">
@@ -465,6 +499,7 @@
         onpointermove={handlePadPointerMove}
         onpointerup={handlePadPointerUp}
         onpointercancel={handlePadPointerCancel}
+        onlostpointercapture={handlePadPointerCancel}
         onwheel={handlePadWheel}
         onkeydown={handlePadKeydown}
       >
@@ -507,10 +542,10 @@
           title="Scroll up"
           onclick={() => {
             triggerHaptic(8);
-            void fireAction('scroll_up');
+            void fireAction('scroll_up', { amount: SCROLL_STEP_AMOUNT });
           }}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="18 15 12 9 6 15" />
           </svg>
         </button>
@@ -530,14 +565,15 @@
           onpointermove={handleRailPointerMove}
           onpointerup={endRailDrag}
           onpointercancel={endRailDrag}
+          onlostpointercapture={endRailDrag}
           onwheel={handleRailWheel}
           onkeydown={(ev) => {
             if (ev.key === 'ArrowUp') {
               ev.preventDefault();
-              void fireAction('scroll_up');
+              void fireAction('scroll_up', { amount: SCROLL_STEP_AMOUNT });
             } else if (ev.key === 'ArrowDown') {
               ev.preventDefault();
-              void fireAction('scroll_down');
+              void fireAction('scroll_down', { amount: SCROLL_STEP_AMOUNT });
             }
           }}
         >
@@ -546,7 +582,7 @@
             style:transform="translateY({railOffsetY}px)"
             aria-hidden="true"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="8 7 12 3 16 7" />
               <line x1="12" y1="3" x2="12" y2="21" />
               <polyline points="8 17 12 21 16 17" />
@@ -561,10 +597,10 @@
           title="Scroll down"
           onclick={() => {
             triggerHaptic(8);
-            void fireAction('scroll_down');
+            void fireAction('scroll_down', { amount: SCROLL_STEP_AMOUNT });
           }}
         >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polyline points="6 9 12 15 18 9" />
           </svg>
         </button>
@@ -713,19 +749,24 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    padding: 12px;
+    overflow: hidden;
   }
 
-  .vi-tv-sheet {
-    width: min(444px, 100%);
-    max-height: min(720px, calc(100dvh - 32px));
+  .vi-tv-modal {
+    width: min(960px, 95vw);
+    height: min(92vh, 920px);
+    height: min(92dvh, 920px);
+    max-height: 94vh;
+    max-height: 94dvh;
+    overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
     display: flex;
     flex-direction: column;
-    gap: 11px;
-    padding: 14px;
-    border-radius: 14px;
+    gap: 12px;
+    padding: 16px;
+    border-radius: 16px;
     background: var(--vi-surface);
     color: var(--vi-ink);
     border: 1px solid var(--vi-border-strong);
@@ -734,22 +775,24 @@
 
   .vi-tv-head {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
     gap: 10px;
+    flex-shrink: 0;
+    min-width: 0;
   }
 
   .vi-tv-head-left {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     min-width: 0;
   }
 
   .vi-tv-head-icon {
-    width: 32px;
-    height: 32px;
-    border-radius: 9px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
     background: var(--vi-well);
     border: 1px solid var(--vi-border);
     color: var(--vi-ink);
@@ -770,11 +813,12 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .vi-tv-title {
     margin: 0;
-    font-size: 14.5px;
+    font-size: 16px;
     font-weight: 650;
     line-height: 1.2;
     letter-spacing: -0.01em;
@@ -785,14 +829,15 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 2px 8px;
+    padding: 3px 9px;
     border-radius: 999px;
     background: var(--vi-well);
     border: 1px solid var(--vi-border);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 560;
     color: var(--vi-muted);
-    max-width: 200px;
+    max-width: 220px;
+    min-width: 0;
   }
 
   .vi-tv-single-pill span:last-child {
@@ -802,7 +847,7 @@
   }
 
   .vi-tv-status {
-    font-size: 11.5px;
+    font-size: 12px;
     line-height: 1.3;
     color: var(--vi-muted);
   }
@@ -817,9 +862,9 @@
 
   .vi-tv-close-btn {
     appearance: none;
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
     border: 1px solid var(--vi-border);
     background: var(--vi-well);
     color: var(--vi-muted);
@@ -838,8 +883,9 @@
   .vi-tv-selector {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .vi-tv-pill {
@@ -847,12 +893,13 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 5px 10px;
+    min-height: 36px;
+    padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid var(--vi-border);
     background: var(--vi-well);
     color: var(--vi-muted);
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 580;
     cursor: pointer;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
@@ -885,32 +932,35 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    flex-shrink: 0;
+    min-width: 0;
   }
 
   .vi-tv-input-row,
   .vi-tv-text-form {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     min-width: 0;
+    flex-shrink: 0;
   }
 
   .vi-tv-input {
     flex: 1 1 0;
     min-width: 0;
-    height: 36px;
-    padding: 0 10px;
-    border-radius: 9px;
+    height: 44px;
+    padding: 0 12px;
+    border-radius: 10px;
     border: 1px solid var(--vi-border);
     background: var(--vi-well);
     color: var(--vi-ink);
-    font-size: 13px;
+    font-size: 14px;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
   .vi-tv-url-input {
     font-family: var(--vi-mono);
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .vi-tv-input::placeholder {
@@ -925,10 +975,10 @@
   .vi-tv-primary-btn,
   .vi-tv-sec-btn {
     appearance: none;
-    height: 36px;
-    padding: 0 12px;
-    border-radius: 9px;
-    font-size: 12.5px;
+    height: 44px;
+    padding: 0 16px;
+    border-radius: 10px;
+    font-size: 14px;
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
@@ -964,7 +1014,7 @@
 
   .vi-tv-inline-err {
     margin: 0;
-    font-size: 11.5px;
+    font-size: 12px;
     color: var(--vi-tx);
     padding: 0 2px;
   }
@@ -973,17 +1023,19 @@
   .vi-tv-deck {
     display: flex;
     align-items: stretch;
-    gap: 8px;
-    height: 240px;
+    gap: 10px;
+    flex: 1 1 auto;
+    min-height: 260px;
+    min-width: 0;
     user-select: none;
     -webkit-user-select: none;
   }
 
   .vi-tv-pad {
     position: relative;
-    flex: 1 1 82%;
+    flex: 1 1 auto;
     min-width: 0;
-    border-radius: 12px;
+    border-radius: 14px;
     border: 1px solid var(--vi-border-strong);
     background: var(--vi-well);
     overflow: hidden;
@@ -992,7 +1044,7 @@
     display: flex;
     align-items: flex-end;
     justify-content: center;
-    padding: 10px 12px;
+    padding: 12px 14px;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
@@ -1010,16 +1062,16 @@
       color-mix(in srgb, var(--vi-faint) 28%, transparent) 1px,
       transparent 1px
     );
-    background-size: 16px 16px;
-    background-position: 8px 8px;
+    background-size: 18px 18px;
+    background-position: 9px 9px;
   }
 
   .vi-tv-pad-halo {
     position: absolute;
-    width: 40px;
-    height: 40px;
-    margin-left: -20px;
-    margin-top: -20px;
+    width: 44px;
+    height: 44px;
+    margin-left: -22px;
+    margin-top: -22px;
     border-radius: 50%;
     background: color-mix(in srgb, var(--vi-accent) 22%, transparent);
     border: 1px solid color-mix(in srgb, var(--vi-accent) 45%, transparent);
@@ -1028,10 +1080,10 @@
 
   .vi-tv-pad-ripple {
     position: absolute;
-    width: 44px;
-    height: 44px;
-    margin-left: -22px;
-    margin-top: -22px;
+    width: 48px;
+    height: 48px;
+    margin-left: -24px;
+    margin-top: -24px;
     border-radius: 50%;
     border: 2px solid var(--vi-accent);
     pointer-events: none;
@@ -1054,28 +1106,28 @@
     z-index: 1;
     pointer-events: none;
     text-align: center;
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.3;
     color: var(--vi-faint);
-    padding: 3px 8px;
+    padding: 4px 10px;
     border-radius: 999px;
-    background: color-mix(in srgb, var(--vi-surface) 78%, transparent);
+    background: color-mix(in srgb, var(--vi-surface) 82%, transparent);
+    max-width: 100%;
   }
 
   .vi-tv-rail {
-    flex: 0 0 18%;
-    min-width: 48px;
-    max-width: 64px;
+    flex: 0 0 96px;
+    width: 96px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 8px;
     touch-action: none;
   }
 
   .vi-tv-rail-step {
     appearance: none;
-    height: 36px;
-    border-radius: 9px;
+    height: 46px;
+    border-radius: 10px;
     border: 1px solid var(--vi-border);
     background: var(--vi-well);
     color: var(--vi-muted);
@@ -1099,7 +1151,8 @@
 
   .vi-tv-rail-track {
     flex: 1 1 0;
-    border-radius: 10px;
+    min-height: 110px;
+    border-radius: 12px;
     border: 1px solid var(--vi-border-strong);
     background: var(--vi-well);
     touch-action: none;
@@ -1117,9 +1170,9 @@
   }
 
   .vi-tv-rail-thumb {
-    width: 32px;
-    height: 44px;
-    border-radius: 8px;
+    width: 48px;
+    height: 58px;
+    border-radius: 10px;
     border: 1px solid var(--vi-border);
     background: var(--vi-surface);
     color: var(--vi-muted);
@@ -1139,27 +1192,35 @@
   .vi-tv-controls {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
+    gap: 8px;
+    flex-shrink: 0;
+    min-width: 0;
   }
 
   .vi-tv-ctrl-btn {
     appearance: none;
-    min-height: 36px;
-    padding: 6px 6px;
-    border-radius: 9px;
+    min-height: 46px;
+    padding: 8px 10px;
+    border-radius: 10px;
     border: 1px solid var(--vi-border);
     background: var(--vi-well);
     color: var(--vi-ink);
-    font-size: 11.5px;
+    font-size: 14px;
     font-weight: 580;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 6px;
     cursor: pointer;
     white-space: nowrap;
     min-width: 0;
+    overflow: hidden;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .vi-tv-ctrl-btn span {
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .vi-tv-ctrl-btn:hover {
@@ -1175,7 +1236,7 @@
 
   .vi-tv-ctrl-mono {
     font-family: var(--vi-mono);
-    font-size: 11.5px;
+    font-size: 14px;
     font-variant-numeric: tabular-nums;
   }
 
@@ -1188,35 +1249,73 @@
     color: var(--vi-accent);
   }
 
-  @media (max-width: 520px) {
+  @media (max-height: 680px) {
     .vi-tv-backdrop {
-      align-items: flex-end;
-      padding: 0;
+      padding: 8px;
     }
 
-    .vi-tv-sheet {
-      width: 100%;
+    .vi-tv-modal {
+      gap: 9px;
+      padding: 12px 14px;
+    }
+
+    .vi-tv-controls {
+      gap: 6px;
+    }
+  }
+
+  @media (max-width: 520px) {
+    .vi-tv-backdrop {
+      padding: 4px;
+    }
+
+    .vi-tv-modal {
+      width: 98vw;
+      height: 92vh;
+      height: 92dvh;
+      max-height: 94vh;
       max-height: 94dvh;
-      border-radius: 16px 16px 0 0;
-      border-bottom: 0;
-      border-left: 0;
-      border-right: 0;
-      padding: 13px 12px max(14px, env(safe-area-inset-bottom, 14px));
+      border-radius: 14px;
+      padding: 12px 10px max(12px, env(safe-area-inset-bottom, 12px));
       gap: 10px;
     }
 
     .vi-tv-deck {
-      height: 232px;
+      gap: 8px;
+    }
+
+    .vi-tv-rail {
+      flex: 0 0 72px;
+      width: 72px;
+      gap: 6px;
+    }
+
+    .vi-tv-rail-thumb {
+      width: 42px;
+      height: 52px;
+    }
+
+    .vi-tv-input-row,
+    .vi-tv-text-form {
+      gap: 6px;
+    }
+
+    .vi-tv-primary-btn,
+    .vi-tv-sec-btn {
+      padding: 0 12px;
+    }
+
+    .vi-tv-controls {
+      gap: 6px;
     }
 
     .vi-tv-ctrl-btn {
-      font-size: 11px;
-      padding: 6px 4px;
-      gap: 3px;
+      padding: 8px 6px;
+      gap: 4px;
     }
   }
 
-  @media (max-width: 360px) {
+  @media (max-width: 460px) {
     .vi-tv-ctrl-btn svg {
       display: none;
     }

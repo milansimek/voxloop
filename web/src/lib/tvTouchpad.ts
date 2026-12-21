@@ -1,9 +1,11 @@
-export const TOUCHPAD_POINTER_SENSITIVITY = 1.4;
-export const TOUCHPAD_SCROLL_SENSITIVITY = 1.6;
-export const SCROLL_RAIL_SENSITIVITY = 1.8;
+export const TOUCHPAD_POINTER_SENSITIVITY = 1.8;
+export const TOUCHPAD_SCROLL_SENSITIVITY = 2.6;
+export const SCROLL_RAIL_SENSITIVITY = 3.0;
+export const SCROLL_STEP_AMOUNT = 0.9;
 export const TAP_MAX_DURATION_MS = 240;
 export const TAP_MAX_MOVEMENT_PX = 10;
-export const COALESCE_INTERVAL_MS = 40;
+export const COALESCE_INTERVAL_MS = 22;
+export const HIGH_FREQ_ACTION_TIMEOUT_MS = 1500;
 export const MIN_DELTA_EPSILON = 0.0005;
 
 const MAX_POINTER_DELTA = 2.0;
@@ -102,10 +104,11 @@ export function normalizeScrollDelta(
   const width = Math.max(1, Number.isFinite(surfaceWidth) ? surfaceWidth : 1);
   const height = Math.max(1, Number.isFinite(surfaceHeight) ? surfaceHeight : 1);
   const scale = Number.isFinite(sensitivity) && sensitivity > 0 ? sensitivity : TOUCHPAD_SCROLL_SENSITIVITY;
-  // Natural touch scroll: dragging fingers upward (negative deltaPxY) scrolls down (positive dy).
+  // Direct scroll: dragging finger down (positive deltaPxY) scrolls down (positive dy);
+  // dragging finger up (negative deltaPxY) scrolls up (negative dy).
   return {
-    dx: clampAndRound((-deltaPxX / width) * scale, MAX_SCROLL_DELTA),
-    dy: clampAndRound((-deltaPxY / height) * scale, MAX_SCROLL_DELTA),
+    dx: clampAndRound((deltaPxX / width) * scale, MAX_SCROLL_DELTA),
+    dy: clampAndRound((deltaPxY / height) * scale, MAX_SCROLL_DELTA),
   };
 }
 
@@ -379,15 +382,19 @@ export class CoalescedActionDispatcher {
 
     this.inFlight = true;
     this.lastSentAt = this.now();
-    void Promise.resolve(this.send(batch))
-      .catch(() => {
-        // Transient network failures on continuous gestures are swallowed cleanly; caller handles reporting if needed.
-      })
-      .finally(() => {
-        this.inFlight = false;
-        if (!this.disposed && this.pending) {
-          this.scheduleOrFlush();
-        }
-      });
+    void this.runSend(batch);
+  }
+
+  private async runSend(batch: CoalescedDelta): Promise<void> {
+    try {
+      await this.send(batch);
+    } catch {
+      // Transient network failures or timeouts on continuous gestures are swallowed cleanly; caller handles reporting if needed.
+    } finally {
+      this.inFlight = false;
+      if (!this.disposed && this.pending) {
+        this.scheduleOrFlush();
+      }
+    }
   }
 }

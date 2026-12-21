@@ -114,26 +114,32 @@ object TvWebActions {
               if (root && (root.scrollHeight > root.clientHeight + 8 || root.scrollWidth > root.clientWidth + 8)) {
                 target = root;
               } else {
-                var best = null;
-                var bestArea = 0;
-                var nodes = document.querySelectorAll('*');
-                for (var i = 0; i < nodes.length; i++) {
-                  var el = nodes[i];
-                  if (el.scrollHeight <= el.clientHeight + 8 && el.scrollWidth <= el.clientWidth + 8) continue;
-                  var st = window.getComputedStyle(el);
-                  if (!st) continue;
-                  var canV = (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 8;
-                  var canH = (st.overflowX === 'auto' || st.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 8;
-                  if (!canV && !canH) continue;
-                  if (st.display === 'none' || st.visibility === 'hidden') continue;
-                  var r = el.getBoundingClientRect();
-                  var area = r.width * r.height;
-                  if (area > bestArea) {
-                    bestArea = area;
-                    best = el;
+                var cached = window.__vlScrollTarget;
+                if (cached && cached.isConnected && (cached.scrollHeight > cached.clientHeight + 8 || cached.scrollWidth > cached.clientWidth + 8)) {
+                  target = cached;
+                } else {
+                  var best = null;
+                  var bestArea = 0;
+                  var nodes = document.querySelectorAll('*');
+                  for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    if (el.scrollHeight <= el.clientHeight + 8 && el.scrollWidth <= el.clientWidth + 8) continue;
+                    var st = window.getComputedStyle(el);
+                    if (!st) continue;
+                    var canV = (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 8;
+                    var canH = (st.overflowX === 'auto' || st.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 8;
+                    if (!canV && !canH) continue;
+                    if (st.display === 'none' || st.visibility === 'hidden') continue;
+                    var r = el.getBoundingClientRect();
+                    var area = r.width * r.height;
+                    if (area > bestArea) {
+                      bestArea = area;
+                      best = el;
+                    }
                   }
+                  window.__vlScrollTarget = best;
+                  target = best || root;
                 }
-                target = best || root;
               }
               if (!target) return 'no_target';
               var pxX = Math.round((target.clientWidth || window.innerWidth || 1280) * $dxFormatted);

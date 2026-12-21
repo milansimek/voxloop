@@ -153,7 +153,25 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(url: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  if (timeoutMs !== undefined && timeoutMs > 0) {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      if (!res.ok) {
+        throw new ApiError(await parseError(res), res.status);
+      }
+      if (res.status === 204) {
+        return undefined as T;
+      }
+      return (await res.json()) as T;
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  }
   const res = await fetch(url, init);
   if (!res.ok) {
     throw new ApiError(await parseError(res), res.status);
@@ -519,12 +537,17 @@ export async function openUrlOnDevice(
 export async function sendBrowserAction(
   baseUrl: string,
   payload: BrowserActionRequest,
+  opts?: { timeoutMs?: number },
 ): Promise<BrowserActionResponse> {
-  return requestJson<BrowserActionResponse>(apiUrl(baseUrl, '/browser/action'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  return requestJson<BrowserActionResponse>(
+    apiUrl(baseUrl, '/browser/action'),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    opts?.timeoutMs,
+  );
 }
 
 export async function postWindowActionResult(

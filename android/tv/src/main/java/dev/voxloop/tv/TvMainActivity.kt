@@ -25,14 +25,17 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 class TvMainActivity : AppCompatActivity() {
 
     private enum class Screen { PAIRING, STANDBY, BROWSER }
 
     private lateinit var prefs: TvPrefs
-    private lateinit var sseClient: TvSseClient
 
     private lateinit var layoutPairing: View
     private lateinit var layoutStandby: View
@@ -78,12 +81,15 @@ class TvMainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pairingServer: TvPairingServer? = null
+    private var eventsJob: Job? = null
     private var defaultUserAgent: String = ""
     private var currentScreen: Screen = Screen.PAIRING
     private var previousScreenBeforePairing: Screen = Screen.STANDBY
     private var currentUrl: String = ""
     private var lastConnectionState: ConnectionState = ConnectionState.IDLE
-    private var lastConnectionDetail: String = "Connecting…"
+    private var lastConnectionDetail: String = "Standby"
+    private var intentPendingOpenUrl: Pair<String, String>? = null
+    private var intentPendingHome: Boolean = false
 
     private val hideHudRunnable = Runnable {
         tvHudToast.visibility = View.GONE
@@ -98,54 +104,39 @@ class TvMainActivity : AppCompatActivity() {
         bindViews()
         setupWebView()
         setupClickListeners()
+        observeConnectionStatus()
 
-        sseClient = TvSseClient(
-            onStateChanged = { state, detail ->
-                runOnUiThread {
-                    lastConnectionState = state
-                    lastConnectionDetail = detail
-                    updateConnectionUi()
-                }
-            },
-            onEvent = { event ->
-                runOnUiThread {
-                    handleRemoteEvent(event)
-                }
-            },
-        )
-
-        val pendingUrl = applyIntentExtras(intent)
+        val configChanged = applyIntentExtras(intent)
         if (prefs.isConfigured) {
-            startSseConnection()
-            if (pendingUrl != null) {
-                openUrlInBrowser(pendingUrl, pendingUrl)
+            if (configChanged) {
+                TvBackgroundService.reconfigure(this)
             } else {
+                TvBackgroundService.start(this)
+            }
+            if (intentPendingOpenUrl == null) {
                 showStandbyScreen()
             }
         } else {
             showPairingScreen(canCancel = false)
-            if (pendingUrl != null) {
-                openUrlInBrowser(pendingUrl, pendingUrl)
-            }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val pendingUrl = applyIntentExtras(intent)
+        val configChanged = applyIntentExtras(intent)
         if (prefs.isConfigured) {
             stopPairingServer()
-            startSseConnection()
-            if (pendingUrl != null) {
-                openUrlInBrowser(pendingUrl, pendingUrl)
-            } else if (currentScreen == Screen.PAIRING) {
+            if (configChanged) {
+                TvBackgroundService.reconfigure(this)
+            } else {
+                TvBackgroundService.start(this)
+            }
+            if (currentScreen == Screen.PAIRING && intentPendingOpenUrl == null && !intentPendingHome) {
                 showStandbyScreen()
             } else {
                 refreshStandbyMetadata()
             }
-        } else if (pendingUrl != null) {
-            openUrlInBrowser(pendingUrl, pendingUrl)
         }
     }
 
@@ -154,6 +145,28 @@ class TvMainActivity : AppCompatActivity() {
         if (currentScreen == Screen.PAIRING && pairingServer == null) {
             startPairingServer()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (prefs.isConfigured) {
+            TvBackgroundService.start(this)
+        }
+        eventsJob?.cancel()
+        eventsJob = lifecycleScope.launch {
+            TvRuntimeBus.events.collect { event ->
+                handleRemoteEvent(event)
+            }
+        }
+        TvRuntimeBus.setActivityForeground(true)
+        drainPendingWakeEvents()
+    }
+
+    override fun onPause() {
+        TvRuntimeBus.setActivityForeground(false)
+        eventsJob?.cancel()
+        eventsJob = null
+        super.onPause()
     }
 
     override fun onStop() {
@@ -167,8 +180,50 @@ class TvMainActivity : AppCompatActivity() {
         super.onDestroy()
         mainHandler.removeCallbacksAndMessages(null)
         stopPairingServer()
-        sseClient.stop()
         runCatching { webView.destroy() }
+    }
+
+    private fun observeConnectionStatus() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                TvRuntimeBus.connectionStatus.collect { status ->
+                    lastConnectionState = status.state
+                    lastConnectionDetail = status.detail
+                    updateConnectionUi()
+                }
+            }
+        }
+    }
+
+    private fun drainPendingWakeEvents() {
+        val busOpenUrl = TvRuntimeBus.consumePendingOpenUrl()
+        val busHome = TvRuntimeBus.consumePendingHome()
+        val fallbackOpen = intentPendingOpenUrl
+        val fallbackHome = intentPendingHome
+        intentPendingOpenUrl = null
+        intentPendingHome = false
+
+        when {
+            busOpenUrl != null -> {
+                openUrlInBrowser(busOpenUrl.url, busOpenUrl.label)
+            }
+
+            busHome -> {
+                if (prefs.isConfigured) {
+                    showStandbyScreen()
+                }
+            }
+
+            fallbackOpen != null -> {
+                openUrlInBrowser(fallbackOpen.first, fallbackOpen.second)
+            }
+
+            fallbackHome -> {
+                if (prefs.isConfigured) {
+                    showStandbyScreen()
+                }
+            }
+        }
     }
 
     private fun bindViews() {
@@ -332,27 +387,45 @@ class TvMainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyIntentExtras(intent: Intent?): String? {
-        if (intent == null) return null
+    private fun applyIntentExtras(intent: Intent?): Boolean {
+        if (intent == null) return false
+        var configChanged = false
         val extraServer = intent.getStringExtra(EXTRA_SERVER_URL)?.trim().orEmpty()
         val extraToken = intent.getStringExtra(EXTRA_TOKEN)?.trim()
         val extraDeviceName = intent.getStringExtra(EXTRA_DEVICE_NAME)?.trim().orEmpty()
         val extraOpenUrl = intent.getStringExtra(EXTRA_OPEN_URL)?.trim().orEmpty()
+        val extraOpenLabel = intent.getStringExtra(EXTRA_OPEN_LABEL)?.trim().orEmpty()
+        val extraActionHome = intent.getBooleanExtra(EXTRA_ACTION_HOME, false)
 
         if (extraServer.isNotEmpty()) {
             val normalized = TvPrefs.normalizeServerUrl(extraServer)
-            if (TvWebActions.isAllowedUrl(normalized)) {
+            if (TvWebActions.isAllowedUrl(normalized) && normalized != prefs.serverUrl) {
                 prefs.serverUrl = normalized
+                configChanged = true
             }
         }
-        if (extraToken != null) {
+        if (extraToken != null && extraToken != prefs.token) {
             prefs.token = extraToken
+            configChanged = true
         }
-        if (extraDeviceName.isNotEmpty()) {
+        if (extraDeviceName.isNotEmpty() && extraDeviceName != prefs.deviceName) {
             prefs.deviceName = extraDeviceName
+            configChanged = true
         }
 
-        return extraOpenUrl.takeIf { TvWebActions.isAllowedUrl(it) }
+        if (TvWebActions.isAllowedUrl(extraOpenUrl)) {
+            intentPendingOpenUrl = extraOpenUrl to extraOpenLabel.ifEmpty { extraOpenUrl }
+            intentPendingHome = false
+        } else if (extraActionHome) {
+            intentPendingHome = true
+            intentPendingOpenUrl = null
+        }
+
+        intent.removeExtra(EXTRA_OPEN_URL)
+        intent.removeExtra(EXTRA_OPEN_LABEL)
+        intent.removeExtra(EXTRA_ACTION_HOME)
+
+        return configChanged
     }
 
     private fun applyPairingConfig(payload: PairingPayload) {
@@ -362,25 +435,14 @@ class TvMainActivity : AppCompatActivity() {
             prefs.deviceName = payload.deviceName
         }
         stopPairingServer()
-        startSseConnection()
+        refreshStandbyMetadata()
+        TvBackgroundService.reconfigure(this)
         if (previousScreenBeforePairing == Screen.BROWSER && currentUrl.isNotBlank()) {
             showBrowserScreen()
             showHudToast("Connected as ${prefs.deviceName}")
         } else {
             showStandbyScreen()
         }
-    }
-
-    private fun startSseConnection() {
-        if (!prefs.isConfigured) return
-        refreshStandbyMetadata()
-        sseClient.start(
-            scope = lifecycleScope,
-            serverUrl = prefs.serverUrl,
-            token = prefs.token,
-            deviceId = prefs.deviceId,
-            deviceName = prefs.deviceName,
-        )
     }
 
     private fun showPairingScreen(canCancel: Boolean) {
@@ -574,13 +636,11 @@ class TvMainActivity : AppCompatActivity() {
             "pointer_move" -> {
                 if (currentScreen != Screen.BROWSER) return
                 pointerOverlay.moveBy(event.dx, event.dy)
-                val (px, py) = pointerOverlay.pixelPosition()
-                dispatchHoverEvent(px, py)
             }
 
             "pointer_click" -> {
                 if (currentScreen != Screen.BROWSER) return
-                val (px, py) = pointerOverlay.pixelPosition()
+                val (px, py) = pointerOverlay.snapToTarget()
                 pointerOverlay.triggerClickPulse()
                 dispatchSyntheticClick(px, py)
             }
@@ -647,18 +707,6 @@ class TvMainActivity : AppCompatActivity() {
 
             "toggle_desktop" -> {
                 toggleDesktopMode()
-            }
-        }
-    }
-
-    private fun dispatchHoverEvent(px: Float, py: Float) {
-        runCatching {
-            val now = SystemClock.uptimeMillis()
-            val hover = MotionEvent.obtain(now, now, MotionEvent.ACTION_HOVER_MOVE, px, py, 0)
-            try {
-                webView.dispatchGenericMotionEvent(hover)
-            } finally {
-                hover.recycle()
             }
         }
     }
@@ -804,6 +852,8 @@ class TvMainActivity : AppCompatActivity() {
         const val EXTRA_TOKEN = "token"
         const val EXTRA_DEVICE_NAME = "device_name"
         const val EXTRA_OPEN_URL = "open_url"
+        const val EXTRA_OPEN_LABEL = "open_label"
+        const val EXTRA_ACTION_HOME = "action_home"
 
         private const val HUD_TOAST_DURATION_MS = 2_200L
         private const val SYNTHETIC_CLICK_HOLD_MS = 35L

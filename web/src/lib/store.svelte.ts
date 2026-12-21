@@ -42,7 +42,6 @@ import {
 } from './screenshotTrigger';
 import {
   isBareSessionAddress,
-  isPotentialBareSessionAddress,
   parseSwitchChatCommand,
   resolveMatchedSwitchSession,
 } from './voiceCommands';
@@ -2599,18 +2598,31 @@ export class VoxLoopStore {
     const hasPendingAttachments = this.pendingAttachments.length > 0;
 
     if (!isReplyMode && snapshot.pinnedDispatchTarget) {
-      if (!hasPendingAttachments && isPotentialBareSessionAddress(trimmed)) {
-        try {
-          const pinnedMatch = await matchDispatchTarget(this.baseUrl, trimmed);
-          if (this.disposed) return null;
-          const bareTarget = isBareSessionAddress(pinnedMatch, false);
-          if (bareTarget) {
-            this.switchChatToSession(bareTarget);
-            return null;
-          }
-        } catch {
-          // Matcher error should never block dispatching to a pinned target
-        }
+      let pinnedMatch: DispatchMatchResponse | null = null;
+      try {
+        pinnedMatch = await matchDispatchTarget(this.baseUrl, trimmed);
+        if (this.disposed) return null;
+      } catch {
+        // Matcher error should never block dispatching to a pinned target
+      }
+      const bareTarget = isBareSessionAddress(pinnedMatch, hasPendingAttachments);
+      if (bareTarget) {
+        this.switchChatToSession(bareTarget);
+        return null;
+      }
+      if (pinnedMatch?.explicit_address && pinnedMatch.matched) {
+        const cleaned = (pinnedMatch.cleaned_body ?? '').trim();
+        const body = hasPendingAttachments ? cleaned : cleaned || trimmed;
+        const ok = await this.dispatchToSession(pinnedMatch.matched.session, body, {
+          silentToast: true,
+          fromVoiceCommit: true,
+        });
+        return ok
+          ? {
+              text: body,
+              targetLabel: this.formatHandsFreeSessionLabel(pinnedMatch.matched.session),
+            }
+          : null;
       }
       const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
       const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {

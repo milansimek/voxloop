@@ -1447,15 +1447,7 @@ export class PttController {
     const pinned = lockedSnapshot?.pinnedDispatchTarget ?? null;
     const hasAttachments = this.hooks.hasPendingAttachments?.() ?? false;
 
-    if (pinned) {
-      if (!forcePaused && allowAutoSendZero && !hasAttachments && isPotentialBareSessionAddress(transcript)) {
-        const switched = await this.tryBareSessionSwitch(transcript);
-        if (switched) {
-          return;
-        }
-        this.phase = 'matching';
-        this.previewMode = 'dispatch';
-      }
+    if (pinned && forcePaused) {
       this.dispatchMatch = null;
       this.dispatchCandidates = [];
       this.addressPhrase = null;
@@ -1463,35 +1455,28 @@ export class PttController {
       if (this.hooks.getSessions().length === 0) {
         void this.hooks.refreshSessions();
       }
-      if (allowAutoSendZero && previewSecs === 0) {
-        const ok = await this.hooks.onCommitDispatch(pinned, transcript);
-        if (ok) {
-          this.lockedCapture = null;
-          this.clearDispatchState();
-          this.phase = 'idle';
-          return;
-        }
-        this.enterPreview(transcript, -1);
-        return;
-      }
-      const durationSecs: PreviewSecs = forcePaused
-        ? -1
-        : !allowAutoSendZero && previewSecs === 0
-          ? DEFAULT_PREVIEW_SECS
-          : previewSecs;
-      this.enterPreview(transcript, durationSecs);
+      this.enterPreview(transcript, -1);
       return;
     }
 
     try {
       const hadSessions = this.hooks.getSessions().length > 0;
       const sessionsPromise = this.hooks.refreshSessions();
-      const res = await matchDispatchTarget(this.hooks.getBaseUrl(), transcript);
-      if (!hadSessions) {
+      let res: DispatchMatchResponse | null = null;
+      try {
+        res = await matchDispatchTarget(this.hooks.getBaseUrl(), transcript);
+      } catch (matchErr) {
+        if (!pinned) {
+          throw matchErr;
+        }
+        // Matcher error should never block dispatching to a pinned chat/target
+        res = null;
+      }
+      if (!hadSessions && !pinned) {
         await sessionsPromise;
       }
 
-      if (!forcePaused && allowAutoSendZero) {
+      if (res && !forcePaused && allowAutoSendZero) {
         const bareTarget = isBareSessionAddress(res, hasAttachments);
         if (bareTarget) {
           this.lockedCapture = null;
@@ -1502,35 +1487,45 @@ export class PttController {
         }
       }
 
-      this.dispatchMatch = res;
-      this.dispatchCandidates = res.candidates ?? [];
-
       let body: string;
       const lockedSticky = lockedSnapshot?.stickyTarget ?? null;
-      let sticky = !res.explicit_address ? (lockedSnapshot?.stickySession ?? null) : null;
-      if (sticky && lockedSticky && !hadSessions) {
+      let sticky = !res?.explicit_address ? (lockedSnapshot?.stickySession ?? null) : null;
+      if (sticky && lockedSticky && !hadSessions && !pinned) {
         const refreshed = this.hooks.getSessions().find((s) => s.peer === lockedSticky.peer);
         if (refreshed) {
           sticky = refreshed;
         }
       }
 
-      if (res.explicit_address && res.matched) {
+      if (res?.explicit_address && res.matched) {
+        this.dispatchMatch = res;
+        this.dispatchCandidates = res.candidates ?? [];
         this.addressPhrase = res.address_phrase ?? null;
         this.selectedTarget = res.matched.session;
         this.routedBySticky = false;
         body = (res.cleaned_body ?? '').trim();
+      } else if (pinned) {
+        this.dispatchMatch = null;
+        this.dispatchCandidates = [];
+        this.addressPhrase = null;
+        this.selectedTarget = pinned;
+        this.routedBySticky = false;
+        body = transcript;
       } else if (sticky) {
+        this.dispatchMatch = res;
+        this.dispatchCandidates = res?.candidates ?? [];
         this.addressPhrase = null;
         this.selectedTarget = sticky;
         this.routedBySticky = true;
         body = transcript;
       } else {
-        this.addressPhrase = res.address_phrase ?? null;
-        this.selectedTarget = res.matched?.session ?? null;
+        this.dispatchMatch = res;
+        this.dispatchCandidates = res?.candidates ?? [];
+        this.addressPhrase = res?.address_phrase ?? null;
+        this.selectedTarget = res?.matched?.session ?? null;
         this.routedBySticky = false;
-        const cleaned = (res.cleaned_body ?? '').trim();
-        body = cleaned || (res.matched ? '' : transcript);
+        const cleaned = (res?.cleaned_body ?? '').trim();
+        body = cleaned || (res?.matched ? '' : transcript);
       }
 
       if (!this.selectedTarget && this.dispatchCandidates.length === 0) {

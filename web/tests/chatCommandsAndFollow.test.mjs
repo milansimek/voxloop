@@ -1176,4 +1176,168 @@ describe('Bare-session-name chat switching', () => {
     assert.equal(store.pendingAttachments.length, 0);
     store.destroy();
   });
+
+  it('explicit spoken address overrides a pinned/open chat in both PTT and Hands-Free, while unaddressed speech stays pinned', async () => {
+    const growth = makeSession('growth-dashboard', { title: 'Growth Dashboard' });
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    const voxloop = makeSession('voxloop', { title: 'VoxLoop' });
+    mockHandlers.sessions = async () => [growth, scotty, voxloop];
+
+    // 1. PTT while Growth Dashboard chat is pinned: explicit "Scotty, ..." overrides pinned chat
+    const committed = [];
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getStripFillers: () => true,
+      getPreviewSecs: () => 0,
+      getComposerMode: () => 'dispatch',
+      getSessions: () => [growth, scotty, voxloop],
+      refreshSessions: async () => [growth, scotty, voxloop],
+      hasPendingAttachments: () => false,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        pinnedDispatchTarget: growth,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => false,
+      onCommitReply: async () => false,
+      onCommitDispatch: async (target, text) => {
+        committed.push({ peer: target.peer, text });
+        return true;
+      },
+    });
+
+    mockHandlers.transcribe = async () => ({
+      text: 'Scotty, what was that mic filter?',
+      inference_ms: 25,
+      duration_ms: 900,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: scotty, score: 140, reason: 'nickname match (Scotty)' },
+      candidates: [{ session: scotty, score: 140, reason: 'nickname match (Scotty)' }],
+      address_phrase: 'Scotty',
+      cleaned_body: 'what was that mic filter?',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(15);
+
+    assert.deepEqual(committed, [{ peer: 'scotty', text: 'what was that mic filter?' }]);
+    ptt.destroy();
+
+    // 2. PTT unaddressed speech while pinned to Growth Dashboard -> stays on Growth Dashboard
+    const ptt2 = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getStripFillers: () => true,
+      getPreviewSecs: () => 0,
+      getComposerMode: () => 'dispatch',
+      getSessions: () => [growth, scotty, voxloop],
+      refreshSessions: async () => [growth, scotty, voxloop],
+      hasPendingAttachments: () => false,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        pinnedDispatchTarget: growth,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }),
+      canCommitReply: () => false,
+      onCommitReply: async () => false,
+      onCommitDispatch: async (target, text) => {
+        committed.push({ peer: target.peer, text });
+        return true;
+      },
+    });
+    mockHandlers.transcribe = async () => ({
+      text: 'Looks good, go ahead.',
+      inference_ms: 25,
+      duration_ms: 700,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: voxloop, score: 100, reason: 'default session' },
+      candidates: [],
+      address_phrase: null,
+      cleaned_body: 'Looks good, go ahead.',
+      explicit_address: false,
+      routed_by: 'default',
+    });
+
+    await ptt2.startExternal();
+    ptt2.stopExternal();
+    await flushMicrotasks(15);
+
+    assert.deepEqual(committed[1], { peer: 'growth-dashboard', text: 'Looks good, go ahead.' });
+    ptt2.destroy();
+
+    // 3. Hands-Free while Growth Dashboard chat is open/pinned
+    const store = new VoxLoopStore();
+    try {
+      store.sessions = [growth, scotty, voxloop];
+      store.openChatView('growth-dashboard');
+      fetchLog = [];
+
+      // 3a. Unaddressed Hands-Free while pinned to Growth Dashboard stays on Growth Dashboard
+      mockHandlers.transcribe = async () => ({
+        text: 'Ship that change.',
+        inference_ms: 20,
+        duration_ms: 600,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = async () => ({
+        matched: null,
+        candidates: [],
+        address_phrase: null,
+        cleaned_body: 'Ship that change.',
+        explicit_address: false,
+        routed_by: 'none',
+      });
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(15);
+
+      let dispatches = fetchLog.filter((req) => req.url.endsWith('/dispatch/send'));
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].body.peer, 'growth-dashboard');
+      assert.equal(dispatches[0].body.text, 'Ship that change.');
+
+      // 3b. Explicit "VoxLoop, check routing." overrides pinned Growth Dashboard
+      mockHandlers.transcribe = async () => ({
+        text: 'VoxLoop, check routing.',
+        inference_ms: 22,
+        duration_ms: 700,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = async () => ({
+        matched: { session: voxloop, score: 140, reason: 'title match' },
+        candidates: [{ session: voxloop, score: 140, reason: 'title match' }],
+        address_phrase: 'VoxLoop',
+        cleaned_body: 'check routing.',
+        explicit_address: true,
+        routed_by: 'rules',
+      });
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(15);
+
+      dispatches = fetchLog.filter((req) => req.url.endsWith('/dispatch/send'));
+      assert.equal(dispatches.length, 2);
+      assert.equal(dispatches[1].body.peer, 'voxloop');
+      assert.equal(dispatches[1].body.text, 'check routing.');
+      assert.equal(store.activeThreadPeer, 'voxloop');
+    } finally {
+      store.destroy();
+    }
+  });
 });

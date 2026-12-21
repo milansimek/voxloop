@@ -5,20 +5,31 @@
   import {
     COALESCE_INTERVAL_MS,
     CoalescedActionDispatcher,
-    DEFAULT_TV_DISPLAY_MODE,
+    DEFAULT_TV_PICTURE_SETTINGS,
     HIGH_FREQ_ACTION_TIMEOUT_MS,
+    PICTURE_DISPATCH_INTERVAL_MS,
     SCROLL_RAIL_SENSITIVITY,
     SCROLL_STEP_AMOUNT,
     TOUCHPAD_SCROLL_SENSITIVITY,
     TV_DISPLAY_PRESETS,
+    ThrottledPictureDispatcher,
     TouchpadGestureTracker,
-    loadTvDisplayMode,
+    clampTvPictureSettings,
+    createDefaultTvPictureState,
+    detectTvPicturePreset,
+    getTvDisplayModeLabel,
+    loadTvPictureState,
     normalizeScrollDelta,
     normalizeTvUrl,
-    saveTvDisplayMode,
+    saveTvPictureState,
     type TvDisplayPreset,
+    type TvPictureState,
   } from '../lib/tvTouchpad';
-  import type { BrowserActionKind, BrowserActionRequest, TvDisplayMode } from '../lib/types';
+  import type {
+    BrowserActionKind,
+    BrowserActionRequest,
+    TvPictureSettings,
+  } from '../lib/types';
 
   let { store }: { store: VoxLoopStore } = $props();
 
@@ -51,13 +62,117 @@
   const activeTvName = $derived(activeTv?.label?.trim() || activeTv?.device_id || 'TV');
   const tvDevices = $derived(store.tvDevices);
 
-  let displayMode = $state<TvDisplayMode>(DEFAULT_TV_DISPLAY_MODE);
+  let picturePanelOpen = $state(false);
+  let pictureState = $state<TvPictureState>(createDefaultTvPictureState());
+  const activePictureLabel = $derived(getTvDisplayModeLabel(pictureState.mode));
+
+  interface PictureSliderSpec {
+    key: keyof TvPictureSettings;
+    label: string;
+    min: number;
+    max: number;
+    step: number;
+    format: (value: number) => string;
+  }
+
+  const PICTURE_SLIDERS: readonly PictureSliderSpec[] = [
+    {
+      key: 'contrast',
+      label: 'Contrast',
+      min: 0.5,
+      max: 1.5,
+      step: 0.02,
+      format: (v) => `${Math.round(v * 100)}%`,
+    },
+    {
+      key: 'brightness',
+      label: 'Brightness',
+      min: -60,
+      max: 60,
+      step: 2,
+      format: (v) => (v > 0 ? `+${v}` : `${v}`),
+    },
+    {
+      key: 'saturation',
+      label: 'Saturation',
+      min: 0,
+      max: 1.6,
+      step: 0.05,
+      format: (v) => `${Math.round(v * 100)}%`,
+    },
+    {
+      key: 'warmth',
+      label: 'Warmth',
+      min: -50,
+      max: 50,
+      step: 2,
+      format: (v) => (v === 0 ? 'Neutral' : v > 0 ? `Warm +${v}` : `Cool ${v}`),
+    },
+    {
+      key: 'black_level',
+      label: 'Black floor',
+      min: 0,
+      max: 40,
+      step: 1,
+      format: (v) => `${v}`,
+    },
+    {
+      key: 'white_level',
+      label: 'White ceiling',
+      min: 200,
+      max: 255,
+      step: 1,
+      format: (v) => `${v}`,
+    },
+  ];
 
   $effect(() => {
-    displayMode = loadTvDisplayMode(targetDeviceId);
+    pictureState = loadTvPictureState(targetDeviceId);
+  });
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape' && picturePanelOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        picturePanelOpen = false;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   });
 
   const tracker = new TouchpadGestureTracker();
+
+  const pictureDispatcher = new ThrottledPictureDispatcher({
+    intervalMs: PICTURE_DISPATCH_INTERVAL_MS,
+    send: async (state) => {
+      if (!store.canCompose) {
+        flashStatus('Server offline', 'error');
+        throw new Error('Server offline');
+      }
+      try {
+        await sendBrowserAction(
+          store.baseUrl,
+          {
+            action: 'display_mode',
+            device: targetDeviceId,
+            text: state.mode,
+            picture: state.settings,
+          },
+          { timeoutMs: HIGH_FREQ_ACTION_TIMEOUT_MS },
+        );
+      } catch (err) {
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        flashStatus(
+          isAbort ? 'TV request timed out' : err instanceof Error ? err.message : 'TV picture update failed',
+          'error',
+        );
+        throw err;
+      }
+    },
+  });
 
   const dispatcher = new CoalescedActionDispatcher({
     intervalMs: COALESCE_INTERVAL_MS,
@@ -168,6 +283,7 @@
 
   function handleSelectTv(deviceId: string): void {
     dispatcher.clear();
+    pictureDispatcher.clear();
     resetPadState();
     resetRailState();
     store.selectTvDevice(deviceId);
@@ -175,17 +291,76 @@
     flashStatus(`Controlling ${chosen?.label?.trim() || deviceId}`, 'neutral');
   }
 
-  async function handleSelectDisplayMode(preset: TvDisplayPreset): Promise<void> {
-    const deviceId = targetDeviceId;
-    const prev = loadTvDisplayMode(deviceId);
-    displayMode = preset.id;
-    triggerHaptic(8);
-    const ok = await fireAction('display_mode', { text: preset.id }, `Display: ${preset.label}`);
-    if (ok) {
-      saveTvDisplayMode(deviceId, preset.id);
-    } else if (targetDeviceId === deviceId && displayMode === preset.id) {
-      displayMode = prev;
+  function togglePicturePanel(): void {
+    if (!picturePanelOpen) {
+      resetPadState();
+      resetRailState();
     }
+    picturePanelOpen = !picturePanelOpen;
+  }
+
+  async function commitPictureState(nextState: TvPictureState, confirmLabel: string): Promise<void> {
+    const deviceId = targetDeviceId;
+    saveTvPictureState(deviceId, nextState);
+    const ok = await pictureDispatcher.flushNow(nextState);
+    if (ok) {
+      flashStatus(confirmLabel, 'ok');
+    }
+  }
+
+  async function handleSelectDisplayPreset(preset: TvDisplayPreset): Promise<void> {
+    const nextState: TvPictureState = {
+      mode: preset.id,
+      settings: { ...preset.settings },
+    };
+    pictureState = nextState;
+    triggerHaptic(8);
+    await commitPictureState(nextState, `Picture: ${preset.label}`);
+  }
+
+  async function handleResetPicture(): Promise<void> {
+    const nextState = createDefaultTvPictureState();
+    pictureState = nextState;
+    triggerHaptic(8);
+    await commitPictureState(nextState, 'Picture: Standard');
+  }
+
+  function handleSliderInput(key: keyof TvPictureSettings, rawValue: string): void {
+    const num = Number(rawValue);
+    if (!Number.isFinite(num)) return;
+    const settings = clampTvPictureSettings({
+      ...pictureState.settings,
+      [key]: num,
+    });
+    const nextState: TvPictureState = {
+      mode: detectTvPicturePreset(settings),
+      settings,
+    };
+    pictureState = nextState;
+    saveTvPictureState(targetDeviceId, nextState);
+    pictureDispatcher.schedule(nextState);
+  }
+
+  function handleSliderChange(key: keyof TvPictureSettings, rawValue: string): void {
+    const num = Number(rawValue);
+    const settings = Number.isFinite(num)
+      ? clampTvPictureSettings({ ...pictureState.settings, [key]: num })
+      : clampTvPictureSettings(pictureState.settings);
+    const nextState: TvPictureState = {
+      mode: detectTvPicturePreset(settings),
+      settings,
+    };
+    pictureState = nextState;
+    void commitPictureState(nextState, 'Picture applied');
+  }
+
+  function sliderPercent(spec: PictureSliderSpec, value: number): string {
+    const pct = ((value - spec.min) / (spec.max - spec.min)) * 100;
+    return `${Math.max(0, Math.min(100, pct)).toFixed(2)}%`;
+  }
+
+  function isSliderModified(key: keyof TvPictureSettings): boolean {
+    return Math.abs(pictureState.settings[key] - DEFAULT_TV_PICTURE_SETTINGS[key]) > 0.005;
   }
 
   async function handleOpenUrl(ev: SubmitEvent): Promise<void> {
@@ -390,6 +565,7 @@
 
   onDestroy(() => {
     dispatcher.dispose();
+    pictureDispatcher.dispose();
     tracker.reset();
     if (statusTimer !== null) clearTimeout(statusTimer);
     if (rippleTimer !== null) clearTimeout(rippleTimer);
@@ -411,7 +587,12 @@
   }}
   onkeydown={(ev) => {
     if (ev.key === 'Escape') {
-      store.closeTvRemote();
+      if (picturePanelOpen) {
+        ev.stopPropagation();
+        picturePanelOpen = false;
+      } else {
+        store.closeTvRemote();
+      }
     }
   }}
 >
@@ -447,18 +628,44 @@
         </div>
       </div>
 
-      <button
-        type="button"
-        class="vi-tv-close-btn"
-        aria-label="Close TV Remote"
-        title="Close (Esc)"
-        onclick={() => store.closeTvRemote()}
-      >
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="18" y1="6" x2="6" y2="18" />
-          <line x1="6" y1="6" x2="18" y2="18" />
-        </svg>
-      </button>
+      <div class="vi-tv-head-actions">
+        <button
+          type="button"
+          class="vi-tv-picture-toggle"
+          data-open={picturePanelOpen}
+          data-modified={pictureState.mode !== 'standard'}
+          aria-expanded={picturePanelOpen}
+          aria-controls="vi-tv-picture-panel"
+          title="Adjust TV picture contrast, brightness, color, and RGB range"
+          onclick={togglePicturePanel}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="6" x2="20" y2="6" />
+            <circle cx="9" cy="6" r="2.2" fill="var(--vi-surface)" />
+            <line x1="4" y1="12" x2="20" y2="12" />
+            <circle cx="15" cy="12" r="2.2" fill="var(--vi-surface)" />
+            <line x1="4" y1="18" x2="20" y2="18" />
+            <circle cx="11" cy="18" r="2.2" fill="var(--vi-surface)" />
+          </svg>
+          <span>Picture</span>
+          {#if pictureState.mode !== 'standard'}
+            <span class="vi-tv-picture-badge">{activePictureLabel}</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-close-btn"
+          aria-label="Close TV Remote"
+          title="Close (Esc)"
+          onclick={() => store.closeTvRemote()}
+        >
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
     </header>
 
     {#if tvDevices.length > 1}
@@ -481,305 +688,385 @@
       </div>
     {/if}
 
-    <form class="vi-tv-url-form" onsubmit={handleOpenUrl} novalidate>
-      <div class="vi-tv-input-row">
-        <input
-          type="url"
-          class="vi-tv-input vi-tv-url-input"
-          inputmode="url"
-          autocomplete="url"
-          autocapitalize="none"
-          spellcheck="false"
-          placeholder="https://example.com"
-          aria-label="URL to open on TV"
-          bind:value={urlInput}
-          oninput={() => {
-            if (urlError) urlError = null;
-          }}
-        />
-        <button
-          type="submit"
-          class="vi-tv-primary-btn"
-          disabled={openingUrl || !urlInput.trim()}
-        >
-          {openingUrl ? 'Opening…' : 'Open'}
-        </button>
-      </div>
-      {#if urlError}
-        <p class="vi-tv-inline-err" role="alert">{urlError}</p>
-      {/if}
-    </form>
-
-    <div class="vi-tv-deck">
-      <div
-        bind:this={padEl}
-        class="vi-tv-pad"
-        data-active={padActive}
-        data-multitouch={padTouchCount >= 2}
-        role="button"
-        tabindex="0"
-        aria-label="TV pointer touchpad. Drag to move pointer, tap to click, two-finger drag to scroll."
-        onpointerdown={handlePadPointerDown}
-        onpointermove={handlePadPointerMove}
-        onpointerup={handlePadPointerUp}
-        onpointercancel={handlePadPointerCancel}
-        onlostpointercapture={handlePadPointerCancel}
-        onwheel={handlePadWheel}
-        onkeydown={handlePadKeydown}
+    {#if picturePanelOpen}
+      <section
+        id="vi-tv-picture-panel"
+        class="vi-tv-picture-panel"
+        aria-label="TV Picture settings"
       >
-        <div class="vi-tv-pad-dots" aria-hidden="true"></div>
-
-        {#if padHalo.visible}
-          <div
-            class="vi-tv-pad-halo"
-            style:left="{padHalo.x}px"
-            style:top="{padHalo.y}px"
-            aria-hidden="true"
-          ></div>
-        {/if}
-
-        {#if tapRipple}
-          {#key tapRipple.seq}
-            <div
-              class="vi-tv-pad-ripple"
-              style:left="{tapRipple.x}px"
-              style:top="{tapRipple.y}px"
-              aria-hidden="true"
-            ></div>
-          {/key}
-        {/if}
-
-        <span class="vi-tv-pad-caption" aria-hidden="true">
-          {#if padTouchCount >= 2}
-            Scrolling page…
-          {:else}
-            Drag to move pointer · Tap to click · 2-finger drag to scroll
-          {/if}
-        </span>
-      </div>
-
-      <div class="vi-tv-rail" aria-label="One-handed scroll rail">
-        <button
-          type="button"
-          class="vi-tv-rail-step"
-          aria-label="Scroll up"
-          title="Scroll up"
-          onclick={() => {
-            triggerHaptic(8);
-            void fireAction('scroll_up', { amount: SCROLL_STEP_AMOUNT });
-          }}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="18 15 12 9 6 15" />
-          </svg>
-        </button>
-
-        <div
-          bind:this={railEl}
-          class="vi-tv-rail-track"
-          data-dragging={railDragging}
-          role="slider"
-          aria-label="Drag vertically to scroll TV page"
-          aria-orientation="vertical"
-          aria-valuemin={-100}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(railOffsetY)}
-          tabindex="0"
-          onpointerdown={handleRailPointerDown}
-          onpointermove={handleRailPointerMove}
-          onpointerup={endRailDrag}
-          onpointercancel={endRailDrag}
-          onlostpointercapture={endRailDrag}
-          onwheel={handleRailWheel}
-          onkeydown={(ev) => {
-            if (ev.key === 'ArrowUp') {
-              ev.preventDefault();
-              void fireAction('scroll_up', { amount: SCROLL_STEP_AMOUNT });
-            } else if (ev.key === 'ArrowDown') {
-              ev.preventDefault();
-              void fireAction('scroll_down', { amount: SCROLL_STEP_AMOUNT });
-            }
-          }}
-        >
-          <div
-            class="vi-tv-rail-thumb"
-            style:transform="translateY({railOffsetY}px)"
-            aria-hidden="true"
-          >
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="8 7 12 3 16 7" />
-              <line x1="12" y1="3" x2="12" y2="21" />
-              <polyline points="8 17 12 21 16 17" />
-            </svg>
+        <div class="vi-tv-pic-head">
+          <div class="vi-tv-pic-copy">
+            <h3 class="vi-tv-pic-title">TV Picture</h3>
+            <p class="vi-tv-pic-sub">Live GPU color &amp; contrast filter on TV</p>
+          </div>
+          <div class="vi-tv-pic-head-actions">
+            <button
+              type="button"
+              class="vi-tv-pic-head-btn"
+              title="Reset all sliders to Standard"
+              onclick={() => void handleResetPicture()}
+            >
+              Reset
+            </button>
+            <button
+              type="button"
+              class="vi-tv-pic-head-btn vi-tv-pic-done-btn"
+              title="Return to touchpad (Esc)"
+              onclick={() => {
+                picturePanelOpen = false;
+              }}
+            >
+              Done
+            </button>
           </div>
         </div>
 
-        <button
-          type="button"
-          class="vi-tv-rail-step"
-          aria-label="Scroll down"
-          title="Scroll down"
-          onclick={() => {
-            triggerHaptic(8);
-            void fireAction('scroll_down', { amount: SCROLL_STEP_AMOUNT });
-          }}
-        >
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="6 9 12 15 18 9" />
-          </svg>
-        </button>
-      </div>
-    </div>
+        <div class="vi-tv-pic-presets" role="radiogroup" aria-label="TV picture presets">
+          {#each TV_DISPLAY_PRESETS as preset (preset.id)}
+            {@const selected = pictureState.mode === preset.id}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={selected}
+              class="vi-tv-pic-preset"
+              data-selected={selected}
+              title={`${preset.label} — ${preset.description}`}
+              onclick={() => void handleSelectDisplayPreset(preset)}
+            >
+              <span>{preset.label}</span>
+            </button>
+          {/each}
+        </div>
 
-    <div class="vi-tv-controls" role="group" aria-label="Quick browser controls">
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="Back"
-        onclick={() => void fireAction('back', undefined, 'Back')}
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="15 18 9 12 15 6" />
-        </svg>
-        <span>Back</span>
-      </button>
+        <div class="vi-tv-pic-sliders">
+          {#each PICTURE_SLIDERS as spec (spec.key)}
+            {@const val = pictureState.settings[spec.key]}
+            {@const modified = isSliderModified(spec.key)}
+            <div class="vi-tv-pic-slider-card">
+              <div class="vi-tv-pic-slider-top">
+                <label class="vi-tv-pic-slider-label" for={`vi-tv-pic-${spec.key}`}>
+                  {spec.label}
+                </label>
+                <span class="vi-tv-pic-slider-val" data-modified={modified}>
+                  {spec.format(val)}
+                </span>
+              </div>
+              <input
+                id={`vi-tv-pic-${spec.key}`}
+                type="range"
+                class="vi-tv-pic-range"
+                min={spec.min}
+                max={spec.max}
+                step={spec.step}
+                value={val}
+                style:--pct={sliderPercent(spec, val)}
+                oninput={(ev) => handleSliderInput(spec.key, ev.currentTarget.value)}
+                onchange={(ev) => handleSliderChange(spec.key, ev.currentTarget.value)}
+              />
+            </div>
+          {/each}
+        </div>
 
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="Forward"
-        onclick={() => void fireAction('forward', undefined, 'Forward')}
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="9 18 15 12 9 6" />
-        </svg>
-        <span>Forward</span>
-      </button>
-
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="Reload page"
-        onclick={() => void fireAction('reload', undefined, 'Reloaded')}
-      >
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="23 4 23 10 17 10" />
-          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-        </svg>
-        <span>Reload</span>
-      </button>
-
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="TV Home screen"
-        onclick={() => void fireAction('home', undefined, 'Home')}
-      >
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 10.5 12 3l9 7.5" />
-          <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5" />
-        </svg>
-        <span>Home</span>
-      </button>
-
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="Zoom out"
-        onclick={() => void fireAction('zoom_out', undefined, 'Zoom −')}
-      >
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="8" />
-          <line x1="21" y1="21" x2="16.65" y2="16.65" />
-          <line x1="8" y1="11" x2="14" y2="11" />
-        </svg>
-        <span>Zoom −</span>
-      </button>
-
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn vi-tv-ctrl-mono"
-        title="Reset zoom to 100%"
-        onclick={() => void fireAction('zoom_reset', undefined, 'Zoom 100%')}
-      >
-        <span>100%</span>
-      </button>
-
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="Zoom in"
-        onclick={() => void fireAction('zoom_in', undefined, 'Zoom +')}
-      >
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="8" />
-          <line x1="21" y1="21" x2="16.65" y2="16.65" />
-          <line x1="11" y1="8" x2="11" y2="14" />
-          <line x1="8" y1="11" x2="14" y2="11" />
-        </svg>
-        <span>Zoom +</span>
-      </button>
-
-      <button
-        type="button"
-        class="vi-tv-ctrl-btn"
-        title="Scroll to top"
-        onclick={() => void fireAction('scroll_top', undefined, 'Top')}
-      >
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="5" y1="5" x2="19" y2="5" />
-          <polyline points="7 14 12 9 17 14" />
-          <line x1="12" y1="9" x2="12" y2="20" />
-        </svg>
-        <span>Top</span>
-      </button>
-    </div>
-
-    <div class="vi-tv-display-bar" role="radiogroup" aria-label="TV display preset">
-      <span class="vi-tv-display-label">Display</span>
-      <div class="vi-tv-display-pills">
-        {#each TV_DISPLAY_PRESETS as preset (preset.id)}
-          {@const selected = displayMode === preset.id}
+        <div class="vi-tv-pic-foot">
+          <div class="vi-tv-pic-mode-meta">
+            <span class="vi-tv-pic-mode-pill" data-modified={pictureState.mode !== 'standard'}>
+              {activePictureLabel}
+            </span>
+            <span class="vi-tv-pic-hint">Updates live on TV while dragging</span>
+          </div>
           <button
             type="button"
-            role="radio"
-            aria-checked={selected}
-            class="vi-tv-display-pill"
-            data-selected={selected}
-            title={`${preset.label} — ${preset.description}`}
-            onclick={() => void handleSelectDisplayMode(preset)}
+            class="vi-tv-primary-btn vi-tv-pic-apply-btn"
+            onclick={() => {
+              triggerHaptic(8);
+              void commitPictureState(pictureState, 'Picture applied');
+            }}
           >
-            <span>{preset.label}</span>
+            Apply
           </button>
-        {/each}
-      </div>
-    </div>
+        </div>
+      </section>
+    {:else}
+      <form class="vi-tv-url-form" onsubmit={handleOpenUrl} novalidate>
+        <div class="vi-tv-input-row">
+          <input
+            type="url"
+            class="vi-tv-input vi-tv-url-input"
+            inputmode="url"
+            autocomplete="url"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder="https://example.com"
+            aria-label="URL to open on TV"
+            bind:value={urlInput}
+            oninput={() => {
+              if (urlError) urlError = null;
+            }}
+          />
+          <button
+            type="submit"
+            class="vi-tv-primary-btn"
+            disabled={openingUrl || !urlInput.trim()}
+          >
+            {openingUrl ? 'Opening…' : 'Open'}
+          </button>
+        </div>
+        {#if urlError}
+          <p class="vi-tv-inline-err" role="alert">{urlError}</p>
+        {/if}
+      </form>
 
-    <form class="vi-tv-text-form" onsubmit={handleTextFormSubmit}>
-      <input
-        type="text"
-        class="vi-tv-input vi-tv-text-input"
-        placeholder="Type text to TV…"
-        aria-label="Type text to send to focused input on TV"
-        bind:value={textInput}
-      />
-      <button
-        type="button"
-        class="vi-tv-sec-btn"
-        disabled={sendingText || !textInput.trim()}
-        onclick={() => void handleSendText(false)}
-      >
-        Send
-      </button>
-      <button
-        type="submit"
-        class="vi-tv-primary-btn"
-        disabled={sendingText}
-        title="Send text and press Enter"
-      >
-        ↵ Go
-      </button>
-    </form>
+      <div class="vi-tv-deck">
+        <div
+          bind:this={padEl}
+          class="vi-tv-pad"
+          data-active={padActive}
+          data-multitouch={padTouchCount >= 2}
+          role="button"
+          tabindex="0"
+          aria-label="TV pointer touchpad. Drag to move pointer, tap to click, two-finger drag to scroll."
+          onpointerdown={handlePadPointerDown}
+          onpointermove={handlePadPointerMove}
+          onpointerup={handlePadPointerUp}
+          onpointercancel={handlePadPointerCancel}
+          onlostpointercapture={handlePadPointerCancel}
+          onwheel={handlePadWheel}
+          onkeydown={handlePadKeydown}
+        >
+          <div class="vi-tv-pad-dots" aria-hidden="true"></div>
+
+          {#if padHalo.visible}
+            <div
+              class="vi-tv-pad-halo"
+              style:left="{padHalo.x}px"
+              style:top="{padHalo.y}px"
+              aria-hidden="true"
+            ></div>
+          {/if}
+
+          {#if tapRipple}
+            {#key tapRipple.seq}
+              <div
+                class="vi-tv-pad-ripple"
+                style:left="{tapRipple.x}px"
+                style:top="{tapRipple.y}px"
+                aria-hidden="true"
+              ></div>
+            {/key}
+          {/if}
+
+          <span class="vi-tv-pad-caption" aria-hidden="true">
+            {#if padTouchCount >= 2}
+              Scrolling page…
+            {:else}
+              Drag to move pointer · Tap to click · 2-finger drag to scroll
+            {/if}
+          </span>
+        </div>
+
+        <div class="vi-tv-rail" aria-label="One-handed scroll rail">
+          <button
+            type="button"
+            class="vi-tv-rail-step"
+            aria-label="Scroll up"
+            title="Scroll up"
+            onclick={() => {
+              triggerHaptic(8);
+              void fireAction('scroll_up', { amount: SCROLL_STEP_AMOUNT });
+            }}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="18 15 12 9 6 15" />
+            </svg>
+          </button>
+
+          <div
+            bind:this={railEl}
+            class="vi-tv-rail-track"
+            data-dragging={railDragging}
+            role="slider"
+            aria-label="Drag vertically to scroll TV page"
+            aria-orientation="vertical"
+            aria-valuemin={-100}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(railOffsetY)}
+            tabindex="0"
+            onpointerdown={handleRailPointerDown}
+            onpointermove={handleRailPointerMove}
+            onpointerup={endRailDrag}
+            onpointercancel={endRailDrag}
+            onlostpointercapture={endRailDrag}
+            onwheel={handleRailWheel}
+            onkeydown={(ev) => {
+              if (ev.key === 'ArrowUp') {
+                ev.preventDefault();
+                void fireAction('scroll_up', { amount: SCROLL_STEP_AMOUNT });
+              } else if (ev.key === 'ArrowDown') {
+                ev.preventDefault();
+                void fireAction('scroll_down', { amount: SCROLL_STEP_AMOUNT });
+              }
+            }}
+          >
+            <div
+              class="vi-tv-rail-thumb"
+              style:transform="translateY({railOffsetY}px)"
+              aria-hidden="true"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="8 7 12 3 16 7" />
+                <line x1="12" y1="3" x2="12" y2="21" />
+                <polyline points="8 17 12 21 16 17" />
+              </svg>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="vi-tv-rail-step"
+            aria-label="Scroll down"
+            title="Scroll down"
+            onclick={() => {
+              triggerHaptic(8);
+              void fireAction('scroll_down', { amount: SCROLL_STEP_AMOUNT });
+            }}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="vi-tv-controls" role="group" aria-label="Quick browser controls">
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="Back"
+          onclick={() => void fireAction('back', undefined, 'Back')}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+          <span>Back</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="Forward"
+          onclick={() => void fireAction('forward', undefined, 'Forward')}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="9 18 15 12 9 6" />
+          </svg>
+          <span>Forward</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="Reload page"
+          onclick={() => void fireAction('reload', undefined, 'Reloaded')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10" />
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+          </svg>
+          <span>Reload</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="TV Home screen"
+          onclick={() => void fireAction('home', undefined, 'Home')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 10.5 12 3l9 7.5" />
+            <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5" />
+          </svg>
+          <span>Home</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="Zoom out"
+          onclick={() => void fireAction('zoom_out', undefined, 'Zoom −')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            <line x1="8" y1="11" x2="14" y2="11" />
+          </svg>
+          <span>Zoom −</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn vi-tv-ctrl-mono"
+          title="Reset zoom to 100%"
+          onclick={() => void fireAction('zoom_reset', undefined, 'Zoom 100%')}
+        >
+          <span>100%</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="Zoom in"
+          onclick={() => void fireAction('zoom_in', undefined, 'Zoom +')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            <line x1="11" y1="8" x2="11" y2="14" />
+            <line x1="8" y1="11" x2="14" y2="11" />
+          </svg>
+          <span>Zoom +</span>
+        </button>
+
+        <button
+          type="button"
+          class="vi-tv-ctrl-btn"
+          title="Scroll to top"
+          onclick={() => void fireAction('scroll_top', undefined, 'Top')}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="5" y1="5" x2="19" y2="5" />
+            <polyline points="7 14 12 9 17 14" />
+            <line x1="12" y1="9" x2="12" y2="20" />
+          </svg>
+          <span>Top</span>
+        </button>
+      </div>
+
+      <form class="vi-tv-text-form" onsubmit={handleTextFormSubmit}>
+        <input
+          type="text"
+          class="vi-tv-input vi-tv-text-input"
+          placeholder="Type text to TV…"
+          aria-label="Type text to send to focused input on TV"
+          bind:value={textInput}
+        />
+        <button
+          type="button"
+          class="vi-tv-sec-btn"
+          disabled={sendingText || !textInput.trim()}
+          onclick={() => void handleSendText(false)}
+        >
+          Send
+        </button>
+        <button
+          type="submit"
+          class="vi-tv-primary-btn"
+          disabled={sendingText}
+          title="Send text and press Enter"
+        >
+          ↵ Go
+        </button>
+      </form>
+    {/if}
   </div>
 </div>
 
@@ -902,6 +1189,74 @@
 
   .vi-tv-status[data-tone='error'] {
     color: var(--vi-tx);
+  }
+
+  .vi-tv-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .vi-tv-picture-toggle {
+    appearance: none;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 10px;
+    border: 1px solid var(--vi-border);
+    background: var(--vi-well);
+    color: var(--vi-ink);
+    font-size: 13px;
+    font-weight: 580;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .vi-tv-picture-toggle svg {
+    flex-shrink: 0;
+    color: var(--vi-muted);
+    transition: color 140ms ease;
+  }
+
+  .vi-tv-picture-toggle:hover {
+    background: var(--vi-well-hover);
+    border-color: var(--vi-border-strong);
+  }
+
+  .vi-tv-picture-toggle:hover svg {
+    color: var(--vi-ink);
+  }
+
+  .vi-tv-picture-toggle[data-open='true'] {
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+    border-color: color-mix(in srgb, var(--vi-accent) 42%, var(--vi-border));
+  }
+
+  .vi-tv-picture-toggle[data-open='true'] svg {
+    color: var(--vi-accent);
+  }
+
+  .vi-tv-picture-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+    font-size: 11px;
+    font-weight: 620;
+    line-height: 1.2;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .vi-tv-picture-toggle[data-open='true'] .vi-tv-picture-badge {
+    background: color-mix(in srgb, var(--vi-accent) 22%, var(--vi-surface));
   }
 
   .vi-tv-close-btn {
@@ -1293,43 +1648,111 @@
     color: var(--vi-accent);
   }
 
-  /* Compact single-row TV display / contrast preset bar */
-  .vi-tv-display-bar {
+  /* Expandable TV Picture settings panel */
+  .vi-tv-picture-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 14px;
+    border-radius: 14px;
+    border: 1px solid var(--vi-border-strong);
+    background: var(--vi-well);
+  }
+
+  .vi-tv-pic-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .vi-tv-pic-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .vi-tv-pic-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 650;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+    color: var(--vi-ink);
+  }
+
+  .vi-tv-pic-sub {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--vi-muted);
+  }
+
+  .vi-tv-pic-head-actions {
     display: flex;
     align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .vi-tv-pic-head-btn {
+    appearance: none;
+    height: 34px;
+    padding: 0 12px;
+    border-radius: 9px;
+    border: 1px solid var(--vi-border);
+    background: var(--vi-surface);
+    color: var(--vi-ink);
+    font-size: 13px;
+    font-weight: 580;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .vi-tv-pic-head-btn:hover {
+    background: var(--vi-well-hover);
+    border-color: var(--vi-border-strong);
+  }
+
+  .vi-tv-pic-done-btn {
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+    border-color: color-mix(in srgb, var(--vi-accent) 36%, var(--vi-border));
+  }
+
+  .vi-tv-pic-done-btn:hover {
+    background: color-mix(in srgb, var(--vi-accent) 22%, var(--vi-surface));
+    border-color: color-mix(in srgb, var(--vi-accent) 48%, var(--vi-border));
+  }
+
+  .vi-tv-pic-presets {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px;
     flex-shrink: 0;
     min-width: 0;
   }
 
-  .vi-tv-display-label {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-    color: var(--vi-faint);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .vi-tv-display-pills {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-    flex: 1 1 0;
-    min-width: 0;
-  }
-
-  .vi-tv-display-pill {
+  .vi-tv-pic-preset {
     appearance: none;
-    height: 34px;
-    padding: 0 8px;
-    border-radius: 9px;
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 999px;
     border: 1px solid var(--vi-border);
-    background: var(--vi-well);
+    background: var(--vi-surface);
     color: var(--vi-muted);
-    font-size: 12.5px;
-    font-weight: 560;
+    font-size: 13px;
+    font-weight: 580;
     font-variant-numeric: tabular-nums;
     display: inline-flex;
     align-items: center;
@@ -1341,21 +1764,200 @@
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
 
-  .vi-tv-display-pill span {
+  .vi-tv-pic-preset span {
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .vi-tv-display-pill:hover {
+  .vi-tv-pic-preset:hover {
     background: var(--vi-well-hover);
     color: var(--vi-ink);
     border-color: var(--vi-border-strong);
   }
 
-  .vi-tv-display-pill[data-selected='true'] {
+  .vi-tv-pic-preset[data-selected='true'] {
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+    border-color: color-mix(in srgb, var(--vi-accent) 42%, var(--vi-border));
+  }
+
+  .vi-tv-pic-sliders {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .vi-tv-pic-slider-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 13px;
+    border-radius: 12px;
+    border: 1px solid var(--vi-border);
+    background: var(--vi-surface);
+    min-width: 0;
+  }
+
+  .vi-tv-pic-slider-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .vi-tv-pic-slider-label {
+    font-size: 13px;
+    font-weight: 590;
+    color: var(--vi-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vi-tv-pic-slider-val {
+    font-family: var(--vi-mono);
+    font-size: 12px;
+    font-weight: 560;
+    font-variant-numeric: tabular-nums;
+    color: var(--vi-muted);
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--vi-well);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .vi-tv-pic-slider-val[data-modified='true'] {
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+  }
+
+  .vi-tv-pic-range {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 6px;
+    margin: 4px 0;
+    border-radius: 999px;
+    background: linear-gradient(
+      to right,
+      var(--vi-accent) 0%,
+      var(--vi-accent) var(--pct, 50%),
+      var(--vi-border-strong) var(--pct, 50%),
+      var(--vi-border-strong) 100%
+    );
+    accent-color: var(--vi-accent);
+    cursor: pointer;
+    touch-action: pan-y;
+  }
+
+  .vi-tv-pic-range::-webkit-slider-runnable-track {
+    height: 6px;
+    border-radius: 999px;
+    background: transparent;
+  }
+
+  .vi-tv-pic-range::-webkit-slider-thumb {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 18px;
+    height: 18px;
+    margin-top: -6px;
+    border-radius: 50%;
+    background: var(--vi-surface);
+    border: 2px solid var(--vi-accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition: transform 120ms ease, background-color 120ms ease;
+  }
+
+  .vi-tv-pic-range:hover::-webkit-slider-thumb {
+    transform: scale(1.08);
+  }
+
+  .vi-tv-pic-range:active::-webkit-slider-thumb {
+    transform: scale(1.14);
+    background: var(--vi-accent);
+  }
+
+  .vi-tv-pic-range::-moz-range-track {
+    height: 6px;
+    border-radius: 999px;
+    background: transparent;
+  }
+
+  .vi-tv-pic-range::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--vi-surface);
+    border: 2px solid var(--vi-accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+    transition: transform 120ms ease, background-color 120ms ease;
+  }
+
+  .vi-tv-pic-range:hover::-moz-range-thumb {
+    transform: scale(1.08);
+  }
+
+  .vi-tv-pic-range:active::-moz-range-thumb {
+    transform: scale(1.14);
+    background: var(--vi-accent);
+  }
+
+  .vi-tv-pic-foot {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 2px;
+    min-width: 0;
+  }
+
+  .vi-tv-pic-mode-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .vi-tv-pic-mode-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--vi-border);
+    background: var(--vi-surface);
+    color: var(--vi-muted);
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .vi-tv-pic-mode-pill[data-modified='true'] {
     background: var(--vi-accent-soft);
     color: var(--vi-accent);
     border-color: color-mix(in srgb, var(--vi-accent) 36%, var(--vi-border));
+  }
+
+  .vi-tv-pic-hint {
+    font-size: 12px;
+    color: var(--vi-faint);
+  }
+
+  .vi-tv-pic-apply-btn {
+    height: 38px;
+    padding: 0 18px;
+  }
+
+  @media (max-width: 559px) {
+    .vi-tv-pic-sliders {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   @media (max-height: 680px) {
@@ -1376,8 +1978,14 @@
       min-height: 42px;
     }
 
-    .vi-tv-display-pill {
-      height: 32px;
+    .vi-tv-picture-panel {
+      gap: 10px;
+      padding: 12px;
+    }
+
+    .vi-tv-pic-slider-card {
+      padding: 10px 11px;
+      gap: 8px;
     }
   }
 
@@ -1395,6 +2003,31 @@
       border-radius: 14px;
       padding: 12px 10px max(12px, env(safe-area-inset-bottom, 12px));
       gap: 10px;
+    }
+
+    .vi-tv-head-actions {
+      gap: 6px;
+    }
+
+    .vi-tv-picture-toggle {
+      padding: 0 9px;
+      gap: 5px;
+      font-size: 12.5px;
+    }
+
+    .vi-tv-picture-panel {
+      padding: 10px;
+      gap: 10px;
+    }
+
+    .vi-tv-pic-presets {
+      gap: 6px;
+    }
+
+    .vi-tv-pic-preset {
+      height: 36px;
+      padding: 0 6px;
+      font-size: 12px;
     }
 
     .vi-tv-deck {
@@ -1430,18 +2063,18 @@
       padding: 8px 6px;
       gap: 4px;
     }
+  }
 
-    .vi-tv-display-bar {
-      gap: 6px;
-    }
-
-    .vi-tv-display-pills {
+  @media (max-width: 400px) {
+    .vi-tv-picture-toggle {
+      padding: 0 8px;
       gap: 4px;
+      font-size: 12px;
     }
 
-    .vi-tv-display-pill {
-      padding: 0 4px;
-      font-size: 12px;
+    .vi-tv-picture-badge {
+      padding: 1px 5px;
+      font-size: 10.5px;
     }
   }
 

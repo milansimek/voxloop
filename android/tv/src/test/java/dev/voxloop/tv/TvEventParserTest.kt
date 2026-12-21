@@ -128,6 +128,53 @@ class TvEventParserTest {
     }
 
     @Test
+    fun parsesDisplayModeActionWithPicturePayload() {
+        val full = TvEventParser.parseEvent(
+            "browser_action",
+            """
+                {
+                  "id": "d1",
+                  "action": "display_mode",
+                  "text": "custom",
+                  "picture": {
+                    "contrast": 0.92,
+                    "brightness": -8,
+                    "saturation": 1.15,
+                    "warmth": 12,
+                    "black_level": 16,
+                    "white_level": 235
+                  }
+                }
+            """.trimIndent(),
+        ) as? TvEvent.BrowserAction
+        assertNotNull(full)
+        assertEquals("display_mode", full!!.action)
+        assertEquals("custom", full.text)
+        assertNotNull(full.picture)
+        assertEquals(0.92f, full.picture!!.contrast, 0.0001f)
+        assertEquals(-8f, full.picture!!.brightness, 0.0001f)
+        assertEquals(1.15f, full.picture!!.saturation, 0.0001f)
+        assertEquals(12f, full.picture!!.warmth, 0.0001f)
+        assertEquals(16f, full.picture!!.blackLevel, 0.0001f)
+        assertEquals(235f, full.picture!!.whiteLevel, 0.0001f)
+
+        val presetWithoutPicture = TvEventParser.parseEvent(
+            "browser_action",
+            """{"id":"d2","action":"display_mode","text":"tv_range"}"""
+        ) as? TvEvent.BrowserAction
+        assertNotNull(presetWithoutPicture)
+        assertEquals("tv_range", presetWithoutPicture!!.text)
+        assertNull(presetWithoutPicture.picture)
+
+        val invalidPicture = TvEventParser.parseEvent(
+            "browser_action",
+            """{"id":"d3","action":"display_mode","text":"custom","picture":{}}"""
+        ) as? TvEvent.BrowserAction
+        assertNotNull(invalidPicture)
+        assertNull(invalidPicture!!.picture)
+    }
+
+    @Test
     fun rejectsMalformedOrUnknownEvents() {
         assertNull(TvEventParser.parseEvent("open_url", "not json"))
         assertNull(TvEventParser.parseEvent("open_url", """{"url":""}"""))

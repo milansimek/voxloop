@@ -13,8 +13,8 @@ use voxloop_core::{
     CreateMessageResponse, DesktopWindowInfo, DeviceInfo, DispatchWaitResponse, HarnessKind,
     InboundDispatch, MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
     RegisterSessionRequest, ReplyRequest, ReplyResponse, ReplyVia, RoutableSession, SessionSource,
-    VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse, WindowActionRequest,
-    WindowActionResponse,
+    TvPictureSettings, VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse,
+    WindowActionRequest, WindowActionResponse,
 };
 
 fn voxloop_bin() -> &'static str {
@@ -2362,6 +2362,7 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             assert_eq!(parsed.action, "display_mode");
             assert_eq!(parsed.device.as_deref(), Some("tv"));
             assert_eq!(parsed.text.as_deref(), Some("tv_range"));
+            assert_eq!(parsed.picture, None);
             let resp = BrowserActionResponse {
                 ok: true,
                 id: "bact-05DISPLAY".to_string(),
@@ -2382,9 +2383,90 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             assert_eq!(parsed.action, "display_mode");
             assert_eq!(parsed.device.as_deref(), Some("tv"));
             assert_eq!(parsed.text.as_deref(), Some("cycle"));
+            assert_eq!(parsed.picture, None);
             let resp = BrowserActionResponse {
                 ok: true,
                 id: "bact-06DISPLAY-CYCLE".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 5d. voxloop tv display --contrast 0.9 --brightness -15 --warmth -10 (starts from standard -> custom)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "display_mode");
+            assert_eq!(parsed.text.as_deref(), Some("custom"));
+            assert_eq!(
+                parsed.picture,
+                Some(TvPictureSettings {
+                    contrast: 0.9,
+                    brightness: -15.0,
+                    saturation: 1.0,
+                    warmth: -10.0,
+                    black_level: 0.0,
+                    white_level: 255.0,
+                })
+            );
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-07DISPLAY-CUSTOM".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 5e. voxloop tv display soft --warmth 20 --black-level 12 (starts from soft -> custom)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "display_mode");
+            assert_eq!(parsed.text.as_deref(), Some("custom"));
+            assert_eq!(
+                parsed.picture,
+                Some(TvPictureSettings {
+                    contrast: 0.88,
+                    brightness: 0.0,
+                    saturation: 0.92,
+                    warmth: 20.0,
+                    black_level: 12.0,
+                    white_level: 234.0,
+                })
+            );
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-08DISPLAY-SOFT-MOD".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 5f. voxloop tv display soft --warmth 8 (matches soft preset -> keeps "soft")
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "display_mode");
+            assert_eq!(parsed.text.as_deref(), Some("soft"));
+            assert_eq!(parsed.picture, TvPictureSettings::for_preset("soft"));
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-09DISPLAY-SOFT-EXACT".to_string(),
                 action: parsed.action,
                 target_device: "tv-living-1".to_string(),
                 delivered_sse: true,
@@ -2450,6 +2532,28 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
                 "down",
                 "--amount",
                 "9.0",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let bad_display_contrast = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "display",
+                "--contrast",
+                "2.0",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let bad_display_white = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "display",
+                "--white-level",
+                "150",
                 "--server",
                 &url_clone,
             ])
@@ -2534,6 +2638,50 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             .args(["tv", "display", "--json", "--server", &url_clone])
             .output()
             .unwrap();
+        let display_custom_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "display",
+                "--contrast",
+                "0.9",
+                "--brightness",
+                "-15",
+                "--warmth",
+                "-10",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let display_soft_mod_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "display",
+                "soft",
+                "--warmth",
+                "20",
+                "--black-level",
+                "12",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let display_soft_exact_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "display",
+                "soft",
+                "--warmth",
+                "8",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
         let devices_out = Command::new(voxloop_bin())
             .args(["tv", "devices", "--json", "--server", &url_clone])
             .output()
@@ -2543,6 +2691,8 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             bad_click,
             bad_zoom,
             bad_scroll,
+            bad_display_contrast,
+            bad_display_white,
             open_out,
             scroll_out,
             zoom_out,
@@ -2550,6 +2700,9 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             type_out,
             display_tv_range_out,
             display_default_out,
+            display_custom_out,
+            display_soft_mod_out,
+            display_soft_exact_out,
             devices_out,
         )
     })
@@ -2562,6 +2715,8 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
         bad_click,
         bad_zoom,
         bad_scroll,
+        bad_display_contrast,
+        bad_display_white,
         open_out,
         scroll_out,
         zoom_out,
@@ -2569,12 +2724,17 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
         type_out,
         display_tv_range_out,
         display_default_out,
+        display_custom_out,
+        display_soft_mod_out,
+        display_soft_exact_out,
         devices_out,
     ) = results;
 
     assert_eq!(bad_click.status.code(), Some(1));
     assert_eq!(bad_zoom.status.code(), Some(1));
     assert_eq!(bad_scroll.status.code(), Some(1));
+    assert_eq!(bad_display_contrast.status.code(), Some(1));
+    assert_eq!(bad_display_white.status.code(), Some(1));
 
     assert_eq!(open_out.status.code(), Some(0));
     let open_json: OpenUrlResponse = serde_json::from_slice(&open_out.stdout).unwrap();
@@ -2607,6 +2767,24 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
         serde_json::from_slice(&display_default_out.stdout).unwrap();
     assert_eq!(display_default_json.id, "bact-06DISPLAY-CYCLE");
     assert_eq!(display_default_json.action, "display_mode");
+
+    assert_eq!(display_custom_out.status.code(), Some(0));
+    let display_custom_json: BrowserActionResponse =
+        serde_json::from_slice(&display_custom_out.stdout).unwrap();
+    assert_eq!(display_custom_json.id, "bact-07DISPLAY-CUSTOM");
+    assert_eq!(display_custom_json.action, "display_mode");
+
+    assert_eq!(display_soft_mod_out.status.code(), Some(0));
+    let display_soft_mod_json: BrowserActionResponse =
+        serde_json::from_slice(&display_soft_mod_out.stdout).unwrap();
+    assert_eq!(display_soft_mod_json.id, "bact-08DISPLAY-SOFT-MOD");
+    assert_eq!(display_soft_mod_json.action, "display_mode");
+
+    assert_eq!(display_soft_exact_out.status.code(), Some(0));
+    let display_soft_exact_json: BrowserActionResponse =
+        serde_json::from_slice(&display_soft_exact_out.stdout).unwrap();
+    assert_eq!(display_soft_exact_json.id, "bact-09DISPLAY-SOFT-EXACT");
+    assert_eq!(display_soft_exact_json.action, "display_mode");
 
     assert_eq!(devices_out.status.code(), Some(0));
     let tv_devices: Vec<DeviceInfo> = serde_json::from_slice(&devices_out.stdout).unwrap();

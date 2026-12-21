@@ -71,6 +71,13 @@ class TvPrefs(private val context: Context) {
             prefs.edit().putString(KEY_DISPLAY_MODE, value.key).apply()
         }
 
+    var pictureSettings: TvPictureSettings
+        get() = TvPictureSettings.fromJsonString(prefs.getString(KEY_PICTURE_SETTINGS, null))
+            ?: displayMode.defaultSettings
+        set(value) {
+            prefs.edit().putString(KEY_PICTURE_SETTINGS, value.clamped().toJson().toString()).apply()
+        }
+
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank()
 
@@ -114,6 +121,7 @@ class TvPrefs(private val context: Context) {
         private const val KEY_ZOOM_PERCENT = "zoom_percent"
         private const val KEY_DESKTOP_MODE = "desktop_mode"
         private const val KEY_DISPLAY_MODE = "display_mode"
+        private const val KEY_PICTURE_SETTINGS = "picture_settings"
         private const val KEY_RECENT_URLS = "recent_urls"
         const val MAX_RECENT_URLS = 12
 

@@ -412,7 +412,7 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       ]);
     });
 
-    it('posts display_mode presets via sendBrowserAction', async () => {
+    it('posts display_mode presets and picture settings via sendBrowserAction', async () => {
       const calls = [];
       const origFetch = globalThis.fetch;
       globalThis.fetch = async (url, init) => {
@@ -424,11 +424,21 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
         };
       };
 
+      const tvRangeSettings = {
+        contrast: 1.0,
+        brightness: 0,
+        saturation: 1.0,
+        warmth: 0,
+        black_level: 16,
+        white_level: 235,
+      };
+
       try {
         await apiMod.sendBrowserAction('https://vox.example.com', {
           action: 'display_mode',
           device: 'tv-living',
           text: 'tv_range',
+          picture: tvRangeSettings,
         });
       } finally {
         globalThis.fetch = origFetch;
@@ -438,7 +448,12 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
         {
           url: 'https://vox.example.com/api/v1/voice/browser/action',
           method: 'POST',
-          body: { action: 'display_mode', device: 'tv-living', text: 'tv_range' },
+          body: {
+            action: 'display_mode',
+            device: 'tv-living',
+            text: 'tv_range',
+            picture: tvRangeSettings,
+          },
         },
       ]);
     });
@@ -537,34 +552,292 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
     });
   });
 
-  describe('TV display mode persistence', () => {
-    it('defaults to standard and persists presets independently per TV device ID', () => {
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'standard');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'standard');
-
-      tvTouchpad.saveTvDisplayMode('tv-living', 'tv_range');
-      tvTouchpad.saveTvDisplayMode('tv-bedroom', 'soft');
-
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'tv_range');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'soft');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-office'), 'standard');
-
-      // Updating one TV does not clobber another TV
-      tvTouchpad.saveTvDisplayMode('tv-living', 'vivid');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'vivid');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'soft');
+  describe('TV picture presets, clamping, detection, persistence, and throttling', () => {
+    it('defines the 4 named TV display presets with exact shared contract values', () => {
+      const byId = Object.fromEntries(tvTouchpad.TV_DISPLAY_PRESETS.map((p) => [p.id, p.settings]));
+      assert.deepEqual(Object.keys(byId), ['standard', 'tv_range', 'soft', 'vivid']);
+      assert.deepEqual(byId.standard, {
+        contrast: 1.0,
+        brightness: 0,
+        saturation: 1.0,
+        warmth: 0,
+        black_level: 0,
+        white_level: 255,
+      });
+      assert.deepEqual(byId.tv_range, {
+        contrast: 1.0,
+        brightness: 0,
+        saturation: 1.0,
+        warmth: 0,
+        black_level: 16,
+        white_level: 235,
+      });
+      assert.deepEqual(byId.soft, {
+        contrast: 0.88,
+        brightness: 0,
+        saturation: 0.92,
+        warmth: 8,
+        black_level: 18,
+        white_level: 234,
+      });
+      assert.deepEqual(byId.vivid, {
+        contrast: 1.12,
+        brightness: 0,
+        saturation: 1.18,
+        warmth: 0,
+        black_level: 0,
+        white_level: 255,
+      });
     });
 
-    it('falls back cleanly to standard on malformed or unknown stored values', () => {
-      localStorage.setItem('voxloop.tvDisplayModes', '{not valid json');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'standard');
+    it('clamps and rounds TV picture settings to exact bounds and defaults', () => {
+      assert.deepEqual(tvTouchpad.clampTvPictureSettings(null), {
+        contrast: 1.0,
+        brightness: 0,
+        saturation: 1.0,
+        warmth: 0,
+        black_level: 0,
+        white_level: 255,
+      });
+
+      assert.deepEqual(
+        tvTouchpad.clampTvPictureSettings({
+          contrast: 0.1,
+          brightness: -999,
+          saturation: -0.5,
+          warmth: -120,
+          black_level: -10,
+          white_level: 100,
+        }),
+        {
+          contrast: 0.5,
+          brightness: -60,
+          saturation: 0,
+          warmth: -50,
+          black_level: 0,
+          white_level: 200,
+        },
+      );
+
+      assert.deepEqual(
+        tvTouchpad.clampTvPictureSettings({
+          contrast: 2.9,
+          brightness: 120,
+          saturation: 3.5,
+          warmth: 88,
+          black_level: 99,
+          white_level: 300,
+        }),
+        {
+          contrast: 1.5,
+          brightness: 60,
+          saturation: 1.6,
+          warmth: 50,
+          black_level: 40,
+          white_level: 255,
+        },
+      );
+
+      assert.deepEqual(
+        tvTouchpad.clampTvPictureSettings({
+          contrast: 0.884,
+          brightness: -0.2,
+          saturation: 1.176,
+          warmth: 7.6,
+          black_level: 17.4,
+          white_level: 234.6,
+        }),
+        {
+          contrast: 0.88,
+          brightness: 0,
+          saturation: 1.18,
+          warmth: 8,
+          black_level: 17,
+          white_level: 235,
+        },
+      );
+
+      assert.deepEqual(
+        tvTouchpad.clampTvPictureSettings({
+          contrast: Number.NaN,
+          brightness: Number.POSITIVE_INFINITY,
+          saturation: Number.NEGATIVE_INFINITY,
+        }),
+        {
+          contrast: 1.0,
+          brightness: 0,
+          saturation: 1.0,
+          warmth: 0,
+          black_level: 0,
+          white_level: 255,
+        },
+      );
+    });
+
+    it('detects matching presets within 0.005 tolerance and falls back to custom otherwise', () => {
+      for (const preset of tvTouchpad.TV_DISPLAY_PRESETS) {
+        assert.equal(tvTouchpad.detectTvPicturePreset(preset.settings), preset.id);
+      }
+
+      // Within 0.005 tolerance still detects soft
+      assert.equal(
+        tvTouchpad.detectTvPicturePreset({
+          contrast: 0.884,
+          brightness: 0,
+          saturation: 0.916,
+          warmth: 8,
+          black_level: 18,
+          white_level: 234,
+        }),
+        'soft',
+      );
+
+      // Diverging beyond 0.005 detects custom
+      assert.equal(
+        tvTouchpad.detectTvPicturePreset({
+          contrast: 0.89,
+          brightness: 0,
+          saturation: 0.92,
+          warmth: 8,
+          black_level: 18,
+          white_level: 234,
+        }),
+        'custom',
+      );
+
+      assert.equal(
+        tvTouchpad.detectTvPicturePreset({
+          contrast: 1.0,
+          brightness: 4,
+          saturation: 1.0,
+          warmth: 0,
+          black_level: 0,
+          white_level: 255,
+        }),
+        'custom',
+      );
+    });
+
+    it('persists full TV picture state per device ID under voxloop.tvPictureState', () => {
+      assert.deepEqual(tvTouchpad.loadTvPictureState('tv-living'), {
+        mode: 'standard',
+        settings: {
+          contrast: 1.0,
+          brightness: 0,
+          saturation: 1.0,
+          warmth: 0,
+          black_level: 0,
+          white_level: 255,
+        },
+      });
+
+      const customSettings = {
+        contrast: 0.94,
+        brightness: 6,
+        saturation: 1.05,
+        warmth: -10,
+        black_level: 12,
+        white_level: 240,
+      };
+      const softPreset = tvTouchpad.TV_DISPLAY_PRESETS.find((p) => p.id === 'soft');
+
+      tvTouchpad.saveTvPictureState('tv-living', { mode: 'custom', settings: customSettings });
+      tvTouchpad.saveTvPictureState('tv-bedroom', { mode: 'soft', settings: softPreset.settings });
+
+      assert.deepEqual(tvTouchpad.loadTvPictureState('tv-living'), {
+        mode: 'custom',
+        settings: customSettings,
+      });
+      assert.deepEqual(tvTouchpad.loadTvPictureState('tv-bedroom'), {
+        mode: 'soft',
+        settings: softPreset.settings,
+      });
+      assert.equal(tvTouchpad.loadTvPictureState('tv-office').mode, 'standard');
+
+      // Mutating returned object does not corrupt stored state
+      const loaded = tvTouchpad.loadTvPictureState('tv-bedroom');
+      loaded.settings.contrast = 0.5;
+      assert.equal(tvTouchpad.loadTvPictureState('tv-bedroom').settings.contrast, 0.88);
+    });
+
+    it('handles malformed voxloop.tvPictureState cleanly and clamps out-of-range stored values', () => {
+      localStorage.setItem('voxloop.tvPictureState', '{not valid json');
+      assert.equal(tvTouchpad.loadTvPictureState('tv-living').mode, 'standard');
 
       localStorage.setItem(
-        'voxloop.tvDisplayModes',
-        JSON.stringify({ 'tv-living': 'unknown_preset', 'tv-bedroom': 'tv_range' }),
+        'voxloop.tvPictureState',
+        JSON.stringify({
+          'tv-living': { mode: 'custom', settings: { contrast: 9.9, black_level: -5, white_level: 235 } },
+          'tv-bad': 'not-an-object',
+        }),
       );
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'standard');
-      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'tv_range');
+      assert.deepEqual(tvTouchpad.loadTvPictureState('tv-living'), {
+        mode: 'custom',
+        settings: {
+          contrast: 1.5,
+          brightness: 0,
+          saturation: 1.0,
+          warmth: 0,
+          black_level: 0,
+          white_level: 235,
+        },
+      });
+      assert.equal(tvTouchpad.loadTvPictureState('tv-bad').mode, 'standard');
+    });
+
+    it('throttles rapid slider updates to latest state and flushes immediately on commit', async () => {
+      let nowMs = 1000;
+      const timers = [];
+      const sent = [];
+
+      const dispatcher = new tvTouchpad.ThrottledPictureDispatcher({
+        intervalMs: tvTouchpad.PICTURE_DISPATCH_INTERVAL_MS,
+        now: () => nowMs,
+        setTimer: (fn, ms) => {
+          const entry = { fn, fireAt: nowMs + ms, cancelled: false };
+          timers.push(entry);
+          return entry;
+        },
+        clearTimer: (entry) => {
+          entry.cancelled = true;
+        },
+        send: async (state) => {
+          sent.push(state);
+        },
+      });
+
+      const base = tvTouchpad.createDefaultTvPictureState().settings;
+      dispatcher.schedule({ mode: 'custom', settings: { ...base, contrast: 0.96 } });
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].settings.contrast, 0.96);
+
+      // Rapid drags inside 55ms window coalesce to latest value only
+      nowMs = 1015;
+      dispatcher.schedule({ mode: 'custom', settings: { ...base, contrast: 0.92 } });
+      nowMs = 1030;
+      dispatcher.schedule({ mode: 'custom', settings: { ...base, contrast: 0.88 } });
+      assert.equal(sent.length, 1);
+
+      nowMs = 1055;
+      const activeTimer = timers.find((t) => !t.cancelled);
+      assert.ok(activeTimer);
+      activeTimer.fn();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(sent.length, 2);
+      assert.equal(sent[1].settings.contrast, 0.88);
+
+      // Immediate flush bypasses the 55ms wait window
+      nowMs = 1065;
+      const ok = await dispatcher.flushNow({
+        mode: 'custom',
+        settings: { ...base, contrast: 0.84 },
+      });
+      assert.equal(ok, true);
+      assert.equal(sent.length, 3);
+      assert.equal(sent[2].settings.contrast, 0.84);
+
+      dispatcher.dispose();
     });
   });
 });

@@ -318,8 +318,17 @@ export interface WindowActionResult {
   screenshot_filename?: string | null;
 }
 
-export const TV_DISPLAY_MODES = ['standard', 'tv_range', 'soft', 'vivid'] as const;
+export const TV_DISPLAY_MODES = ['standard', 'tv_range', 'soft', 'vivid', 'custom'] as const;
 export type TvDisplayMode = (typeof TV_DISPLAY_MODES)[number];
+
+export interface TvPictureSettings {
+  contrast: number;
+  brightness: number;
+  saturation: number;
+  warmth: number;
+  black_level: number;
+  white_level: number;
+}
 
 export type BrowserActionKind =
   | 'scroll_down'
@@ -351,6 +360,7 @@ export interface BrowserActionRequest {
   selector?: string;
   text?: string;
   submit?: boolean;
+  picture?: TvPictureSettings;
 }
 
 export interface BrowserActionResponse {

@@ -4020,6 +4020,7 @@ async fn browser_action_route(
         dx: validated.dx,
         dy: validated.dy,
         submit: validated.submit,
+        picture: validated.picture,
         from_peer: validated.from_peer,
         created_at: Utc::now(),
     };
@@ -4046,6 +4047,7 @@ async fn browser_action_route(
             delivered_sse,
             amount = ?event.amount,
             zoom_percent = ?event.zoom_percent,
+            picture = ?event.picture,
             from_peer = ?event.from_peer,
             "browser action dispatched"
         );

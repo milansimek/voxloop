@@ -29,8 +29,9 @@ use voxloop_core::{
     RegisterSessionRequest, ReplyRequest, ReplyResponse, ReplyVia, RoutableSession,
     SentDispatchItem, ServerConfigInfo, SessionNicknameUpdate, SessionSource, SessionSpeedUpdate,
     SessionVoiceUpdate, SpeakerEnrollResponse, SpeakerProfileStatus, SpeakerVerifyResponse,
-    StreamEvent, TranscribeResponse, UpdateDictionaryRequest, UpdateDispatchConfigRequest,
-    UpdateSpeakerSettingsRequest, UpdateVoiceConfigRequest, UploadAttachmentResponse, VoiceMessage,
+    StreamEvent, TranscribeResponse, TvPictureSettings, UpdateDictionaryRequest,
+    UpdateDispatchConfigRequest, UpdateSpeakerSettingsRequest, UpdateVoiceConfigRequest,
+    UploadAttachmentResponse, VoiceMessage,
     VoicePreviewRequest, VoicePreviewResponse, VoiceSpeedUpdate, VoicesCatalogResponse,
     WaitResponse, WindowActionRequest, WindowActionResponse, WindowActionResult,
     deterministic_friendly_name_for_peer,
@@ -10094,6 +10095,7 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
         dx: None,
         dy: None,
         submit: None,
+        picture: None,
         from_peer: Some("agy-tv-test".to_string()),
     };
 
@@ -10265,12 +10267,36 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
             },
             "display_mode",
         ),
+        (
+            BrowserActionRequest {
+                picture: Some(TvPictureSettings {
+                    contrast: 0.90,
+                    brightness: -15.0,
+                    saturation: 1.05,
+                    warmth: 10.0,
+                    black_level: 16.0,
+                    white_level: 235.0,
+                }),
+                ..base_action("display_mode")
+            },
+            "display_mode",
+        ),
+        (
+            BrowserActionRequest {
+                text: Some("soft".to_string()),
+                picture: TvPictureSettings::for_preset("soft"),
+                ..base_action("display_mode")
+            },
+            "display_mode",
+        ),
     ] {
+        let expected_picture = req.picture.clone();
         let expected_display_text = if expected_action == "display_mode" {
-            if req.text.is_none() {
-                Some("cycle")
-            } else {
-                Some("tv_range")
+            match (&req.text, &req.picture) {
+                (None, Some(_)) => Some("custom"),
+                (None, None) => Some("cycle"),
+                (Some(t), _) if t.trim().eq_ignore_ascii_case("soft") => Some("soft"),
+                (Some(_), _) => Some("tv_range"),
             }
         } else {
             None
@@ -10301,6 +10327,7 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
                 }
                 if let Some(expected_mode) = expected_display_text {
                     assert_eq!(ba.text.as_deref(), Some(expected_mode));
+                    assert_eq!(ba.picture, expected_picture);
                 }
             }
             other => panic!("expected BrowserAction event, got: {other:?}"),
@@ -10434,6 +10461,29 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
         },
         BrowserActionRequest {
             text: Some("tv-range".to_string()),
+            ..base_action("display_mode")
+        },
+        BrowserActionRequest {
+            text: Some("custom".to_string()),
+            ..base_action("display_mode")
+        },
+        BrowserActionRequest {
+            text: Some("cycle".to_string()),
+            picture: Some(TvPictureSettings::default()),
+            ..base_action("display_mode")
+        },
+        BrowserActionRequest {
+            picture: Some(TvPictureSettings {
+                contrast: 2.0,
+                ..TvPictureSettings::default()
+            }),
+            ..base_action("display_mode")
+        },
+        BrowserActionRequest {
+            picture: Some(TvPictureSettings {
+                white_level: 150.0,
+                ..TvPictureSettings::default()
+            }),
             ..base_action("display_mode")
         },
     ];

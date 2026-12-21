@@ -14,9 +14,9 @@ use voxloop_core::{
     BROWSER_ACTION_MIN_AMOUNT, BROWSER_ACTION_MIN_ZOOM_PERCENT, BrowserActionRequest,
     CreateMessageRequest, DesktopWindowInfo, MAX_MESSAGE_LINKS, MessageLink, MessageMode,
     MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
-    WindowActionRequest, attachment_ext_for_mime, attachment_local_ext, clamp_link_label,
-    derive_link_label, is_http_scheme, is_valid_attachment_ext, is_valid_attachment_id,
-    parse_duration, sanitized_extension_from_filename, validate_http_url,
+    TvPictureSettings, WindowActionRequest, attachment_ext_for_mime, attachment_local_ext,
+    clamp_link_label, derive_link_label, is_http_scheme, is_valid_attachment_ext,
+    is_valid_attachment_id, parse_duration, sanitized_extension_from_filename, validate_http_url,
     validate_window_action_request,
 };
 
@@ -358,7 +358,7 @@ pub enum TvCommand {
     Home,
     /// Type text into a focused input on the TV browser
     Type(TvTypeArgs),
-    /// Switch TV display contrast/range preset (standard, tv-range, soft, vivid, or cycle)
+    /// Switch TV display preset (standard, tv-range, soft, vivid, cycle) or adjust picture controls
     Display(TvDisplayArgs),
     /// List registered TV devices (ID, name, online status, app version, last seen)
     Devices,
@@ -479,9 +479,33 @@ impl TvDisplayMode {
 
 #[derive(Debug, Args)]
 pub struct TvDisplayArgs {
-    /// Display preset: standard, tv-range, soft, vivid, or cycle (default: cycle)
-    #[arg(value_enum, default_value_t = TvDisplayMode::Cycle)]
-    pub mode: TvDisplayMode,
+    /// Display preset: standard, tv-range, soft, vivid, or cycle (default: cycle when no picture flags are given)
+    #[arg(value_enum)]
+    pub mode: Option<TvDisplayMode>,
+
+    /// Contrast multiplier (0.50..=1.50, default 1.00)
+    #[arg(long, value_name = "F32", allow_hyphen_values = true)]
+    pub contrast: Option<f32>,
+
+    /// Brightness offset (-60.0..=60.0, default 0.0)
+    #[arg(long, value_name = "F32", allow_hyphen_values = true)]
+    pub brightness: Option<f32>,
+
+    /// Saturation multiplier (0.00..=1.60, default 1.00)
+    #[arg(long, value_name = "F32", allow_hyphen_values = true)]
+    pub saturation: Option<f32>,
+
+    /// Warmth offset (-50.0..=50.0, default 0.0)
+    #[arg(long, value_name = "F32", allow_hyphen_values = true)]
+    pub warmth: Option<f32>,
+
+    /// Black level floor (0.0..=40.0, default 0.0)
+    #[arg(long, value_name = "F32", allow_hyphen_values = true)]
+    pub black_level: Option<f32>,
+
+    /// White level ceiling (200.0..=255.0, default 255.0)
+    #[arg(long, value_name = "F32", allow_hyphen_values = true)]
+    pub white_level: Option<f32>,
 }
 
 #[derive(Debug, Args)]
@@ -1325,6 +1349,7 @@ async fn handle_tv(
                 dx: None,
                 dy: None,
                 submit: None,
+                picture: None,
                 from_peer: None,
             };
 
@@ -1410,7 +1435,51 @@ async fn handle_tv(
                 }
                 TvCommand::Display(display_args) => {
                     req.action = "display_mode".to_string();
-                    req.text = Some(display_args.mode.as_wire_value().to_string());
+                    let has_picture_flags = display_args.contrast.is_some()
+                        || display_args.brightness.is_some()
+                        || display_args.saturation.is_some()
+                        || display_args.warmth.is_some()
+                        || display_args.black_level.is_some()
+                        || display_args.white_level.is_some();
+
+                    if has_picture_flags {
+                        let base_preset = display_args.mode.and_then(|mode| {
+                            let wire = mode.as_wire_value();
+                            TvPictureSettings::for_preset(wire).map(|preset| (wire, preset))
+                        });
+                        let mut settings = base_preset
+                            .as_ref()
+                            .map(|(_, preset)| preset.clone())
+                            .unwrap_or_default();
+                        if let Some(v) = display_args.contrast {
+                            settings.contrast = v;
+                        }
+                        if let Some(v) = display_args.brightness {
+                            settings.brightness = v;
+                        }
+                        if let Some(v) = display_args.saturation {
+                            settings.saturation = v;
+                        }
+                        if let Some(v) = display_args.warmth {
+                            settings.warmth = v;
+                        }
+                        if let Some(v) = display_args.black_level {
+                            settings.black_level = v;
+                        }
+                        if let Some(v) = display_args.white_level {
+                            settings.white_level = v;
+                        }
+                        settings.validate().map_err(|e| e.to_string())?;
+                        let mode_label = match base_preset {
+                            Some((wire, preset)) if settings == preset => wire,
+                            _ => "custom",
+                        };
+                        req.text = Some(mode_label.to_string());
+                        req.picture = Some(settings);
+                    } else {
+                        let mode = display_args.mode.unwrap_or_default();
+                        req.text = Some(mode.as_wire_value().to_string());
+                    }
                 }
                 TvCommand::Open(_) | TvCommand::Devices => unreachable!(),
             }

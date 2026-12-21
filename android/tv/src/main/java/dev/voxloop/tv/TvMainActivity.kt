@@ -33,6 +33,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 class TvMainActivity : AppCompatActivity() {
 
@@ -275,7 +276,7 @@ class TvMainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         webView.setBackgroundColor(ContextCompat.getColor(this, R.color.tv_ground))
-        applyDisplayMode(prefs.displayMode)
+        applyPictureSettings(prefs.pictureSettings)
 
         val settings = webView.settings
         defaultUserAgent = settings.userAgentString
@@ -718,13 +719,32 @@ class TvMainActivity : AppCompatActivity() {
             }
 
             "display_mode" -> {
-                val raw = event.text.trim()
-                val nextMode = if (raw.isEmpty() || raw.equals("cycle", ignoreCase = true)) {
-                    prefs.displayMode.next()
+                val incomingPicture = event.picture
+                if (incomingPicture != null) {
+                    val mode = TvDisplayMode.presetFromKey(event.text) ?: TvDisplayMode.CUSTOM
+                    val clamped = incomingPicture.clamped()
+                    prefs.displayMode = mode
+                    prefs.pictureSettings = clamped
+                    applyPictureSettings(clamped)
+                    updateOverlayMeta()
+                    if (mode == TvDisplayMode.CUSTOM) {
+                        val contrastPct = (clamped.contrast * 100f).roundToInt()
+                        val brightnessInt = clamped.brightness.roundToInt()
+                        val brightnessSigned = if (brightnessInt > 0) "+$brightnessInt" else "$brightnessInt"
+                        val satPct = (clamped.saturation * 100f).roundToInt()
+                        showHudToast("Picture: C ${contrastPct}% · B $brightnessSigned · S ${satPct}%")
+                    } else {
+                        showHudToast("Display: ${mode.label}")
+                    }
                 } else {
-                    TvDisplayMode.fromKey(raw)
+                    val raw = event.text.trim()
+                    val nextMode = if (raw.isEmpty() || raw.equals("cycle", ignoreCase = true)) {
+                        prefs.displayMode.next()
+                    } else {
+                        TvDisplayMode.presetFromKey(raw) ?: TvDisplayMode.STANDARD
+                    }
+                    setDisplayMode(nextMode)
                 }
-                setDisplayMode(nextMode)
             }
         }
     }
@@ -782,8 +802,8 @@ class TvMainActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyDisplayMode(mode: TvDisplayMode) {
-        val matrix = mode.buildColorMatrixArray()
+    private fun applyPictureSettings(settings: TvPictureSettings) {
+        val matrix = settings.buildColorMatrixArray()
         val paint = if (matrix != null) {
             Paint().apply {
                 colorFilter = ColorMatrixColorFilter(ColorMatrix(matrix))
@@ -795,8 +815,10 @@ class TvMainActivity : AppCompatActivity() {
     }
 
     private fun setDisplayMode(mode: TvDisplayMode) {
+        val settings = mode.defaultSettings
         prefs.displayMode = mode
-        applyDisplayMode(mode)
+        prefs.pictureSettings = settings
+        applyPictureSettings(settings)
         updateOverlayMeta()
         showHudToast("Display: ${mode.label}")
     }

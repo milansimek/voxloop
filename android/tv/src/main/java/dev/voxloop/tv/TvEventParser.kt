@@ -28,6 +28,7 @@ sealed interface TvEvent {
         val dx: Double?,
         val dy: Double?,
         val submit: Boolean,
+        val picture: TvPictureSettings? = null,
         override val fromPeer: String,
         override val createdAt: String,
     ) : TvEvent
@@ -71,6 +72,7 @@ object TvEventParser {
                     dx = optCleanDouble(obj, "dx"),
                     dy = optCleanDouble(obj, "dy"),
                     submit = optCleanBoolean(obj, "submit"),
+                    picture = TvPictureSettings.fromJson(obj.optJSONObject("picture")),
                     fromPeer = optCleanString(obj, "from_peer"),
                     createdAt = optCleanString(obj, "created_at"),
                 )

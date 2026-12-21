@@ -68,7 +68,39 @@ pub const SUPPORTED_BROWSER_ACTIONS: &[&str] = &[
 ];
 
 /// Supported GPU contrast/range display presets for the `display_mode` browser action.
-pub const SUPPORTED_DISPLAY_MODES: &[&str] = &["standard", "tv_range", "soft", "vivid", "cycle"];
+pub const SUPPORTED_DISPLAY_MODES: &[&str] = &[
+    "standard",
+    "tv_range",
+    "soft",
+    "vivid",
+    "custom",
+    "cycle",
+];
+
+/// Minimum allowed contrast multiplier for [`TvPictureSettings`].
+pub const TV_PICTURE_MIN_CONTRAST: f32 = 0.50;
+/// Maximum allowed contrast multiplier for [`TvPictureSettings`].
+pub const TV_PICTURE_MAX_CONTRAST: f32 = 1.50;
+/// Minimum allowed brightness offset for [`TvPictureSettings`].
+pub const TV_PICTURE_MIN_BRIGHTNESS: f32 = -60.0;
+/// Maximum allowed brightness offset for [`TvPictureSettings`].
+pub const TV_PICTURE_MAX_BRIGHTNESS: f32 = 60.0;
+/// Minimum allowed saturation multiplier for [`TvPictureSettings`].
+pub const TV_PICTURE_MIN_SATURATION: f32 = 0.00;
+/// Maximum allowed saturation multiplier for [`TvPictureSettings`].
+pub const TV_PICTURE_MAX_SATURATION: f32 = 1.60;
+/// Minimum allowed warmth offset for [`TvPictureSettings`].
+pub const TV_PICTURE_MIN_WARMTH: f32 = -50.0;
+/// Maximum allowed warmth offset for [`TvPictureSettings`].
+pub const TV_PICTURE_MAX_WARMTH: f32 = 50.0;
+/// Minimum allowed black level floor (0..255 scale) for [`TvPictureSettings`].
+pub const TV_PICTURE_MIN_BLACK_LEVEL: f32 = 0.0;
+/// Maximum allowed black level floor (0..255 scale) for [`TvPictureSettings`].
+pub const TV_PICTURE_MAX_BLACK_LEVEL: f32 = 40.0;
+/// Minimum allowed white level ceiling (0..255 scale) for [`TvPictureSettings`].
+pub const TV_PICTURE_MIN_WHITE_LEVEL: f32 = 200.0;
+/// Maximum allowed white level ceiling (0..255 scale) for [`TvPictureSettings`].
+pub const TV_PICTURE_MAX_WHITE_LEVEL: f32 = 255.0;
 
 /// Minimum allowed scroll viewport fraction for `BrowserActionRequest::amount`.
 pub const BROWSER_ACTION_MIN_AMOUNT: f32 = 0.05;
@@ -555,6 +587,122 @@ pub struct OpenUrlResponse {
     pub push_sent: usize,
 }
 
+/// Fine-grained TV display picture settings for the `display_mode` browser action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TvPictureSettings {
+    pub contrast: f32,
+    pub brightness: f32,
+    pub saturation: f32,
+    pub warmth: f32,
+    pub black_level: f32,
+    pub white_level: f32,
+}
+
+impl Default for TvPictureSettings {
+    fn default() -> Self {
+        Self {
+            contrast: 1.00,
+            brightness: 0.0,
+            saturation: 1.00,
+            warmth: 0.0,
+            black_level: 0.0,
+            white_level: 255.0,
+        }
+    }
+}
+
+impl TvPictureSettings {
+    /// Return the canonical picture settings for a named display preset.
+    pub fn for_preset(mode: &str) -> Option<Self> {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::default()),
+            "tv_range" => Some(Self {
+                contrast: 1.00,
+                brightness: 0.0,
+                saturation: 1.00,
+                warmth: 0.0,
+                black_level: 16.0,
+                white_level: 235.0,
+            }),
+            "soft" => Some(Self {
+                contrast: 0.88,
+                brightness: 0.0,
+                saturation: 0.92,
+                warmth: 8.0,
+                black_level: 18.0,
+                white_level: 234.0,
+            }),
+            "vivid" => Some(Self {
+                contrast: 1.12,
+                brightness: 0.0,
+                saturation: 1.18,
+                warmth: 0.0,
+                black_level: 0.0,
+                white_level: 255.0,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Validate that all picture parameters are finite and within supported bounds.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let checks = [
+            (
+                "contrast",
+                self.contrast,
+                TV_PICTURE_MIN_CONTRAST,
+                TV_PICTURE_MAX_CONTRAST,
+            ),
+            (
+                "brightness",
+                self.brightness,
+                TV_PICTURE_MIN_BRIGHTNESS,
+                TV_PICTURE_MAX_BRIGHTNESS,
+            ),
+            (
+                "saturation",
+                self.saturation,
+                TV_PICTURE_MIN_SATURATION,
+                TV_PICTURE_MAX_SATURATION,
+            ),
+            (
+                "warmth",
+                self.warmth,
+                TV_PICTURE_MIN_WARMTH,
+                TV_PICTURE_MAX_WARMTH,
+            ),
+            (
+                "black_level",
+                self.black_level,
+                TV_PICTURE_MIN_BLACK_LEVEL,
+                TV_PICTURE_MAX_BLACK_LEVEL,
+            ),
+            (
+                "white_level",
+                self.white_level,
+                TV_PICTURE_MIN_WHITE_LEVEL,
+                TV_PICTURE_MAX_WHITE_LEVEL,
+            ),
+        ];
+
+        for (name, value, min, max) in checks {
+            if !value.is_finite() || !(min..=max).contains(&value) {
+                return Err(CoreError::InvalidValue(format!(
+                    "picture.{name} must be finite and between {min} and {max}"
+                )));
+            }
+        }
+
+        if !(self.black_level < self.white_level) {
+            return Err(CoreError::InvalidValue(
+                "picture.black_level must be less than picture.white_level".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserActionRequest {
     pub action: String,
@@ -574,6 +722,8 @@ pub struct BrowserActionRequest {
     pub dy: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<TvPictureSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_peer: Option<String>,
 }
@@ -597,6 +747,8 @@ pub struct BrowserActionEvent {
     pub dy: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<TvPictureSettings>,
     #[serde(default)]
     pub from_peer: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -621,6 +773,7 @@ pub struct ValidatedBrowserAction {
     pub dx: Option<f32>,
     pub dy: Option<f32>,
     pub submit: Option<bool>,
+    pub picture: Option<TvPictureSettings>,
     pub from_peer: Option<String>,
 }
 
@@ -691,23 +844,54 @@ pub fn validate_browser_action_request(
         ));
     }
 
-    let text = if action == "display_mode" {
-        match text {
-            None => Some("cycle".to_string()),
-            Some(raw) => {
-                let normalized = raw.to_ascii_lowercase();
-                if SUPPORTED_DISPLAY_MODES.contains(&normalized.as_str()) {
-                    Some(normalized)
-                } else {
-                    return Err(CoreError::InvalidValue(format!(
-                        "unsupported display_mode '{raw}'; expected one of: {}",
-                        SUPPORTED_DISPLAY_MODES.join(", ")
-                    )));
+    let (text, picture) = if action == "display_mode" {
+        if let Some(ref pic) = req.picture {
+            pic.validate()?;
+            let mode = match text {
+                None => Some("custom".to_string()),
+                Some(raw) => {
+                    let normalized = raw.to_ascii_lowercase();
+                    if normalized == "cycle" {
+                        return Err(CoreError::InvalidValue(
+                            "display_mode 'cycle' cannot be combined with picture settings"
+                                .to_string(),
+                        ));
+                    }
+                    if SUPPORTED_DISPLAY_MODES.contains(&normalized.as_str()) {
+                        Some(normalized)
+                    } else {
+                        return Err(CoreError::InvalidValue(format!(
+                            "unsupported display_mode '{raw}'; expected one of: {}",
+                            SUPPORTED_DISPLAY_MODES.join(", ")
+                        )));
+                    }
                 }
-            }
+            };
+            (mode, Some(pic.clone()))
+        } else {
+            let mode = match text {
+                None => Some("cycle".to_string()),
+                Some(raw) => {
+                    let normalized = raw.to_ascii_lowercase();
+                    if normalized == "custom" {
+                        return Err(CoreError::InvalidValue(
+                            "display_mode 'custom' requires picture settings".to_string(),
+                        ));
+                    }
+                    if SUPPORTED_DISPLAY_MODES.contains(&normalized.as_str()) {
+                        Some(normalized)
+                    } else {
+                        return Err(CoreError::InvalidValue(format!(
+                            "unsupported display_mode '{raw}'; expected one of: {}",
+                            SUPPORTED_DISPLAY_MODES.join(", ")
+                        )));
+                    }
+                }
+            };
+            (mode, None)
         }
     } else {
-        text
+        (text, None)
     };
 
     let delta_limit = if action == "pointer_move" {
@@ -741,6 +925,7 @@ pub fn validate_browser_action_request(
         dx: req.dx,
         dy: req.dy,
         submit: req.submit,
+        picture,
         from_peer,
     })
 }
@@ -2266,6 +2451,7 @@ mod tests {
             dx: None,
             dy: None,
             submit: None,
+            picture: None,
             from_peer: Some("agy-demo-1234".to_string()),
             created_at: Utc::now(),
         });
@@ -2282,6 +2468,7 @@ mod tests {
         assert!(val.get("dx").is_none());
         assert!(val.get("dy").is_none());
         assert!(val.get("submit").is_none());
+        assert!(val.get("picture").is_none());
         assert_eq!(val["from_peer"], "agy-demo-1234");
 
         let decoded: StreamEvent = serde_json::from_str(&json).unwrap();
@@ -2297,6 +2484,7 @@ mod tests {
                 assert_eq!(ba.dx, None);
                 assert_eq!(ba.dy, None);
                 assert_eq!(ba.submit, None);
+                assert_eq!(ba.picture, None);
                 assert_eq!(ba.from_peer.as_deref(), Some("agy-demo-1234"));
             }
             other => panic!("unexpected variant: {other:?}"),
@@ -2314,6 +2502,7 @@ mod tests {
             dx: Some(0.25),
             dy: Some(-0.5),
             submit: None,
+            picture: None,
             from_peer: None,
             created_at: Utc::now(),
         });
@@ -2321,6 +2510,39 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&move_evt).unwrap()).unwrap();
         assert_eq!(move_val["dx"], 0.25);
         assert_eq!(move_val["dy"], -0.5);
+
+        // display_mode picture settings round-trip through StreamEvent::BrowserAction
+        let custom_pic = TvPictureSettings {
+            contrast: 0.92,
+            brightness: -12.0,
+            saturation: 1.05,
+            warmth: 14.0,
+            black_level: 16.0,
+            white_level: 235.0,
+        };
+        let pic_evt = StreamEvent::BrowserAction(BrowserActionEvent {
+            id: "bact-03PIC".to_string(),
+            action: "display_mode".to_string(),
+            target_device: "tv-a1b2c3d4".to_string(),
+            amount: None,
+            zoom_percent: None,
+            selector: None,
+            text: Some("custom".to_string()),
+            dx: None,
+            dy: None,
+            submit: None,
+            picture: Some(custom_pic.clone()),
+            from_peer: None,
+            created_at: Utc::now(),
+        });
+        let pic_json = serde_json::to_string(&pic_evt).unwrap();
+        match serde_json::from_str::<StreamEvent>(&pic_json).unwrap() {
+            StreamEvent::BrowserAction(ba) => {
+                assert_eq!(ba.text.as_deref(), Some("custom"));
+                assert_eq!(ba.picture, Some(custom_pic.clone()));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
 
         let base_req = BrowserActionRequest {
             action: "scroll_down".to_string(),
@@ -2332,6 +2554,7 @@ mod tests {
             dx: None,
             dy: None,
             submit: None,
+            picture: None,
             from_peer: Some("  agy-1 ".to_string()),
         };
         let validated = validate_browser_action_request(&base_req).unwrap();
@@ -2538,7 +2761,7 @@ mod tests {
             assert_eq!(dm.text.as_deref(), Some(expected));
         }
 
-        for bad_mode in ["hdr", "tv-range", "cinema"] {
+        for bad_mode in ["hdr", "tv-range", "cinema", "custom"] {
             assert!(
                 validate_browser_action_request(&BrowserActionRequest {
                     action: "display_mode".to_string(),
@@ -2549,6 +2772,123 @@ mod tests {
                 .is_err()
             );
         }
+
+        // TvPictureSettings presets and default
+        assert_eq!(
+            TvPictureSettings::for_preset("standard"),
+            Some(TvPictureSettings::default())
+        );
+        assert_eq!(
+            TvPictureSettings::for_preset("  TV_RANGE "),
+            Some(TvPictureSettings {
+                contrast: 1.00,
+                brightness: 0.0,
+                saturation: 1.00,
+                warmth: 0.0,
+                black_level: 16.0,
+                white_level: 235.0,
+            })
+        );
+        assert_eq!(
+            TvPictureSettings::for_preset("soft"),
+            Some(TvPictureSettings {
+                contrast: 0.88,
+                brightness: 0.0,
+                saturation: 0.92,
+                warmth: 8.0,
+                black_level: 18.0,
+                white_level: 234.0,
+            })
+        );
+        assert_eq!(
+            TvPictureSettings::for_preset("vivid"),
+            Some(TvPictureSettings {
+                contrast: 1.12,
+                brightness: 0.0,
+                saturation: 1.18,
+                warmth: 0.0,
+                black_level: 0.0,
+                white_level: 255.0,
+            })
+        );
+        assert_eq!(TvPictureSettings::for_preset("custom"), None);
+        assert_eq!(TvPictureSettings::for_preset("cycle"), None);
+
+        // display_mode with picture defaults omitted/blank text to "custom"
+        for raw_text in [None, Some("   ".to_string())] {
+            let dm = validate_browser_action_request(&BrowserActionRequest {
+                action: "display_mode".to_string(),
+                amount: None,
+                text: raw_text,
+                picture: Some(custom_pic.clone()),
+                ..base_req.clone()
+            })
+            .unwrap();
+            assert_eq!(dm.text.as_deref(), Some("custom"));
+            assert_eq!(dm.picture, Some(custom_pic.clone()));
+        }
+
+        // display_mode with picture allows named presets and "custom", but rejects "cycle"
+        let dm_soft = validate_browser_action_request(&BrowserActionRequest {
+            action: "display_mode".to_string(),
+            amount: None,
+            text: Some("Soft".to_string()),
+            picture: TvPictureSettings::for_preset("soft"),
+            ..base_req.clone()
+        })
+        .unwrap();
+        assert_eq!(dm_soft.text.as_deref(), Some("soft"));
+        assert_eq!(dm_soft.picture, TvPictureSettings::for_preset("soft"));
+
+        assert!(
+            validate_browser_action_request(&BrowserActionRequest {
+                action: "display_mode".to_string(),
+                amount: None,
+                text: Some("cycle".to_string()),
+                picture: Some(custom_pic.clone()),
+                ..base_req.clone()
+            })
+            .is_err()
+        );
+
+        // Reject out-of-range and non-finite picture settings
+        let bad_pictures = [
+            TvPictureSettings { contrast: 0.49, ..TvPictureSettings::default() },
+            TvPictureSettings { contrast: 1.51, ..TvPictureSettings::default() },
+            TvPictureSettings { contrast: f32::NAN, ..TvPictureSettings::default() },
+            TvPictureSettings { brightness: -61.0, ..TvPictureSettings::default() },
+            TvPictureSettings { brightness: 61.0, ..TvPictureSettings::default() },
+            TvPictureSettings { saturation: -0.01, ..TvPictureSettings::default() },
+            TvPictureSettings { saturation: 1.61, ..TvPictureSettings::default() },
+            TvPictureSettings { warmth: -51.0, ..TvPictureSettings::default() },
+            TvPictureSettings { warmth: f32::INFINITY, ..TvPictureSettings::default() },
+            TvPictureSettings { black_level: -1.0, ..TvPictureSettings::default() },
+            TvPictureSettings { black_level: 41.0, ..TvPictureSettings::default() },
+            TvPictureSettings { white_level: 199.0, ..TvPictureSettings::default() },
+            TvPictureSettings { white_level: 256.0, ..TvPictureSettings::default() },
+        ];
+        for bad_pic in bad_pictures {
+            assert!(
+                validate_browser_action_request(&BrowserActionRequest {
+                    action: "display_mode".to_string(),
+                    amount: None,
+                    text: Some("custom".to_string()),
+                    picture: Some(bad_pic),
+                    ..base_req.clone()
+                })
+                .is_err()
+            );
+        }
+
+        // Non-display_mode actions clear picture to None
+        let non_dm = validate_browser_action_request(&BrowserActionRequest {
+            action: "reload".to_string(),
+            amount: None,
+            picture: Some(custom_pic),
+            ..base_req.clone()
+        })
+        .unwrap();
+        assert_eq!(non_dm.picture, None);
     }
 
     #[test]

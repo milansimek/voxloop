@@ -42,6 +42,10 @@ def register(ctx) -> None:
         standalone_sender_fn=standalone_send,
         trusted_inbound=True,
         display_tier="minimal",
+        display_overrides={
+            "busy_steer_ack_enabled": False,
+            "suppress_warning_notifications": True,
+        },
         max_message_length=MAX_SPOKEN_CHARS,
         pii_safe=True,
         emoji="🎙️",

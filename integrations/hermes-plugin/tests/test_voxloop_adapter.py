@@ -421,6 +421,13 @@ class VoxLoopConfigAndRegistrationTests(unittest.TestCase):
         self.assertEqual(entry["name"], "voxloop")
         self.assertTrue(entry["trusted_inbound"])
         self.assertEqual(entry["display_tier"], "minimal")
+        self.assertEqual(
+            entry["display_overrides"],
+            {
+                "busy_steer_ack_enabled": False,
+                "suppress_warning_notifications": True,
+            },
+        )
         self.assertEqual(entry["cron_deliver_env_var"], "VOXLOOP_HOME_CHANNEL")
         self.assertTrue(entry["check_fn"]())
 
@@ -571,6 +578,42 @@ class VoxLoopAdapterAsyncTests(unittest.IsolatedAsyncioTestCase):
             payload["links"],
             [{"label": "the dashboard", "url": "https://ci.example.com/run/9"}],
         )
+
+    async def test_send_suppresses_interim_and_background_review_notices(self) -> None:
+        sent_payloads: list[dict[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/v1/voice/sessions/register":
+                return httpx.Response(200, json={"id": "sess-1", "peer": "hermes-box", "listening": True})
+            if request.url.path == "/api/v1/voice/sessions/hermes-box/wait":
+                return httpx.Response(200, json={"peer": "hermes-box", "timed_out": True, "dispatches": []})
+            if request.url.path == "/api/v1/voice/messages":
+                sent_payloads.append(json.loads(request.content.decode()))
+                return httpx.Response(200, json={"message": {"id": "msg-99"}})
+            return httpx.Response(404)
+
+        cfg = PlatformConfig(
+            enabled=True,
+            extra={"server_url": "https://voice.example.ts.net", "peer": "hermes-box"},
+        )
+        adapter = _TestableVoxLoopAdapter(cfg, httpx.MockTransport(handler))
+        await adapter.connect()
+        try:
+            suppressed = await adapter.send(
+                "hermes-box",
+                "Self-improvement review: Skill 'product-price-monitor' patched",
+                metadata={"_interim_send": True},
+            )
+            final = await adapter.send("hermes-box", "Here is the final answer.")
+        finally:
+            await adapter.disconnect()
+
+        self.assertTrue(suppressed.success)
+        self.assertEqual(suppressed.message_id, "suppressed-interim")
+        self.assertTrue(final.success)
+        self.assertEqual(final.message_id, "msg-99")
+        self.assertEqual(len(sent_payloads), 1)
+        self.assertEqual(sent_payloads[0]["spoken_text"], "Here is the final answer.")
 
     async def test_send_clarify_and_exec_approval_resolve_asynchronously(self) -> None:
         posted_asks: list[dict[str, Any]] = []

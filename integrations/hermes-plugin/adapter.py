@@ -764,6 +764,9 @@ class VoxLoopAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send a spoken reply (``mode: "notify"``) to VoxLoop with extracted link cards."""
+        if isinstance(metadata, dict) and metadata.get("_interim_send"):
+            logger.debug("[%s] Suppressing interim/background status message", self.name)
+            return SendResult(success=True, message_id="suppressed-interim")
         spoken, links = prepare_outbound_payload(content, normalizer=self.prepare_tts_text)
         target_peer = (chat_id or "").strip() or self._peer
         return await self._post_voice_message(

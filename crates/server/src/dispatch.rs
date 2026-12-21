@@ -339,15 +339,17 @@ pub fn match_dispatch_at(
     }
 
     // 1. Check for spoken self-correction pivots in the opening ~10 words
-    //    (e.g. "Main no wait, voxloop. Can you help?").
+    //    (e.g. "Main no wait, voxloop. Can you help?"). Only accept an explicit/direct
+    //    leading address or bare session switch after the pivot so discourse words like
+    //    "Scotty, actually, I think you started the Three.js session..." keep "Scotty,".
     if let Some(after_pivot) = extract_after_self_correction(trimmed)
-        && let Some(resp) = match_clause_or_opening(after_pivot, trimmed, sessions, now)
+        && let Some(resp) = match_clause_or_opening(after_pivot, trimmed, sessions, now, true)
     {
         return resp;
     }
 
     // 2. Match against the normal opening (after stripping conversational lead-ins).
-    if let Some(resp) = match_clause_or_opening(trimmed, trimmed, sessions, now) {
+    if let Some(resp) = match_clause_or_opening(trimmed, trimmed, sessions, now, false) {
         return resp;
     }
 
@@ -375,6 +377,7 @@ fn match_clause_or_opening(
     original_trimmed: &str,
     sessions: &[RoutableSession],
     now: DateTime<Utc>,
+    require_explicit_or_bare: bool,
 ) -> Option<DispatchMatchResponse> {
     let stripped = strip_conversational_lead_ins(working_input);
 
@@ -437,6 +440,7 @@ fn match_clause_or_opening(
         let scored = score_sessions(&opening_tokens, sessions, now, FuzzyMode::None);
         if let Some(best) = scored.first() {
             let strong_multi = best.matched_tokens >= 2
+                && best.matched_first_token
                 && best.lexical_score >= IMPLICIT_MULTI_TOKEN_MIN_LEXICAL;
             let strong_opening_single = best.matched_tokens == 1
                 && best.matched_first_token
@@ -447,6 +451,10 @@ fn match_clause_or_opening(
                 && best.lexical_score >= 95;
 
             if strong_multi || strong_opening_single || strong_opening_nickname {
+                let is_bare = is_bare_session_address(working_input, best);
+                if require_explicit_or_bare && !is_bare {
+                    return None;
+                }
                 let candidates: Vec<DispatchCandidate> = scored
                     .iter()
                     .take(MAX_CANDIDATES)
@@ -463,8 +471,7 @@ fn match_clause_or_opening(
                     });
                 }
                 let matched = candidates.first().cloned();
-                let (address_phrase, cleaned_body) = if is_bare_session_address(working_input, best)
-                {
+                let (address_phrase, cleaned_body) = if is_bare {
                     (Some(original_trimmed.to_string()), String::new())
                 } else {
                     (None, original_trimmed.to_string())
@@ -2410,6 +2417,90 @@ mod tests {
         );
         assert!(!ambiguous.explicit_address);
         assert_eq!(ambiguous.routed_by.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn discourse_actually_or_sorry_after_vocative_does_not_hijack_to_body_session() {
+        let now = Utc::now();
+        let mut sessions = audit_sessions(now);
+        sessions.push(RoutableSession {
+            id: "voxloop:agy-scotty-55e5".to_string(),
+            peer: "agy-scotty-55e5".to_string(),
+            harness: HarnessKind::Agy,
+            host: "workstation".to_string(),
+            project: "infra".to_string(),
+            title: Some("Main Antigravity / Scotty".to_string()),
+            nickname: Some("Scotty".to_string()),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        });
+        sessions.push(RoutableSession {
+            id: "voxloop:agy-rpg-c11d".to_string(),
+            peer: "agy-rpg-c11d".to_string(),
+            harness: HarnessKind::Agy,
+            host: "worker".to_string(),
+            project: "rpg".to_string(),
+            title: Some("Three.js Audit And Chat Analysis".to_string()),
+            nickname: None,
+            source: SessionSource::Voxloop,
+            listening: false,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        });
+
+        for transcript in [
+            "Scotty, actually, I think you started the Three.js session on worker. You started it remotely through Tmux, so you should be able to contact it that way.",
+            "Scotty, actually, can you check the Three.js session?",
+            "Scotty, actually, Three.js is stuck on worker.",
+            "Scotty, sorry, I broke the Three.js session earlier.",
+        ] {
+            let resp = match_dispatch_at(transcript, &sessions, now);
+            assert_eq!(
+                resp.matched
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("expected Scotty for '{transcript}'"))
+                    .session
+                    .peer,
+                "agy-scotty-55e5",
+                "misrouted '{transcript}'"
+            );
+            assert!(resp.explicit_address);
+        }
+
+        // Unaddressed body mention mid-sentence must NOT trigger an implicit hijack.
+        let unaddressed = match_dispatch_at(
+            "I think you started the Three.js session on worker.",
+            &sessions,
+            now,
+        );
+        assert!(
+            unaddressed.matched.is_none(),
+            "expected no implicit hijack on mid-sentence body mention, got: {:?}",
+            unaddressed.matched
+        );
+        assert!(!unaddressed.explicit_address);
+
+        // Explicit self-correction after "actually" still redirects when a new addressee leads.
+        let explicit_redirect =
+            match_dispatch_at("Scotty, actually VoxLoop, check this log", &sessions, now);
+        assert_eq!(
+            explicit_redirect
+                .matched
+                .as_ref()
+                .expect("expected VoxLoop redirect")
+                .session
+                .peer,
+            "agy-voxloop-c658"
+        );
+        assert!(explicit_redirect.explicit_address);
     }
 
     #[test]

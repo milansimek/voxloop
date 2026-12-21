@@ -57,6 +57,38 @@ class VoiceCommandParserTest {
     }
 
     @Test
+    fun parsesCommaAndColonSeparatedSwitchChatCommands() {
+        assertEquals(
+            "VoxLoop",
+            VoiceCommandParser.parseSwitchChatCommand("Switch, Chat, VoxLoop"),
+        )
+        assertEquals(
+            "Alpha",
+            VoiceCommandParser.parseSwitchChatCommand("Switch, to chat, Alpha"),
+        )
+        assertEquals(
+            "Three.js",
+            VoiceCommandParser.parseSwitchChatCommand("Open, chat: Three.js"),
+        )
+        assertEquals(
+            "Growth Dashboard",
+            VoiceCommandParser.parseSwitchChatCommand(
+                "Hey VoxLoop, switch, chat, Growth Dashboard",
+            ),
+        )
+        assertEquals(
+            "Beta",
+            VoiceCommandParser.parseSwitchChatCommand("Switch, to, the, session: Beta"),
+        )
+        assertNull(
+            VoiceCommandParser.parseSwitchChatCommand("Switch chat Alpha. Tell him to deploy now."),
+        )
+        assertNull(
+            VoiceCommandParser.parseSwitchChatCommand("Please switch the branch to main"),
+        )
+    }
+
+    @Test
     fun rejectsNormalMessagesMultiSentenceUtterancesAndOverlongTargets() {
         assertNull(VoiceCommandParser.parseSwitchChatCommand(""))
         assertNull(VoiceCommandParser.parseSwitchChatCommand("   "))

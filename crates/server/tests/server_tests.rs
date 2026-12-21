@@ -11099,3 +11099,167 @@ async fn remote_openai_compat_stt_sends_session_and_dictionary_prompt_and_falls_
         .unwrap();
     assert_eq!(fallback_out.text, "fallback parakeet transcript");
 }
+
+#[test]
+fn short_clip_speaker_grace_allows_only_pure_chat_switches() {
+    use chrono::Utc;
+    use voxloop_core::{HarnessKind, RoutableSession, SessionSource};
+    use voxloop_server::routes::should_allow_short_clip_chat_switch_grace;
+
+    let now = Utc::now();
+    let sessions = vec![
+        RoutableSession {
+            id: "voxloop:agy-voxloop-1".to_string(),
+            peer: "agy-voxloop-1".to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: "voxloop".to_string(),
+            title: Some("VoxLoop".to_string()),
+            nickname: Some("VoxLoop".to_string()),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        },
+        RoutableSession {
+            id: "voxloop:claude-threejs-2".to_string(),
+            peer: "claude-threejs-2".to_string(),
+            harness: HarnessKind::Claude,
+            host: "dev-box".to_string(),
+            project: "three-js".to_string(),
+            title: Some("Three.js".to_string()),
+            nickname: Some("Alpha".to_string()),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        },
+    ];
+
+    // 1. Short bare session switches and explicit switch commands within grace margin are allowed.
+    assert!(should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.45,
+        0.52,
+        "VoxLoop",
+        &sessions,
+        now,
+    ));
+    assert!(should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.45,
+        0.52,
+        "Switch, chat, VoxLoop",
+        &sessions,
+        now,
+    ));
+    assert!(should_allow_short_clip_chat_switch_grace(
+        1_250,
+        0.41,
+        0.52,
+        "Open, chat: Three.js",
+        &sessions,
+        now,
+    ));
+    assert!(should_allow_short_clip_chat_switch_grace(
+        1_000,
+        0.44,
+        0.52,
+        "Alpha.",
+        &sessions,
+        now,
+    ));
+
+    // 2. Normal agent instructions and messages with a body are STILL strictly rejected.
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_500,
+        0.45,
+        0.52,
+        "Deploy now",
+        &sessions,
+        now,
+    ));
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_500,
+        0.45,
+        0.52,
+        "VoxLoop, deploy now",
+        &sessions,
+        now,
+    ));
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_500,
+        0.45,
+        0.52,
+        "Switch chat Alpha. Tell him to deploy now.",
+        &sessions,
+        now,
+    ));
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_500,
+        0.45,
+        0.52,
+        "Please switch the branch to main",
+        &sessions,
+        now,
+    ));
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.45,
+        0.52,
+        "UnmatchedSessionName",
+        &sessions,
+        now,
+    ));
+
+    // 3. Very low scores (stranger / background noise) are STILL strictly rejected even for "VoxLoop".
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.25,
+        0.52,
+        "VoxLoop",
+        &sessions,
+        now,
+    ));
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.25,
+        0.52,
+        "Switch, chat, VoxLoop",
+        &sessions,
+        now,
+    ));
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.37,
+        0.52,
+        "VoxLoop",
+        &sessions,
+        now,
+    ));
+    // Floor at 0.32 protects even when threshold is low (e.g. 0.40 -> 0.40 - 0.14 = 0.26, clamped to 0.32).
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        1_100,
+        0.31,
+        0.40,
+        "VoxLoop",
+        &sessions,
+        now,
+    ));
+
+    // 4. Clips longer than 2,200 ms are STILL strictly rejected.
+    assert!(!should_allow_short_clip_chat_switch_grace(
+        2_300,
+        0.45,
+        0.52,
+        "VoxLoop",
+        &sessions,
+        now,
+    ));
+}

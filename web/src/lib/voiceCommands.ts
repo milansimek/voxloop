@@ -16,9 +16,9 @@ const BARE_LEADING_FILLER_RE =
   /^(?:(?:(?:ok|okay|alright|all\s+right|hey|hi|hello|yo)[\s,:;!—–-]+)?vox\s*loop[\s,:;!—–-]+|(?:oh\s+yeah|oh\s+well|all\s+right|alright|please|hello|okay|well|umm|hey|ok|oh|yo|hi|uh|um|so)[\s,:;!—–-]+)/i;
 
 const SWITCH_CHAT_RE =
-  /^(?:(?:switch(?:\s+to)?\s+(?:the\s+)?(?:chat|thread|tab|session))|(?:(?:open|show|go\s+to)\s+(?:the\s+)?chat))(?:\s+(?:to|with|for)(?=[\s:,-]))?[\s:,-]+(.+)$/i;
+  /^(?:(?:switch(?:[\s,:-]+to)?[\s,:-]+(?:the[\s,:-]+)?(?:chat|thread|tab|session))|(?:(?:open|show|go[\s,:-]+to)[\s,:-]+(?:the[\s,:-]+)?chat))(?:[\s,:-]+(?:to|with|for)(?=[\s,:-]))?[\s,:-]+(.+)$/i;
 
-const BARE_PREPOSITION_RE = /^(?:to|with|for|the|a|an)$/i;
+const BARE_PREPOSITION_RE = /^(?:to|with|for|the|a|an|please)$/i;
 
 const BARE_TARGET_FILLER_WORDS = new Set([
   'the',

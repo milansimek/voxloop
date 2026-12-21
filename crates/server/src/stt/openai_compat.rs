@@ -108,9 +108,17 @@ fn is_bare_session_id(term: &str) -> bool {
     parts.len() >= 3 && last.chars().any(|c| c.is_ascii_digit())
 }
 
+const PROMPT_PREFIX: &str = "Glossary: ";
+const PROMPT_SUFFIX: &str = ".";
+
 /// Build a deduplicated, length-capped Whisper `initial_prompt` from active session vocabulary,
 /// user dictionary target terms, and optional built-in developer terms.
+///
+/// Formatted as a capitalized, period-terminated sentence (`"Glossary: Term1, Term2."`) so
+/// Whisper is nudged to emit consistent capitalization, commas, and sentence-ending periods.
 pub fn build_stt_prompt(dict: &DictionaryConfig, session_terms: &[String]) -> Option<String> {
+    let max_terms_chars =
+        MAX_STT_PROMPT_CHARS.saturating_sub(PROMPT_PREFIX.len() + PROMPT_SUFFIX.len());
     let mut seen: HashSet<String> = HashSet::new();
     let mut terms: Vec<String> = Vec::new();
     let mut total_chars: usize = 0;
@@ -134,7 +142,7 @@ pub fn build_stt_prompt(dict: &DictionaryConfig, session_terms: &[String]) -> Op
             return;
         }
         let sep_len = if terms.is_empty() { 0 } else { 2 };
-        if total_chars + sep_len + char_len > MAX_STT_PROMPT_CHARS {
+        if total_chars + sep_len + char_len > max_terms_chars {
             return;
         }
         seen.insert(key);
@@ -168,7 +176,7 @@ pub fn build_stt_prompt(dict: &DictionaryConfig, session_terms: &[String]) -> Op
     if terms.is_empty() {
         None
     } else {
-        Some(terms.join(", "))
+        Some(format!("{PROMPT_PREFIX}{}{PROMPT_SUFFIX}", terms.join(", ")))
     }
 }
 
@@ -399,9 +407,16 @@ mod tests {
         ];
 
         let prompt = build_stt_prompt(&dict, &session_terms).expect("prompt should be Some");
+        assert!(prompt.starts_with("Glossary: "));
+        assert!(prompt.ends_with('.'));
         assert!(prompt.chars().count() <= MAX_STT_PROMPT_CHARS);
 
-        let parts: Vec<&str> = prompt.split(", ").collect();
+        let body = prompt
+            .strip_prefix("Glossary: ")
+            .unwrap()
+            .strip_suffix('.')
+            .unwrap();
+        let parts: Vec<&str> = body.split(", ").collect();
         // Priority order: session terms first, then user dict, then built-ins.
         assert_eq!(parts[0], "Atlas");
         assert_eq!(parts[1], "Release Coordinator");
@@ -440,7 +455,7 @@ mod tests {
         };
         let without_builtins =
             build_stt_prompt(&dict_no_builtin, &["Atlas".to_string()]).expect("prompt");
-        assert_eq!(without_builtins, "Atlas, NebulaDB");
+        assert_eq!(without_builtins, "Glossary: Atlas, NebulaDB.");
 
         // Returns None when completely empty.
         let empty_dict = DictionaryConfig {
@@ -464,6 +479,8 @@ mod tests {
             entries: many_entries,
         };
         let capped = build_stt_prompt(&big_dict, &[]).expect("capped prompt");
+        assert!(capped.starts_with("Glossary: "));
+        assert!(capped.ends_with('.'));
         assert!(capped.chars().count() <= MAX_STT_PROMPT_CHARS);
         assert!(capped.chars().count() > 600);
     }

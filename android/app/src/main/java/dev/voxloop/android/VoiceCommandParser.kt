@@ -25,12 +25,12 @@ object VoiceCommandParser {
     )
 
     private val SWITCH_CHAT_REGEX = Regex(
-        pattern = """^(?:switch|open|show|go\s+to)\s+(?:to\s+)?(?:the\s+)?(?:chat|thread|tab|session)(?:\s+to)?\s+(.+)$""",
+        pattern = """^(?:switch|open|show|go[\s,:-]+to)[\s,:-]+(?:to[\s,:-]+)?(?:the[\s,:-]+)?(?:chat|thread|tab|session)(?:[\s,:-]+(?:to|with|for)(?=[\s,:-]))?[\s,:-]+(.+)$""",
         option = RegexOption.IGNORE_CASE,
     )
 
     private val BARE_FILLER_TARGET_REGEX = Regex(
-        pattern = """^(?:to|the|a|an|please)$""",
+        pattern = """^(?:to|with|for|the|a|an|please)$""",
         option = RegexOption.IGNORE_CASE,
     )
 

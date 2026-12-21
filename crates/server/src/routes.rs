@@ -77,6 +77,12 @@ const OFFLINE_DEVICE_TTL_SECS: i64 = 4 * 3600;
 const MAX_APP_VERSION_CHARS: usize = 64;
 const MAX_DIAGNOSTIC_EVENT_CHARS: usize = 64;
 const MAX_DIAGNOSTIC_FIELDS_BYTES: usize = 4096;
+const SHORT_CLIP_SPEAKER_GRACE_MAX_DURATION_MS: u64 = 2_200;
+const SHORT_CLIP_SPEAKER_GRACE_MARGIN: f32 = 0.14;
+const SHORT_CLIP_SPEAKER_GRACE_FLOOR: f32 = 0.32;
+const SHORT_CLIP_SWITCH_MAX_TARGET_WORDS: usize = 8;
+const SHORT_CLIP_BARE_ADDRESS_MAX_WORDS: usize = 6;
+const UNADDRESSED_FALLBACK_ROUTES: &[&str] = &["default", "sole_session", "active_notify", "none"];
 const DEFAULT_VOICE_PREVIEW_TEXT: &str = "Good morning! The staging migration finished cleanly with zero errors across forty two tables. Should I roll out version two to production right now, or wait until you review the dashboard?";
 
 const TRUSTED_DESKTOP_ORIGINS: &[&str] = &[
@@ -2360,6 +2366,246 @@ fn collect_session_stt_terms(state: &AppState) -> Vec<String> {
     terms
 }
 
+fn preview_transcribe_text(
+    raw_text: &str,
+    language: Option<&str>,
+    strip_fillers: bool,
+    dict_config: &voxloop_core::DictionaryConfig,
+) -> String {
+    let mut text = raw_text.to_string();
+    if strip_fillers {
+        text = strip_filler_words(&text, language);
+    }
+    apply_dictionary(&text, dict_config)
+}
+
+fn has_multiple_sentences(input: &str) -> bool {
+    let trimmed = input.trim();
+    for (idx, ch) in trimmed.char_indices() {
+        let is_break = matches!(ch, '\n' | '!' | '?')
+            || (ch == '.' && {
+                let next = idx + 1;
+                next == trimmed.len() || trimmed[next..].starts_with(char::is_whitespace)
+            });
+        if is_break {
+            let rest = &trimmed[idx + ch.len_utf8()..];
+            if rest.chars().any(char::is_alphanumeric) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_switch_sep(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | ':' | '-')
+}
+
+fn is_leading_filler_sep(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | ':' | ';' | '—' | '–' | '-' | '.' | '!')
+}
+
+fn consume_word<'a>(input: &'a str, word: &str) -> Option<&'a str> {
+    if input.len() < word.len() {
+        return None;
+    }
+    let head = input.get(..word.len())?;
+    if !head.eq_ignore_ascii_case(word) {
+        return None;
+    }
+    Some(&input[word.len()..])
+}
+
+fn consume_word_then_sep<'a>(input: &'a str, word: &str, is_sep: fn(char) -> bool) -> Option<&'a str> {
+    let after_word = consume_word(input, word)?;
+    let first = after_word.chars().next()?;
+    if !is_sep(first) {
+        return None;
+    }
+    Some(after_word.trim_start_matches(is_sep))
+}
+
+fn strip_switch_leading_fillers(mut text: &str) -> &str {
+    for _ in 0..4 {
+        let trimmed = text.trim_start();
+        let next = ["ok", "okay", "alright", "hey"]
+            .into_iter()
+            .find_map(|prefix| {
+                let after_prefix = consume_word_then_sep(trimmed, prefix, is_leading_filler_sep)?;
+                consume_voxloop_wake(after_prefix)
+            })
+            .or_else(|| consume_voxloop_wake(trimmed))
+            .or_else(|| {
+                ["ok", "okay", "alright", "hey", "please"]
+                    .into_iter()
+                    .find_map(|prefix| {
+                        consume_word_then_sep(trimmed, prefix, is_leading_filler_sep)
+                    })
+            });
+        match next {
+            Some(rest) if rest.len() < trimmed.len() => text = rest,
+            _ => break,
+        }
+    }
+    text.trim()
+}
+
+fn consume_voxloop_wake(input: &str) -> Option<&str> {
+    if let Some(rest) = consume_word_then_sep(input, "voxloop", is_leading_filler_sep) {
+        return Some(rest);
+    }
+    let after_vox = consume_word(input, "vox")?;
+    let trimmed = after_vox.trim_start();
+    if trimmed.len() == after_vox.len() {
+        return None;
+    }
+    consume_word_then_sep(trimmed, "loop", is_leading_filler_sep)
+}
+
+fn parse_short_switch_chat_command(transcript: &str) -> Option<String> {
+    let text = strip_switch_leading_fillers(transcript);
+    if text.is_empty() {
+        return None;
+    }
+
+    let after_verb = if let Some(rest) = consume_word_then_sep(text, "switch", is_switch_sep) {
+        consume_word_then_sep(rest, "to", is_switch_sep).unwrap_or(rest)
+    } else if let Some(rest) = consume_word_then_sep(text, "open", is_switch_sep)
+        .or_else(|| consume_word_then_sep(text, "show", is_switch_sep))
+    {
+        rest
+    } else if let Some(after_go) = consume_word_then_sep(text, "go", is_switch_sep) {
+        consume_word_then_sep(after_go, "to", is_switch_sep)?
+    } else {
+        return None;
+    };
+
+    let after_article = consume_word_then_sep(after_verb, "the", is_switch_sep).unwrap_or(after_verb);
+
+    let after_noun = ["chat", "thread", "tab", "session"]
+        .into_iter()
+        .find_map(|noun| consume_word_then_sep(after_article, noun, is_switch_sep))?;
+
+    let after_prep = ["to", "with", "for"]
+        .into_iter()
+        .find_map(|prep| consume_word_then_sep(after_noun, prep, is_switch_sep))
+        .unwrap_or(after_noun);
+
+    let mut target = after_prep.trim();
+    target = target
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | '?' | '!' | ',' | ';' | ':' | '"' | '\'' | '”' | '’')
+        })
+        .trim();
+
+    if let Some(start) = target.len().checked_sub(6)
+        && let Some(tail) = target.get(start..)
+        && tail.eq_ignore_ascii_case("please")
+        && let Some(before_please) = target.get(..start)
+    {
+        let trimmed_before = before_please.trim_end();
+        if trimmed_before.len() < before_please.len() || trimmed_before.ends_with(',') {
+            target = trimmed_before.trim_end_matches(',').trim();
+        }
+    }
+
+    target = target
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | '-'))
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '‘' | '”' | '’'))
+        .trim();
+
+    if target.is_empty()
+        || ["to", "with", "for", "the", "a", "an", "please"]
+            .iter()
+            .any(|filler| target.eq_ignore_ascii_case(filler))
+        || has_multiple_sentences(target)
+    {
+        return None;
+    }
+
+    let word_count = target.split_whitespace().count();
+    if word_count == 0 || word_count > SHORT_CLIP_SWITCH_MAX_TARGET_WORDS {
+        return None;
+    }
+
+    Some(target.to_string())
+}
+
+fn count_alnum_words(input: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_word = false;
+    for ch in input.chars() {
+        if ch.is_alphanumeric() {
+            if !in_word {
+                count += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    count
+}
+
+fn is_pure_chat_switch_utterance(
+    transcript: &str,
+    sessions: &[RoutableSession],
+    now: DateTime<Utc>,
+) -> bool {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() || has_multiple_sentences(trimmed) {
+        return false;
+    }
+
+    if parse_short_switch_chat_command(trimmed).is_some() {
+        return true;
+    }
+
+    if sessions.is_empty() {
+        return false;
+    }
+
+    let word_count = count_alnum_words(trimmed);
+    if word_count == 0 || word_count > SHORT_CLIP_BARE_ADDRESS_MAX_WORDS {
+        return false;
+    }
+
+    let matched = match_dispatch_at(trimmed, sessions, now);
+    if matched.matched.is_none() || !matched.explicit_address {
+        return false;
+    }
+    if !matched.cleaned_body.trim().is_empty() {
+        return false;
+    }
+    let routed_by = matched.routed_by.as_deref().map(str::trim).unwrap_or("none");
+    !UNADDRESSED_FALLBACK_ROUTES
+        .iter()
+        .any(|fallback| fallback.eq_ignore_ascii_case(routed_by))
+}
+
+/// Allows short voice clips (`<= 2.2s`) with borderline CAM++ speaker scores
+/// (`score >= (threshold - 0.14).max(0.32)`) to proceed ONLY when the transcript is a
+/// pure, non-destructive chat-switch utterance (explicit short switch command or a
+/// bare session name explicitly matching a live session with an empty message body).
+pub fn should_allow_short_clip_chat_switch_grace(
+    duration_ms: u64,
+    score: f32,
+    threshold: f32,
+    transcript: &str,
+    sessions: &[RoutableSession],
+    now: DateTime<Utc>,
+) -> bool {
+    if duration_ms > SHORT_CLIP_SPEAKER_GRACE_MAX_DURATION_MS {
+        return false;
+    }
+    let min_score =
+        (threshold - SHORT_CLIP_SPEAKER_GRACE_MARGIN).max(SHORT_CLIP_SPEAKER_GRACE_FLOOR);
+    if score < min_score {
+        return false;
+    }
+    is_pure_chat_switch_utterance(transcript, sessions, now)
+}
+
 async fn transcribe_audio(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2425,23 +2671,64 @@ async fn transcribe_audio(
             .expect("speaker centroid checked is_some");
         let score = score_against_profile(&emb, centroid, &profile.samples);
         if score < profile.threshold {
-            tracing::info!(
-                duration_ms,
-                rms,
-                score,
-                threshold = profile.threshold,
-                "transcribe rejected by speaker verification"
-            );
-            return Ok(Json(TranscribeResponse {
-                text: String::new(),
-                raw_text: None,
-                language: None,
-                duration_ms,
-                inference_ms: started.elapsed().as_millis() as u64,
-                speaker_verified: Some(false),
-                speaker_score: Some(score),
-                speaker_rejected: Some(true),
-            }));
+            let allow_short_clip_grace = if duration_ms <= SHORT_CLIP_SPEAKER_GRACE_MAX_DURATION_MS
+                && score
+                    >= (profile.threshold - SHORT_CLIP_SPEAKER_GRACE_MARGIN)
+                        .max(SHORT_CLIP_SPEAKER_GRACE_FLOOR)
+            {
+                if let Ok(ref stt_out) = stt_res {
+                    let preview = preview_transcribe_text(
+                        &stt_out.text,
+                        stt_out.language.as_deref(),
+                        query.strip_fillers,
+                        &dict_config,
+                    );
+                    if preview.trim().is_empty() {
+                        false
+                    } else {
+                        let sessions = load_merged_sessions(&state).await.unwrap_or_default();
+                        should_allow_short_clip_chat_switch_grace(
+                            duration_ms,
+                            score,
+                            profile.threshold,
+                            &preview,
+                            &sessions,
+                            Utc::now(),
+                        )
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if allow_short_clip_grace {
+                tracing::info!(
+                    duration_ms,
+                    score,
+                    threshold = profile.threshold,
+                    "allowing short-clip chat-switch under speaker grace margin"
+                );
+            } else {
+                tracing::info!(
+                    duration_ms,
+                    rms,
+                    score,
+                    threshold = profile.threshold,
+                    "transcribe rejected by speaker verification"
+                );
+                return Ok(Json(TranscribeResponse {
+                    text: String::new(),
+                    raw_text: None,
+                    language: None,
+                    duration_ms,
+                    inference_ms: started.elapsed().as_millis() as u64,
+                    speaker_verified: Some(false),
+                    speaker_score: Some(score),
+                    speaker_rejected: Some(true),
+                }));
+            }
         }
         let mut stt_out = stt_res.map_err(map_stt_error)?;
         stt_out.speaker_verified = Some(true);

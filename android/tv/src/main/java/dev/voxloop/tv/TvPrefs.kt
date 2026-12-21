@@ -65,6 +65,12 @@ class TvPrefs(private val context: Context) {
             prefs.edit().putBoolean(KEY_DESKTOP_MODE, value).apply()
         }
 
+    var displayMode: TvDisplayMode
+        get() = TvDisplayMode.fromKey(prefs.getString(KEY_DISPLAY_MODE, TvDisplayMode.STANDARD.key))
+        set(value) {
+            prefs.edit().putString(KEY_DISPLAY_MODE, value.key).apply()
+        }
+
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank()
 
@@ -107,6 +113,7 @@ class TvPrefs(private val context: Context) {
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_ZOOM_PERCENT = "zoom_percent"
         private const val KEY_DESKTOP_MODE = "desktop_mode"
+        private const val KEY_DISPLAY_MODE = "display_mode"
         private const val KEY_RECENT_URLS = "recent_urls"
         const val MAX_RECENT_URLS = 12
 

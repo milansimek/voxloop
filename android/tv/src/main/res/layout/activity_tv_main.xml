@@ -645,6 +645,11 @@
                         android:text="@string/ctrl_desktop" />
 
                     <Button
+                        android:id="@+id/btnCtrlDisplay"
+                        style="@style/TvControlButton"
+                        android:text="@string/ctrl_display" />
+
+                    <Button
                         android:id="@+id/btnCtrlHome"
                         style="@style/TvControlButton"
                         android:text="@string/ctrl_home" />

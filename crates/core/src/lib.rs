@@ -64,7 +64,11 @@ pub const SUPPORTED_BROWSER_ACTIONS: &[&str] = &[
     "pointer_click",
     "scroll_by",
     "input_text",
+    "display_mode",
 ];
+
+/// Supported GPU contrast/range display presets for the `display_mode` browser action.
+pub const SUPPORTED_DISPLAY_MODES: &[&str] = &["standard", "tv_range", "soft", "vivid", "cycle"];
 
 /// Minimum allowed scroll viewport fraction for `BrowserActionRequest::amount`.
 pub const BROWSER_ACTION_MIN_AMOUNT: f32 = 0.05;
@@ -686,6 +690,25 @@ pub fn validate_browser_action_request(
             "non-empty text is required when action is 'input_text'".to_string(),
         ));
     }
+
+    let text = if action == "display_mode" {
+        match text {
+            None => Some("cycle".to_string()),
+            Some(raw) => {
+                let normalized = raw.to_ascii_lowercase();
+                if SUPPORTED_DISPLAY_MODES.contains(&normalized.as_str()) {
+                    Some(normalized)
+                } else {
+                    return Err(CoreError::InvalidValue(format!(
+                        "unsupported display_mode '{raw}'; expected one of: {}",
+                        SUPPORTED_DISPLAY_MODES.join(", ")
+                    )));
+                }
+            }
+        }
+    } else {
+        text
+    };
 
     let delta_limit = if action == "pointer_move" {
         BROWSER_ACTION_MAX_POINTER_DELTA
@@ -2477,11 +2500,55 @@ mod tests {
             amount: None,
             text: Some("hello tv".to_string()),
             submit: Some(true),
-            ..base_req
+            ..base_req.clone()
         })
         .unwrap();
         assert_eq!(typed.text.as_deref(), Some("hello tv"));
         assert_eq!(typed.submit, Some(true));
+
+        // display_mode defaults omitted/blank text to "cycle" and normalizes valid presets
+        for raw_text in [None, Some("   ".to_string())] {
+            let dm = validate_browser_action_request(&BrowserActionRequest {
+                action: "display_mode".to_string(),
+                amount: None,
+                text: raw_text,
+                ..base_req.clone()
+            })
+            .unwrap();
+            assert_eq!(dm.action, "display_mode");
+            assert_eq!(dm.text.as_deref(), Some("cycle"));
+        }
+
+        for (raw, expected) in [
+            ("standard", "standard"),
+            ("tv_range", "tv_range"),
+            ("  TV_RANGE  ", "tv_range"),
+            ("Soft", "soft"),
+            ("VIVID", "vivid"),
+            ("cycle", "cycle"),
+        ] {
+            let dm = validate_browser_action_request(&BrowserActionRequest {
+                action: "DISPLAY_MODE".to_string(),
+                amount: None,
+                text: Some(raw.to_string()),
+                ..base_req.clone()
+            })
+            .unwrap();
+            assert_eq!(dm.action, "display_mode");
+            assert_eq!(dm.text.as_deref(), Some(expected));
+        }
+
+        for bad_mode in ["hdr", "tv-range", "cinema"] {
+            assert!(
+                validate_browser_action_request(&BrowserActionRequest {
+                    action: "display_mode".to_string(),
+                    amount: None,
+                    text: Some(bad_mode.to_string()),
+                    ..base_req.clone()
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]

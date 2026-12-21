@@ -41,13 +41,34 @@ class TvWebActionsTest {
     }
 
     @Test
-    fun buildsContainerAwareScrollAndInstantScrollByJs() {
+    fun buildsContainerAwareRafMomentumScrollAndScrollByJs() {
         val scrollDown = TvWebActions.buildScrollJs("scroll_down", 0.75)
         assertTrue(scrollDown.contains("overflowY"))
-        assertTrue(scrollDown.contains("behavior: 'smooth'"))
+        assertTrue(scrollDown.contains("window.__vlScrollTarget"))
+        assertTrue(scrollDown.contains("window.__vlScroller"))
+        assertTrue(scrollDown.contains("requestAnimationFrame"))
+        assertTrue(scrollDown.contains("behavior: 'instant'"))
+        assertTrue(scrollDown.contains("Math.exp(-dt / 42)"))
         assertTrue(scrollDown.contains("0.750"))
+        assertFalse(scrollDown.contains("behavior: 'smooth'"))
+        assertFalse(scrollDown.contains("behavior: 'auto'"))
+
+        val scrollTop = TvWebActions.buildScrollJs("scroll_top")
+        assertTrue(scrollTop.contains("cancelAnimationFrame"))
+        assertTrue(scrollTop.contains("sc.remX = 0"))
+        assertTrue(scrollTop.contains("sc.remY = 0"))
+        assertTrue(scrollTop.contains("scrollTo({ top: 0, behavior: 'instant' })"))
+        assertFalse(scrollTop.contains("behavior: 'smooth'"))
+        assertFalse(scrollTop.contains("behavior: 'auto'"))
+
+        val scrollBottom = TvWebActions.buildScrollJs("scroll_bottom")
+        assertTrue(scrollBottom.contains("scrollTo({ top: target.scrollHeight, behavior: 'instant' })"))
+        assertFalse(scrollBottom.contains("behavior: 'smooth'"))
+        assertFalse(scrollBottom.contains("behavior: 'auto'"))
 
         val scrollBy = TvWebActions.buildScrollByJs(0.1, -0.25)
+        assertTrue(scrollBy.contains("window.__vlScroller"))
+        assertTrue(scrollBy.contains("requestAnimationFrame"))
         assertTrue(scrollBy.contains("behavior: 'instant'"))
         assertTrue(scrollBy.contains("0.1000"))
         assertTrue(scrollBy.contains("-0.2500"))

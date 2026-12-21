@@ -412,6 +412,37 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
       ]);
     });
 
+    it('posts display_mode presets via sendBrowserAction', async () => {
+      const calls = [];
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        calls.push({ url, method: init?.method, body: JSON.parse(String(init?.body ?? '{}')) });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, id: 'evt-2', action: 'display_mode', target_device: 'tv-living', delivered_sse: true }),
+        };
+      };
+
+      try {
+        await apiMod.sendBrowserAction('https://vox.example.com', {
+          action: 'display_mode',
+          device: 'tv-living',
+          text: 'tv_range',
+        });
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      assert.deepEqual(calls, [
+        {
+          url: 'https://vox.example.com/api/v1/voice/browser/action',
+          method: 'POST',
+          body: { action: 'display_mode', device: 'tv-living', text: 'tv_range' },
+        },
+      ]);
+    });
+
     it('aborts sendBrowserAction when timeoutMs elapses', async () => {
       const origFetch = globalThis.fetch;
       let receivedSignal = null;
@@ -503,6 +534,37 @@ describe('TV Remote touchpad, coalescing, API, and store state', () => {
 
       store.destroy();
       restored.destroy();
+    });
+  });
+
+  describe('TV display mode persistence', () => {
+    it('defaults to standard and persists presets independently per TV device ID', () => {
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'standard');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'standard');
+
+      tvTouchpad.saveTvDisplayMode('tv-living', 'tv_range');
+      tvTouchpad.saveTvDisplayMode('tv-bedroom', 'soft');
+
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'tv_range');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'soft');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-office'), 'standard');
+
+      // Updating one TV does not clobber another TV
+      tvTouchpad.saveTvDisplayMode('tv-living', 'vivid');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'vivid');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'soft');
+    });
+
+    it('falls back cleanly to standard on malformed or unknown stored values', () => {
+      localStorage.setItem('voxloop.tvDisplayModes', '{not valid json');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'standard');
+
+      localStorage.setItem(
+        'voxloop.tvDisplayModes',
+        JSON.stringify({ 'tv-living': 'unknown_preset', 'tv-bedroom': 'tv_range' }),
+      );
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-living'), 'standard');
+      assert.equal(tvTouchpad.loadTvDisplayMode('tv-bedroom'), 'tv_range');
     });
   });
 });

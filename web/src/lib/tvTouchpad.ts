@@ -1,3 +1,5 @@
+import { TV_DISPLAY_MODES, type TvDisplayMode } from './types';
+
 export const TOUCHPAD_POINTER_SENSITIVITY = 1.8;
 export const TOUCHPAD_SCROLL_SENSITIVITY = 2.6;
 export const SCROLL_RAIL_SENSITIVITY = 3.0;
@@ -7,6 +9,65 @@ export const TAP_MAX_MOVEMENT_PX = 10;
 export const COALESCE_INTERVAL_MS = 22;
 export const HIGH_FREQ_ACTION_TIMEOUT_MS = 1500;
 export const MIN_DELTA_EPSILON = 0.0005;
+
+export interface TvDisplayPreset {
+  id: TvDisplayMode;
+  label: string;
+  description: string;
+}
+
+export const DEFAULT_TV_DISPLAY_MODE: TvDisplayMode = 'standard';
+
+export const TV_DISPLAY_PRESETS: readonly TvDisplayPreset[] = [
+  { id: 'standard', label: 'Standard', description: 'Default full-range output' },
+  { id: 'tv_range', label: '16–235', description: 'Limited TV RGB range (prevents crushed blacks)' },
+  { id: 'soft', label: 'Soft', description: 'Gentler contrast for dim rooms' },
+  { id: 'vivid', label: 'Vivid', description: 'Punchier contrast and color' },
+];
+
+const STORAGE_TV_DISPLAY_MODES = 'voxloop.tvDisplayModes';
+
+export function isTvDisplayMode(value: unknown): value is TvDisplayMode {
+  return typeof value === 'string' && (TV_DISPLAY_MODES as readonly string[]).includes(value);
+}
+
+function readTvDisplayModeMap(): Record<string, TvDisplayMode> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(STORAGE_TV_DISPLAY_MODES);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, TvDisplayMode> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (key.trim() && isTvDisplayMode(val)) {
+        result[key] = val;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export function loadTvDisplayMode(deviceId: string | null | undefined): TvDisplayMode {
+  const cleanId = deviceId?.trim();
+  if (!cleanId) return DEFAULT_TV_DISPLAY_MODE;
+  const map = readTvDisplayModeMap();
+  return map[cleanId] ?? DEFAULT_TV_DISPLAY_MODE;
+}
+
+export function saveTvDisplayMode(deviceId: string | null | undefined, mode: TvDisplayMode): void {
+  const cleanId = deviceId?.trim();
+  if (!cleanId || !isTvDisplayMode(mode) || typeof localStorage === 'undefined') return;
+  try {
+    const map = readTvDisplayModeMap();
+    map[cleanId] = mode;
+    localStorage.setItem(STORAGE_TV_DISPLAY_MODES, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
 
 const MAX_POINTER_DELTA = 2.0;
 const MAX_SCROLL_DELTA = 5.0;

@@ -318,6 +318,9 @@ export interface WindowActionResult {
   screenshot_filename?: string | null;
 }
 
+export const TV_DISPLAY_MODES = ['standard', 'tv_range', 'soft', 'vivid'] as const;
+export type TvDisplayMode = (typeof TV_DISPLAY_MODES)[number];
+
 export type BrowserActionKind =
   | 'scroll_down'
   | 'scroll_up'
@@ -335,7 +338,8 @@ export type BrowserActionKind =
   | 'reload'
   | 'click'
   | 'input_text'
-  | 'home';
+  | 'home'
+  | 'display_mode';
 
 export interface BrowserActionRequest {
   action: BrowserActionKind;

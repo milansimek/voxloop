@@ -2,6 +2,9 @@ package dev.voxloop.tv
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -75,6 +78,7 @@ class TvMainActivity : AppCompatActivity() {
     private lateinit var btnCtrlZoomOut: Button
     private lateinit var btnCtrlZoomIn: Button
     private lateinit var btnCtrlMode: Button
+    private lateinit var btnCtrlDisplay: Button
     private lateinit var btnCtrlHome: Button
     private lateinit var btnCtrlSettings: Button
     private lateinit var btnCtrlHide: Button
@@ -262,6 +266,7 @@ class TvMainActivity : AppCompatActivity() {
         btnCtrlZoomOut = findViewById(R.id.btnCtrlZoomOut)
         btnCtrlZoomIn = findViewById(R.id.btnCtrlZoomIn)
         btnCtrlMode = findViewById(R.id.btnCtrlMode)
+        btnCtrlDisplay = findViewById(R.id.btnCtrlDisplay)
         btnCtrlHome = findViewById(R.id.btnCtrlHome)
         btnCtrlSettings = findViewById(R.id.btnCtrlSettings)
         btnCtrlHide = findViewById(R.id.btnCtrlHide)
@@ -270,7 +275,7 @@ class TvMainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         webView.setBackgroundColor(ContextCompat.getColor(this, R.color.tv_ground))
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
+        applyDisplayMode(prefs.displayMode)
 
         val settings = webView.settings
         defaultUserAgent = settings.userAgentString
@@ -372,6 +377,9 @@ class TvMainActivity : AppCompatActivity() {
         }
         btnCtrlMode.setOnClickListener {
             toggleDesktopMode()
+        }
+        btnCtrlDisplay.setOnClickListener {
+            setDisplayMode(prefs.displayMode.next())
         }
         btnCtrlHome.setOnClickListener {
             setControlOverlayVisible(false)
@@ -708,6 +716,16 @@ class TvMainActivity : AppCompatActivity() {
             "toggle_desktop" -> {
                 toggleDesktopMode()
             }
+
+            "display_mode" -> {
+                val raw = event.text.trim()
+                val nextMode = if (raw.isEmpty() || raw.equals("cycle", ignoreCase = true)) {
+                    prefs.displayMode.next()
+                } else {
+                    TvDisplayMode.fromKey(raw)
+                }
+                setDisplayMode(nextMode)
+            }
         }
     }
 
@@ -764,12 +782,33 @@ class TvMainActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyDisplayMode(mode: TvDisplayMode) {
+        val matrix = mode.buildColorMatrixArray()
+        val paint = if (matrix != null) {
+            Paint().apply {
+                colorFilter = ColorMatrixColorFilter(ColorMatrix(matrix))
+            }
+        } else {
+            null
+        }
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, paint)
+    }
+
+    private fun setDisplayMode(mode: TvDisplayMode) {
+        prefs.displayMode = mode
+        applyDisplayMode(mode)
+        updateOverlayMeta()
+        showHudToast("Display: ${mode.label}")
+    }
+
     private fun updateOverlayMeta() {
         val urlText = webView.url?.takeIf { it.isNotBlank() } ?: currentUrl
         tvOverlayUrl.text = urlText
         val modeLabel = if (prefs.desktopMode) "Desktop" else "Mobile"
-        tvOverlayStatus.text = "${prefs.zoomPercent}% · $modeLabel"
+        val displayMode = prefs.displayMode
+        tvOverlayStatus.text = "${prefs.zoomPercent}% · $modeLabel · ${displayMode.shortLabel}"
         btnCtrlMode.text = getString(if (prefs.desktopMode) R.string.ctrl_desktop else R.string.ctrl_mobile)
+        btnCtrlDisplay.text = "Display: ${displayMode.shortLabel}"
     }
 
     private fun setControlOverlayVisible(visible: Boolean, focusHome: Boolean = false) {

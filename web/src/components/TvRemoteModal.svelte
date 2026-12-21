@@ -5,15 +5,20 @@
   import {
     COALESCE_INTERVAL_MS,
     CoalescedActionDispatcher,
+    DEFAULT_TV_DISPLAY_MODE,
     HIGH_FREQ_ACTION_TIMEOUT_MS,
     SCROLL_RAIL_SENSITIVITY,
     SCROLL_STEP_AMOUNT,
     TOUCHPAD_SCROLL_SENSITIVITY,
+    TV_DISPLAY_PRESETS,
     TouchpadGestureTracker,
+    loadTvDisplayMode,
     normalizeScrollDelta,
     normalizeTvUrl,
+    saveTvDisplayMode,
+    type TvDisplayPreset,
   } from '../lib/tvTouchpad';
-  import type { BrowserActionKind, BrowserActionRequest } from '../lib/types';
+  import type { BrowserActionKind, BrowserActionRequest, TvDisplayMode } from '../lib/types';
 
   let { store }: { store: VoxLoopStore } = $props();
 
@@ -45,6 +50,12 @@
   const activeTv = $derived(store.selectedTvDevice);
   const activeTvName = $derived(activeTv?.label?.trim() || activeTv?.device_id || 'TV');
   const tvDevices = $derived(store.tvDevices);
+
+  let displayMode = $state<TvDisplayMode>(DEFAULT_TV_DISPLAY_MODE);
+
+  $effect(() => {
+    displayMode = loadTvDisplayMode(targetDeviceId);
+  });
 
   const tracker = new TouchpadGestureTracker();
 
@@ -162,6 +173,19 @@
     store.selectTvDevice(deviceId);
     const chosen = store.tvDevices.find((d) => d.device_id === deviceId);
     flashStatus(`Controlling ${chosen?.label?.trim() || deviceId}`, 'neutral');
+  }
+
+  async function handleSelectDisplayMode(preset: TvDisplayPreset): Promise<void> {
+    const deviceId = targetDeviceId;
+    const prev = loadTvDisplayMode(deviceId);
+    displayMode = preset.id;
+    triggerHaptic(8);
+    const ok = await fireAction('display_mode', { text: preset.id }, `Display: ${preset.label}`);
+    if (ok) {
+      saveTvDisplayMode(deviceId, preset.id);
+    } else if (targetDeviceId === deviceId && displayMode === preset.id) {
+      displayMode = prev;
+    }
   }
 
   async function handleOpenUrl(ev: SubmitEvent): Promise<void> {
@@ -711,6 +735,26 @@
       </button>
     </div>
 
+    <div class="vi-tv-display-bar" role="radiogroup" aria-label="TV display preset">
+      <span class="vi-tv-display-label">Display</span>
+      <div class="vi-tv-display-pills">
+        {#each TV_DISPLAY_PRESETS as preset (preset.id)}
+          {@const selected = displayMode === preset.id}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            class="vi-tv-display-pill"
+            data-selected={selected}
+            title={`${preset.label} — ${preset.description}`}
+            onclick={() => void handleSelectDisplayMode(preset)}
+          >
+            <span>{preset.label}</span>
+          </button>
+        {/each}
+      </div>
+    </div>
+
     <form class="vi-tv-text-form" onsubmit={handleTextFormSubmit}>
       <input
         type="text"
@@ -1249,18 +1293,91 @@
     color: var(--vi-accent);
   }
 
+  /* Compact single-row TV display / contrast preset bar */
+  .vi-tv-display-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .vi-tv-display-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--vi-faint);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .vi-tv-display-pills {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .vi-tv-display-pill {
+    appearance: none;
+    height: 34px;
+    padding: 0 8px;
+    border-radius: 9px;
+    border: 1px solid var(--vi-border);
+    background: var(--vi-well);
+    color: var(--vi-muted);
+    font-size: 12.5px;
+    font-weight: 560;
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    white-space: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+
+  .vi-tv-display-pill span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .vi-tv-display-pill:hover {
+    background: var(--vi-well-hover);
+    color: var(--vi-ink);
+    border-color: var(--vi-border-strong);
+  }
+
+  .vi-tv-display-pill[data-selected='true'] {
+    background: var(--vi-accent-soft);
+    color: var(--vi-accent);
+    border-color: color-mix(in srgb, var(--vi-accent) 36%, var(--vi-border));
+  }
+
   @media (max-height: 680px) {
     .vi-tv-backdrop {
       padding: 8px;
     }
 
     .vi-tv-modal {
-      gap: 9px;
+      gap: 8px;
       padding: 12px 14px;
     }
 
     .vi-tv-controls {
       gap: 6px;
+    }
+
+    .vi-tv-ctrl-btn {
+      min-height: 42px;
+    }
+
+    .vi-tv-display-pill {
+      height: 32px;
     }
   }
 
@@ -1312,6 +1429,19 @@
     .vi-tv-ctrl-btn {
       padding: 8px 6px;
       gap: 4px;
+    }
+
+    .vi-tv-display-bar {
+      gap: 6px;
+    }
+
+    .vi-tv-display-pills {
+      gap: 4px;
+    }
+
+    .vi-tv-display-pill {
+      padding: 0 4px;
+      font-size: 12px;
     }
   }
 

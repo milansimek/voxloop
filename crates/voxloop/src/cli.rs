@@ -72,7 +72,7 @@ pub enum Command {
     Config(ConfigArgs),
     /// Open an http(s) URL in the browser on an active or targeted VoxLoop device
     Open(OpenArgs),
-    /// Control a connected VoxLoop TV browser (open URLs, scroll, zoom, click, type, navigate, list TVs)
+    /// Control a connected VoxLoop TV browser (open URLs, scroll, zoom, click, type, display, navigate, list TVs)
     Tv(TvArgs),
     /// Control open windows on a connected desktop (list, minimize/restore, focus, close, launch, screenshot)
     Window(WindowArgs),
@@ -358,6 +358,8 @@ pub enum TvCommand {
     Home,
     /// Type text into a focused input on the TV browser
     Type(TvTypeArgs),
+    /// Switch TV display contrast/range preset (standard, tv-range, soft, vivid, or cycle)
+    Display(TvDisplayArgs),
     /// List registered TV devices (ID, name, online status, app version, last seen)
     Devices,
 }
@@ -451,6 +453,35 @@ pub struct TvTypeArgs {
     /// Press Enter / submit the form after typing
     #[arg(long)]
     pub submit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum TvDisplayMode {
+    Standard,
+    TvRange,
+    Soft,
+    Vivid,
+    #[default]
+    Cycle,
+}
+
+impl TvDisplayMode {
+    fn as_wire_value(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::TvRange => "tv_range",
+            Self::Soft => "soft",
+            Self::Vivid => "vivid",
+            Self::Cycle => "cycle",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TvDisplayArgs {
+    /// Display preset: standard, tv-range, soft, vivid, or cycle (default: cycle)
+    #[arg(value_enum, default_value_t = TvDisplayMode::Cycle)]
+    pub mode: TvDisplayMode,
 }
 
 #[derive(Debug, Args)]
@@ -1377,6 +1408,10 @@ async fn handle_tv(
                         req.submit = Some(true);
                     }
                 }
+                TvCommand::Display(display_args) => {
+                    req.action = "display_mode".to_string();
+                    req.text = Some(display_args.mode.as_wire_value().to_string());
+                }
                 TvCommand::Open(_) | TvCommand::Devices => unreachable!(),
             }
 
@@ -2240,6 +2275,54 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        // display defaults to cycle when omitted
+        let display_default = Cli::try_parse_from([
+            "voxloop",
+            "tv",
+            "display",
+            "--device",
+            "Living Room",
+            "--json",
+        ])
+        .expect("parsed tv display default");
+        match display_default.command {
+            Command::Tv(tv) => {
+                assert_eq!(tv.device.as_deref(), Some("Living Room"));
+                assert!(tv.json);
+                match tv.action {
+                    TvCommand::Display(d) => {
+                        assert_eq!(d.mode, TvDisplayMode::Cycle);
+                        assert_eq!(d.mode.as_wire_value(), "cycle");
+                    }
+                    other => panic!("unexpected tv action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (raw, expected_mode, expected_wire) in [
+            ("standard", TvDisplayMode::Standard, "standard"),
+            ("tv-range", TvDisplayMode::TvRange, "tv_range"),
+            ("soft", TvDisplayMode::Soft, "soft"),
+            ("vivid", TvDisplayMode::Vivid, "vivid"),
+            ("cycle", TvDisplayMode::Cycle, "cycle"),
+        ] {
+            let parsed = Cli::try_parse_from(["voxloop", "tv", "display", raw])
+                .unwrap_or_else(|e| panic!("failed parsing tv display {raw}: {e}"));
+            match parsed.command {
+                Command::Tv(TvArgs {
+                    action: TvCommand::Display(d),
+                    ..
+                }) => {
+                    assert_eq!(d.mode, expected_mode);
+                    assert_eq!(d.mode.as_wire_value(), expected_wire);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from(["voxloop", "tv", "display", "hdr"]).is_err());
     }
 
     #[test]

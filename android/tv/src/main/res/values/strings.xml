@@ -30,6 +30,7 @@
     <string name="ctrl_zoom_in">Zoom +</string>
     <string name="ctrl_desktop">Desktop</string>
     <string name="ctrl_mobile">Mobile</string>
+    <string name="ctrl_display">Display</string>
     <string name="ctrl_home">Home</string>
     <string name="ctrl_settings">Settings</string>
     <string name="ctrl_hide">Hide</string>

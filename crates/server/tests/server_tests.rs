@@ -10257,7 +10257,24 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
             },
             "input_text",
         ),
+        (base_action("display_mode"), "display_mode"),
+        (
+            BrowserActionRequest {
+                text: Some("  TV_RANGE ".to_string()),
+                ..base_action("display_mode")
+            },
+            "display_mode",
+        ),
     ] {
+        let expected_display_text = if expected_action == "display_mode" {
+            if req.text.is_none() {
+                Some("cycle")
+            } else {
+                Some("tv_range")
+            }
+        } else {
+            None
+        };
         let resp: BrowserActionResponse = client
             .post(format!("{base}/browser/action"))
             .header(header::AUTHORIZATION, auth)
@@ -10281,6 +10298,9 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
                 if expected_action == "input_text" {
                     assert_eq!(ba.text.as_deref(), Some("hello tv"));
                     assert_eq!(ba.submit, Some(true));
+                }
+                if let Some(expected_mode) = expected_display_text {
+                    assert_eq!(ba.text.as_deref(), Some(expected_mode));
                 }
             }
             other => panic!("expected BrowserAction event, got: {other:?}"),
@@ -10407,6 +10427,14 @@ async fn browser_action_and_open_tv_targeting_sse_and_validation() {
         BrowserActionRequest {
             text: Some("   ".to_string()),
             ..base_action("input_text")
+        },
+        BrowserActionRequest {
+            text: Some("hdr".to_string()),
+            ..base_action("display_mode")
+        },
+        BrowserActionRequest {
+            text: Some("tv-range".to_string()),
+            ..base_action("display_mode")
         },
     ];
     for bad in invalid_requests {

@@ -2352,6 +2352,46 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
         }
 
+        // 5b. voxloop tv display tv-range
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "display_mode");
+            assert_eq!(parsed.device.as_deref(), Some("tv"));
+            assert_eq!(parsed.text.as_deref(), Some("tv_range"));
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-05DISPLAY".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 5c. voxloop tv display (defaults to cycle)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/browser/action");
+            let parsed: BrowserActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "display_mode");
+            assert_eq!(parsed.device.as_deref(), Some("tv"));
+            assert_eq!(parsed.text.as_deref(), Some("cycle"));
+            let resp = BrowserActionResponse {
+                ok: true,
+                id: "bact-06DISPLAY-CYCLE".to_string(),
+                action: parsed.action,
+                target_device: "tv-living-1".to_string(),
+                delivered_sse: true,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
         // 6. voxloop tv devices
         {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -2479,6 +2519,21 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             ])
             .output()
             .unwrap();
+        let display_tv_range_out = Command::new(voxloop_bin())
+            .args([
+                "tv",
+                "display",
+                "tv-range",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+        let display_default_out = Command::new(voxloop_bin())
+            .args(["tv", "display", "--json", "--server", &url_clone])
+            .output()
+            .unwrap();
         let devices_out = Command::new(voxloop_bin())
             .args(["tv", "devices", "--json", "--server", &url_clone])
             .output()
@@ -2493,6 +2548,8 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
             zoom_out,
             click_out,
             type_out,
+            display_tv_range_out,
+            display_default_out,
             devices_out,
         )
     })
@@ -2510,6 +2567,8 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
         zoom_out,
         click_out,
         type_out,
+        display_tv_range_out,
+        display_default_out,
         devices_out,
     ) = results;
 
@@ -2536,6 +2595,18 @@ async fn tv_subcommands_dispatch_open_actions_and_filter_tv_devices() {
     assert_eq!(type_out.status.code(), Some(0));
     let type_json: BrowserActionResponse = serde_json::from_slice(&type_out.stdout).unwrap();
     assert_eq!(type_json.id, "bact-04TYPE");
+
+    assert_eq!(display_tv_range_out.status.code(), Some(0));
+    let display_tv_range_json: BrowserActionResponse =
+        serde_json::from_slice(&display_tv_range_out.stdout).unwrap();
+    assert_eq!(display_tv_range_json.id, "bact-05DISPLAY");
+    assert_eq!(display_tv_range_json.action, "display_mode");
+
+    assert_eq!(display_default_out.status.code(), Some(0));
+    let display_default_json: BrowserActionResponse =
+        serde_json::from_slice(&display_default_out.stdout).unwrap();
+    assert_eq!(display_default_json.id, "bact-06DISPLAY-CYCLE");
+    assert_eq!(display_default_json.action, "display_mode");
 
     assert_eq!(devices_out.status.code(), Some(0));
     let tv_devices: Vec<DeviceInfo> = serde_json::from_slice(&devices_out.stdout).unwrap();

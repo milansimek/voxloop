@@ -55,6 +55,92 @@ object TvWebActions {
         return "(function(){if(document.documentElement){document.documentElement.style.zoom='${clamped}%';}})();"
     }
 
+    private const val MAX_SCROLL_BACKLOG_PX = 4000
+
+    private val SCROLL_PRELUDE_JS = """
+        var root = document.scrollingElement || document.documentElement || document.body;
+        var target = null;
+        if (root && (root.scrollHeight > root.clientHeight + 8 || root.scrollWidth > root.clientWidth + 8)) {
+          target = root;
+        } else {
+          var cached = window.__vlScrollTarget;
+          if (cached && cached.isConnected && (cached.scrollHeight > cached.clientHeight + 8 || cached.scrollWidth > cached.clientWidth + 8)) {
+            target = cached;
+          } else {
+            var best = null;
+            var bestArea = 0;
+            var nodes = document.querySelectorAll('*');
+            for (var i = 0; i < nodes.length; i++) {
+              var el = nodes[i];
+              if (el.scrollHeight <= el.clientHeight + 8 && el.scrollWidth <= el.clientWidth + 8) continue;
+              var st = window.getComputedStyle(el);
+              if (!st) continue;
+              var canV = (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 8;
+              var canH = (st.overflowX === 'auto' || st.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 8;
+              if (!canV && !canH) continue;
+              if (st.display === 'none' || st.visibility === 'hidden') continue;
+              var r = el.getBoundingClientRect();
+              var area = r.width * r.height;
+              if (area > bestArea) {
+                bestArea = area;
+                best = el;
+              }
+            }
+            window.__vlScrollTarget = best;
+            target = best || root;
+          }
+        }
+        if (!target) return 'no_target';
+        var sc = window.__vlScroller;
+        if (!sc) {
+          sc = window.__vlScroller = { remX: 0, remY: 0, raf: 0, lastTs: 0, target: null };
+        }
+        function step(ts) {
+          var t = sc.target;
+          if (!t || (t !== root && !t.isConnected)) {
+            sc.remX = 0;
+            sc.remY = 0;
+            sc.raf = 0;
+            sc.lastTs = 0;
+            return;
+          }
+          var dt = sc.lastTs ? Math.min(48, Math.max(4, ts - sc.lastTs)) : 16.67;
+          sc.lastTs = ts;
+          var factor = 1 - Math.exp(-dt / 42);
+          var dx = Math.abs(sc.remX) < 0.75 ? sc.remX : sc.remX * factor;
+          var dy = Math.abs(sc.remY) < 0.75 ? sc.remY : sc.remY * factor;
+          sc.remX -= dx;
+          sc.remY -= dy;
+          try {
+            t.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+          } catch (e) {
+            t.scrollLeft += dx;
+            t.scrollTop += dy;
+          }
+          if (Math.abs(sc.remX) > 0.01 || Math.abs(sc.remY) > 0.01) {
+            sc.raf = window.requestAnimationFrame(step);
+          } else {
+            sc.remX = 0;
+            sc.remY = 0;
+            sc.raf = 0;
+            sc.lastTs = 0;
+          }
+        }
+        function enqueue(t, pxX, pxY) {
+          if (sc.target && sc.target !== t) {
+            sc.remX = 0;
+            sc.remY = 0;
+          }
+          sc.target = t;
+          sc.remX = Math.max(-$MAX_SCROLL_BACKLOG_PX, Math.min($MAX_SCROLL_BACKLOG_PX, sc.remX + pxX));
+          sc.remY = Math.max(-$MAX_SCROLL_BACKLOG_PX, Math.min($MAX_SCROLL_BACKLOG_PX, sc.remY + pxY));
+          if (sc.raf === 0 && (Math.abs(sc.remX) > 0.01 || Math.abs(sc.remY) > 0.01)) {
+            sc.lastTs = 0;
+            sc.raf = window.requestAnimationFrame(step);
+          }
+        }
+    """.trimIndent()
+
     fun buildScrollJs(action: String, amount: Double? = null): String {
         val normalizedAction = action.trim().lowercase(Locale.US)
         val clampedAmount = (amount?.takeIf { it.isFinite() } ?: DEFAULT_SCROLL_AMOUNT)
@@ -62,44 +148,39 @@ object TvWebActions {
         val amountFormatted = String.format(Locale.US, "%.3f", clampedAmount)
         return """
             (function(){
-              var root = document.scrollingElement || document.documentElement || document.body;
-              var target = null;
-              if (root && root.scrollHeight > root.clientHeight + 8) {
-                target = root;
-              } else {
-                var best = null;
-                var bestArea = 0;
-                var nodes = document.querySelectorAll('*');
-                for (var i = 0; i < nodes.length; i++) {
-                  var el = nodes[i];
-                  if (el.scrollHeight <= el.clientHeight + 8) continue;
-                  var st = window.getComputedStyle(el);
-                  if (!st || (st.overflowY !== 'auto' && st.overflowY !== 'scroll')) continue;
-                  if (st.display === 'none' || st.visibility === 'hidden') continue;
-                  var r = el.getBoundingClientRect();
-                  var area = r.width * r.height;
-                  if (area > bestArea) {
-                    bestArea = area;
-                    best = el;
-                  }
-                }
-                target = best || root;
-              }
-              if (!target) return 'no_target';
+            $SCROLL_PRELUDE_JS
               var act = ${jsStringLiteral(normalizedAction)};
-              var step = Math.round((target.clientHeight || window.innerHeight || 720) * $amountFormatted);
-              var now = Date.now();
-              var rapid = (window.__vlLastStepScrollAt && (now - window.__vlLastStepScrollAt) < 350);
-              window.__vlLastStepScrollAt = now;
-              var mode = rapid ? 'instant' : 'smooth';
+              var dist = (target.clientHeight || window.innerHeight || 720) * $amountFormatted;
               if (act === 'scroll_down') {
-                target.scrollBy({ top: step, behavior: mode });
+                enqueue(target, 0, dist);
               } else if (act === 'scroll_up') {
-                target.scrollBy({ top: -step, behavior: mode });
+                enqueue(target, 0, -dist);
               } else if (act === 'scroll_top') {
-                target.scrollTo({ top: 0, behavior: 'smooth' });
+                if (sc.raf) {
+                  window.cancelAnimationFrame(sc.raf);
+                  sc.raf = 0;
+                }
+                sc.remX = 0;
+                sc.remY = 0;
+                sc.lastTs = 0;
+                try {
+                  target.scrollTo({ top: 0, behavior: 'instant' });
+                } catch (e) {
+                  target.scrollTop = 0;
+                }
               } else if (act === 'scroll_bottom') {
-                target.scrollTo({ top: target.scrollHeight, behavior: 'smooth' });
+                if (sc.raf) {
+                  window.cancelAnimationFrame(sc.raf);
+                  sc.raf = 0;
+                }
+                sc.remX = 0;
+                sc.remY = 0;
+                sc.lastTs = 0;
+                try {
+                  target.scrollTo({ top: target.scrollHeight, behavior: 'instant' });
+                } catch (e) {
+                  target.scrollTop = target.scrollHeight;
+                }
               }
               return 'ok';
             })();
@@ -113,47 +194,10 @@ object TvWebActions {
         val dyFormatted = String.format(Locale.US, "%.4f", clampedDy)
         return """
             (function(){
-              var root = document.scrollingElement || document.documentElement || document.body;
-              var target = null;
-              if (root && (root.scrollHeight > root.clientHeight + 8 || root.scrollWidth > root.clientWidth + 8)) {
-                target = root;
-              } else {
-                var cached = window.__vlScrollTarget;
-                if (cached && cached.isConnected && (cached.scrollHeight > cached.clientHeight + 8 || cached.scrollWidth > cached.clientWidth + 8)) {
-                  target = cached;
-                } else {
-                  var best = null;
-                  var bestArea = 0;
-                  var nodes = document.querySelectorAll('*');
-                  for (var i = 0; i < nodes.length; i++) {
-                    var el = nodes[i];
-                    if (el.scrollHeight <= el.clientHeight + 8 && el.scrollWidth <= el.clientWidth + 8) continue;
-                    var st = window.getComputedStyle(el);
-                    if (!st) continue;
-                    var canV = (st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight + 8;
-                    var canH = (st.overflowX === 'auto' || st.overflowX === 'scroll') && el.scrollWidth > el.clientWidth + 8;
-                    if (!canV && !canH) continue;
-                    if (st.display === 'none' || st.visibility === 'hidden') continue;
-                    var r = el.getBoundingClientRect();
-                    var area = r.width * r.height;
-                    if (area > bestArea) {
-                      bestArea = area;
-                      best = el;
-                    }
-                  }
-                  window.__vlScrollTarget = best;
-                  target = best || root;
-                }
-              }
-              if (!target) return 'no_target';
-              var pxX = Math.round((target.clientWidth || window.innerWidth || 1280) * $dxFormatted);
-              var pxY = Math.round((target.clientHeight || window.innerHeight || 720) * $dyFormatted);
-              try {
-                target.scrollBy({ left: pxX, top: pxY, behavior: 'instant' });
-              } catch (e) {
-                target.scrollLeft += pxX;
-                target.scrollTop += pxY;
-              }
+            $SCROLL_PRELUDE_JS
+              var pxX = (target.clientWidth || window.innerWidth || 1280) * $dxFormatted;
+              var pxY = (target.clientHeight || window.innerHeight || 720) * $dyFormatted;
+              enqueue(target, pxX, pxY);
               return 'ok';
             })();
         """.trimIndent()

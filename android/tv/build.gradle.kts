@@ -12,8 +12,8 @@ android {
         applicationId = "dev.voxloop.tv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 64
-        versionName = "0.3.34"
+        versionCode = 65
+        versionName = "0.3.35"
     }
 
     val keystorePath = System.getenv("VOXLOOP_ANDROID_KEYSTORE")?.trim().orEmpty()

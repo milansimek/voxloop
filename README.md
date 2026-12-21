@@ -24,8 +24,7 @@
   <a href="https://github.com/milansimek/voxloop/actions/workflows/ci.yml"><img src="https://github.com/milansimek/voxloop/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
-<!-- Demo video / GIF placeholder (assets rendered from videos/) -->
-> **Promo Video & Live Demo** — *Coming soon (`videos/`): Hold-to-Talk voice dispatch, parallel agent Q&A, clickable card links, and instant voice switching across Linux, Windows 10/11, macOS, and Android earbuds.*
+> **Watch the Launch Film & Interactive Showcase** — See Hold-to-Talk voice dispatch, parallel agent Q&A, TV Remote, and remote desktop control in action on **[voxloop.sh](https://voxloop.sh/#film)**.
 
 ---
 
@@ -66,6 +65,9 @@ When you run three or four coding agents in parallel (Claude Code, Codex, Antigr
   - **macOS:** Native `.dmg` tray companion (Apple Silicon & Intel).
   - **Android Companion App & PWA:** Native Kotlin companion app with a draggable `58×58 dp` Floating Push-to-Talk Overlay Bubble (circular Cancel `×` button, location-aware reply text popover, configurable `20–100%` idle opacity), automatic external media/YouTube pause while speaking (`ExternalMediaDetector`), Always-Listening continuous VAD with self-healing recovery, multi-device active-speaker gating, Play-Protect-clean zero-broad-permission screenshots via folder-scoped SAF picker (`ACTION_OPEN_DOCUMENT_TREE`), universal **Share-to-Record** (`*/*` files + browser URLs from Chrome/Firefox) directly into a voice reply, and background `voxloop open <url>` support across Android 15 / HyperOS — plus an installable HTTPS PWA fallback.
   - **Active Speaker:** Only one claimed device reads messages aloud; Do-Not-Disturb per device.
+- **Android TV / Fire OS Companion App & Phone Touchpad Remote (`android/tv/`):** Lightweight zero-Play-Services companion browser (`dev.voxloop.tv`) with a 24/7 background auto-launch service, instant QR-code LAN phone pairing, Web TV Remote with a 60 FPS virtual pointer overlay, one-handed scroll rail + 2-finger scroll + 60 FPS momentum scrolling, and an expandable **TV Picture** panel with live 6-channel GPU `ColorMatrix` controls (**Contrast**, **Brightness**, **Saturation**, **Warmth**, **Black floor**, **White ceiling** + `Standard` / `16–235` / `Soft` / `Vivid` presets).
+- **Remote Desktop Window Control & Live Screenshots (`voxloop window`):** Control desktop windows remotely from your phone, earbuds, or coding agents over SSE + native KDE Plasma 6 KWin scripting / X11 fallback (`list`, `focus`, `minimize`, `maximize`, `minimize-all`, `restore-all`, `close`, `launch`, and `screenshot` for active window, monitor, full desktop, or a specific window title with automatic local PNG download for agents).
+- **Mobile & Playback Upgrades:** Keep Screen On (Android wake lock + browser Wake Lock API), pitch-preserving incoming TTS playback speed (`1×`–`1.5×`), Chat view `↗ Sent` / `↙ Replies` follow toggles, bare-session-name voice chat switching, `Recent | Active | A–Z` session sorting, and improved Android Hands-Free VAD & auto-ack reliability.
 - **Harness-agnostic** — Works with **Claude Code**, **Codex**, **Antigravity**, **OpenCode**, **Hermes**, and any CLI coding agent via standalone `voxloop listen` across any host, with optional local `agent-bus` peer discovery on the server host.
 
 ---
@@ -123,15 +125,26 @@ With pre-configured server URL & token:
 ### 4. Android Companion App & PWA
 
 **Native Android Companion App** (`android/`):
-- Build and sideload from source (`cd android && ./gradlew assembleRelease`) or install an APK, then point it at your HTTPS server URL in **Settings → Server & Devices**.
-- Supports the draggable `58×58 dp` Floating Push-to-Talk Overlay Bubble (with Cancel `×` button, location-aware reply popover, and `20–100%` idle opacity), Always-Listening continuous VAD with self-healing recovery, automatic external media/YouTube pause while speaking (`ExternalMediaDetector`), multi-device active-speaker gating, Play-Protect-clean folder-scoped SAF screenshots (`ACTION_OPEN_DOCUMENT_TREE`), universal **Share-to-Record** (`*/*` files and Chrome/Firefox URLs), and background `voxloop open <url>` across Android 15 / HyperOS.
+- Download a signed `voxloop-<version>-android.apk` from [GitHub Releases](https://github.com/milansimek/voxloop/releases) (or build from source with `cd android && ./gradlew :app:assembleRelease`), sideload it, and point it at your HTTPS server URL in **Settings → Server & Devices**.
+- Supports the draggable `58×58 dp` Floating Push-to-Talk Overlay Bubble (with Cancel `×` button, location-aware reply popover, and `20–100%` idle opacity), Always-Listening continuous VAD with self-healing recovery, automatic external media/YouTube pause while speaking (`ExternalMediaDetector`), multi-device active-speaker gating, Play-Protect-clean folder-scoped SAF screenshots (`ACTION_OPEN_DOCUMENT_TREE`), universal **Share-to-Record** (`*/*` files and Chrome/Firefox URLs), Keep Screen On, and background `voxloop open <url>` across Android 15 / HyperOS.
 
 **Android PWA (zero-install fallback):**
 1. Open your HTTPS server URL (e.g. `https://voice.example.ts.net`) in Chrome on Android.
 2. Tap **Install app** / **Add to Home Screen**.
 3. Open **Settings → Server & Devices** to enable **Web Push Notifications** and claim **Active Speaker** when wearing earbuds.
 
-### 5. Docker
+### 5. Android TV / Fire OS Companion App
+
+Turn any Android TV, Google TV, or Fire TV stick into a remote-controlled ambient dashboard and browser (`dev.voxloop.tv`, zero Google Play Services required):
+
+1. Download the signed `voxloop-tv-<version>-android.apk` from [GitHub Releases](https://github.com/milansimek/voxloop/releases) (or build from source with `cd android && ./gradlew :tv:assembleRelease`) and install it:
+   ```bash
+   adb install -r voxloop-tv-<version>-android.apk
+   ```
+2. Launch **VoxLoop TV** and pair in seconds by scanning the on-screen QR code from your phone over LAN.
+3. Control the TV from the **Web TV Remote** on your phone (60 FPS virtual pointer touchpad, one-handed scroll rail + 2-finger momentum scroll, and live **TV Picture** `ColorMatrix` controls) or from any terminal/agent with `voxloop tv`.
+
+### 6. Docker
 
 ```bash
 # 1. Download local ONNX speech models into a persistent volume
@@ -146,7 +159,7 @@ docker run -d --name voxloop --restart unless-stopped \
   ghcr.io/milansimek/voxloop:latest
 ```
 
-### 6. Install with your AI Coding Agent
+### 7. Install with your AI Coding Agent
 
 Copy and paste this prompt into Claude Code, Codex, Antigravity, OpenCode, or Hermes:
 
@@ -182,15 +195,17 @@ flowchart LR
   end
 
   subgraph Clients["Human Clients (Active Speaker Coordinated)"]
-    LIN["Linux (GNOME / KDE / Hyprland / XFCE)\nTauri v2 Tray App + Screenshots"]
+    LIN["Linux (GNOME / KDE / Hyprland / XFCE)\nTauri v2 Tray App + Window Control + Screenshots"]
     WIN["Windows 10/11 & macOS\nTauri v2 Tray App + Screenshots"]
-    AND["Android Companion App / PWA\nFloating Bubble + VAD + Share"]
+    AND["Android Companion App / PWA\nFloating Bubble + VAD + Share + TV Remote"]
+    TV["Android TV / Fire OS App\n24/7 Browser + 60 FPS Pointer + ColorMatrix"]
   end
 
   V <-->|HTTP + Long-Poll| API
-  API <-->|SSE + Audio + PTT + Files| LIN
+  API <-->|SSE + Audio + PTT + Files + Windows| LIN
   API <-->|SSE + Audio + PTT + Files| WIN
   API <-->|SSE + Audio + PTT + Files| AND
+  API <-->|SSE + TV Remote + Picture| TV
   PUSH -.->|Wake Notification| AND
 ```
 
@@ -198,11 +213,12 @@ flowchart LR
 |---|---|
 | `crates/core` | Shared protocol types, SSE `StreamEvent` schema, duration parser, voice presets |
 | `crates/server` | HTTP/SSE API, SQLite WAL store, Parakeet STT, Kokoro + cloud/OpenAI-compat TTS, smart router, 50 MiB sandboxed attachments, live device tracking, Web Push |
-| `crates/voxloop` | Static agent CLI (`ask`, `notify`, `listen`, `done`, `open`, `attachment`, `sessions`, `voices`, `whoami`, `config`) |
-| `crates/desktop` | Tauri v2 native tray app (`desktop-core` pure-Rust logic + `src-tauri` Linux/Windows/macOS shell, zoom-scaled windows, multi-DE screenshot capture) |
-| `android/` | Native Android Kotlin companion app (floating PTT bubble, continuous VAD, `ExternalMediaDetector`, SAF screenshots, Share-to-Record, background `open`, WebView settings bridge) |
-| `web/` | Svelte 5 + TypeScript + Vite PWA & desktop/mobile UI (5-category responsive Settings, attachment paste/drop/chips, live connected devices) |
-| `skill/SKILL.md` | Agent skill teaching spoken-style phrasing, background `voxloop listen`, attachment handling, and link/choice etiquette |
+| `crates/voxloop` | Static agent CLI (`ask`, `notify`, `listen`, `done`, `open`, `tv`, `window`, `attachment`, `sessions`, `voices`, `whoami`, `config`) |
+| `crates/desktop` | Tauri v2 native tray app (`desktop-core` pure-Rust logic + `src-tauri` Linux/Windows/macOS shell, zoom-scaled windows, KDE KWin/X11 window control, multi-DE screenshot capture) |
+| `android/` | Native Android Kotlin companion app (floating PTT bubble, continuous VAD, `ExternalMediaDetector`, SAF screenshots, Share-to-Record, Keep Screen On, background `open`, WebView settings bridge) |
+| `android/tv/` | Lightweight zero-Play-Services Android TV / Fire OS companion browser (`dev.voxloop.tv`) with 24/7 auto-launch service, QR-code LAN pairing, 60 FPS virtual pointer overlay, and 6-channel GPU `ColorMatrix` picture controls |
+| `web/` | Svelte 5 + TypeScript + Vite PWA & desktop/mobile UI (5-category responsive Settings, Web TV Remote, attachment paste/drop/chips, live connected devices) |
+| `skill/SKILL.md` | Agent skill teaching spoken-style phrasing, background `voxloop listen`, attachment handling, `tv` / `window` remote control, and link/choice etiquette |
 
 ---
 
@@ -235,6 +251,21 @@ voxloop listen --timeout 12h --json
 
 # Open a URL directly in the browser on the active or targeted device (including Android 15 / HyperOS)
 voxloop open https://example.com/pr/42 --device active
+
+# Control paired Android TV / Fire OS companion browsers
+voxloop tv devices
+voxloop tv open https://example.com/dashboard --label "Dashboard"
+voxloop tv scroll down --amount 0.8
+voxloop tv display soft
+voxloop tv display --contrast 1.1 --warmth 12 --black-level 8
+voxloop tv back                         # also: reload, home, forward, zoom, click, type
+
+# Control remote desktop windows & capture live screenshots (auto-downloads local PNG path)
+voxloop window list
+voxloop window focus firefox            # also: minimize, maximize, close, launch <app>
+voxloop window minimize-all
+voxloop window restore-all
+voxloop window screenshot               # current monitor (or: --active, --monitor, --full, or <window-query>)
 
 # Download a specific attachment by ID (prints its local file path)
 voxloop attachment att-01J... --out ./screenshot.png
@@ -314,7 +345,7 @@ cargo test --manifest-path crates/desktop/desktop-core/Cargo.toml
 # 3. Build native desktop tray bundle (see crates/desktop/README.md for OS deps)
 cd crates/desktop && cargo tauri build
 
-# 4. Build native Android companion APK
+# 4. Build native Android phone & TV companion APKs
 cd android && ./gradlew assembleRelease
 ```
 

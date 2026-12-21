@@ -143,6 +143,10 @@ voxloop tv back
 voxloop tv reload
 voxloop tv click "Continue"
 voxloop tv type "search query" --submit
+# Switch TV picture preset (standard, tv-range, soft, vivid, cycle) or adjust 6-channel ColorMatrix controls
+voxloop tv display soft
+voxloop tv display --contrast 1.1 --warmth 12 --black-level 8 --white-level 245
+
 voxloop tv home
 ```
 

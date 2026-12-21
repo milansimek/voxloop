@@ -48,10 +48,11 @@ class TvWebActionsTest {
         assertTrue(scrollDown.contains("0.750"))
 
         val scrollBy = TvWebActions.buildScrollByJs(0.1, -0.25)
-        assertTrue(scrollBy.contains("behavior: 'auto'"))
+        assertTrue(scrollBy.contains("behavior: 'instant'"))
         assertTrue(scrollBy.contains("0.1000"))
         assertTrue(scrollBy.contains("-0.2500"))
         assertFalse(scrollBy.contains("behavior: 'smooth'"))
+        assertFalse(scrollBy.contains("behavior: 'auto'"))
     }
 
     @Test

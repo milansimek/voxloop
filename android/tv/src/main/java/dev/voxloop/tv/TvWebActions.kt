@@ -88,10 +88,14 @@ object TvWebActions {
               if (!target) return 'no_target';
               var act = ${jsStringLiteral(normalizedAction)};
               var step = Math.round((target.clientHeight || window.innerHeight || 720) * $amountFormatted);
+              var now = Date.now();
+              var rapid = (window.__vlLastStepScrollAt && (now - window.__vlLastStepScrollAt) < 350);
+              window.__vlLastStepScrollAt = now;
+              var mode = rapid ? 'instant' : 'smooth';
               if (act === 'scroll_down') {
-                target.scrollBy({ top: step, behavior: 'smooth' });
+                target.scrollBy({ top: step, behavior: mode });
               } else if (act === 'scroll_up') {
-                target.scrollBy({ top: -step, behavior: 'smooth' });
+                target.scrollBy({ top: -step, behavior: mode });
               } else if (act === 'scroll_top') {
                 target.scrollTo({ top: 0, behavior: 'smooth' });
               } else if (act === 'scroll_bottom') {
@@ -144,7 +148,12 @@ object TvWebActions {
               if (!target) return 'no_target';
               var pxX = Math.round((target.clientWidth || window.innerWidth || 1280) * $dxFormatted);
               var pxY = Math.round((target.clientHeight || window.innerHeight || 720) * $dyFormatted);
-              target.scrollBy({ left: pxX, top: pxY, behavior: 'auto' });
+              try {
+                target.scrollBy({ left: pxX, top: pxY, behavior: 'instant' });
+              } catch (e) {
+                target.scrollLeft += pxX;
+                target.scrollTop += pxY;
+              }
               return 'ok';
             })();
         """.trimIndent()

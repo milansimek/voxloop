@@ -434,33 +434,35 @@ fn match_clause_or_opening(
 
     // Implicit opening-clause match ONLY (first 6 non-filler tokens before any content preposition).
     // Handles unpunctuated openings like "Main anti-gravity yeah please check..." while never
-    // scanning late body mentions like "dictionaries for Antagravity" or "in the web app".
+    // letting late body mentions (e.g. "...nice if agents can send..." matching "Agent Bus")
+    // outrank or falsely tie a session that matched the very first opening token ("VoxLoop ...").
     let opening_tokens = extract_opening_non_filler_tokens(stripped);
     if !opening_tokens.is_empty() {
         let scored = score_sessions(&opening_tokens, sessions, now, FuzzyMode::None);
-        if let Some(best) = scored.first() {
+        let opening_scored: Vec<ScoredCandidate> = scored
+            .iter()
+            .filter(|s| s.matched_first_token)
+            .cloned()
+            .collect();
+        if let Some(best) = opening_scored.first() {
             let strong_multi = best.matched_tokens >= 2
-                && best.matched_first_token
                 && best.lexical_score >= IMPLICIT_MULTI_TOKEN_MIN_LEXICAL;
             let strong_opening_single = best.matched_tokens == 1
-                && best.matched_first_token
                 && best.max_matched_token_len >= 5
                 && best.lexical_score >= IMPLICIT_SINGLE_TOKEN_MIN_LEXICAL;
-            let strong_opening_nickname = best.matched_nickname
-                && best.matched_first_token
-                && best.lexical_score >= 95;
+            let strong_opening_nickname = best.matched_nickname && best.lexical_score >= 95;
 
             if strong_multi || strong_opening_single || strong_opening_nickname {
                 let is_bare = is_bare_session_address(working_input, best);
                 if require_explicit_or_bare && !is_bare {
                     return None;
                 }
-                let candidates: Vec<DispatchCandidate> = scored
+                let candidates: Vec<DispatchCandidate> = opening_scored
                     .iter()
                     .take(MAX_CANDIDATES)
                     .map(|s| s.candidate.clone())
                     .collect();
-                if is_ambiguous_tie(&scored) {
+                if is_ambiguous_tie(&opening_scored) {
                     return Some(DispatchMatchResponse {
                         matched: None,
                         candidates,
@@ -2501,6 +2503,34 @@ mod tests {
             "agy-voxloop-c658"
         );
         assert!(explicit_redirect.explicit_address);
+    }
+
+    #[test]
+    fn opening_word_addressee_is_not_tied_or_outranked_by_later_body_word_match() {
+        let now = Utc::now();
+        let sessions = audit_sessions(now);
+        // Unpunctuated opening "VoxLoop ..." contains the word "agents" later in the sentence,
+        // which matches "Agent Bus Implementation" at token index > 0. Word 0 ("VoxLoop") must win
+        // cleanly as explicit_address=true rather than tying with "Agent Bus".
+        let transcript = "VoxLoop I just had an idea it would be nice if agents can send me images so if they can attach an image or a file like PDF";
+        let resp = match_dispatch_at_with_fallback(
+            transcript,
+            &sessions,
+            now,
+            None,
+            Some("agy-main-ws"),
+            Some(20),
+        );
+        assert_eq!(
+            resp.matched
+                .as_ref()
+                .expect("expected VoxLoop match")
+                .session
+                .peer,
+            "agy-voxloop-c658"
+        );
+        assert!(resp.explicit_address);
+        assert_eq!(resp.routed_by.as_deref(), Some("rules"));
     }
 
     #[test]

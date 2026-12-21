@@ -54,6 +54,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 import kotlin.math.min
 
@@ -130,7 +131,7 @@ class VoxLoopForegroundService : Service() {
     private val alertNotificationId = AtomicInteger(2000)
 
     private var wakeLock: PowerManager.WakeLock? = null
-    @Volatile private var activeEventSource: EventSource? = null
+    private val activeEventSource = AtomicReference<EventSource?>(null)
     private var reconnectJob: Job? = null
     private var watchdogJob: Job? = null
     private var stickyExpiryJob: Job? = null
@@ -502,7 +503,7 @@ class VoxLoopForegroundService : Service() {
                 mainHandler.post { floatingBubble?.onMessagePlaybackFinished(messageId = null) }
             }
         }
-        if (intent?.action == ACTION_RECONFIGURE || activeEventSource == null) {
+        if (intent?.action == ACTION_RECONFIGURE || activeEventSource.get() == null) {
             reconnectAttempt = 0
             connectEventStream()
         } else {
@@ -573,8 +574,12 @@ class VoxLoopForegroundService : Service() {
         if (::externalMediaDetector.isInitialized) {
             externalMediaDetector.stop()
         }
-        ttsPlayer.release()
-        apiClient.shutdown()
+        if (::ttsPlayer.isInitialized) {
+            ttsPlayer.release()
+        }
+        if (::apiClient.isInitialized) {
+            apiClient.shutdown()
+        }
         releaseWakeLock()
         lastKnownActiveSpeakerId = ""
         scope.cancel()
@@ -1701,6 +1706,7 @@ class VoxLoopForegroundService : Service() {
 
     private fun connectEventStream() {
         closeEventStream()
+        if (serviceDestroyed) return
         val serverUrl = prefs.serverUrl
         if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
 
@@ -1714,7 +1720,7 @@ class VoxLoopForegroundService : Service() {
             deviceId = deviceId,
             listener = object : EventSourceListener() {
                 override fun onOpen(eventSource: EventSource, response: Response) {
-                    if (activeEventSource !== eventSource) return
+                    if (activeEventSource.get() !== eventSource) return
                     lastStreamActivityAt.set(SystemClock.elapsedRealtime())
                     reconnectAttempt = 0
                     VoxLoopStateBus.update { it.copy(connected = true, error = null) }
@@ -1758,14 +1764,14 @@ class VoxLoopForegroundService : Service() {
                     type: String?,
                     data: String,
                 ) {
-                    if (activeEventSource !== eventSource) return
+                    if (activeEventSource.get() !== eventSource) return
                     lastStreamActivityAt.set(SystemClock.elapsedRealtime())
                     if (type == "ping" || data.isBlank() || data == "{}") return
                     handleStreamEventJson(data)
                 }
 
                 override fun onClosed(eventSource: EventSource) {
-                    if (activeEventSource !== eventSource) return
+                    if (activeEventSource.get() !== eventSource) return
                     scheduleReconnect("Stream closed")
                 }
 
@@ -1774,7 +1780,7 @@ class VoxLoopForegroundService : Service() {
                     t: Throwable?,
                     response: Response?,
                 ) {
-                    if (activeEventSource !== eventSource) return
+                    if (activeEventSource.get() !== eventSource) return
                     val msg = when {
                         response != null -> "SSE HTTP ${response.code}"
                         t != null -> t.message ?: "Connection lost"
@@ -1785,16 +1791,19 @@ class VoxLoopForegroundService : Service() {
                 }
             },
         )
-        activeEventSource = es
+        activeEventSource.set(es)
+        if (serviceDestroyed) {
+            closeEventStream()
+        }
     }
 
     private fun startWatchdog(expectedSource: EventSource) {
         watchdogJob?.cancel()
         watchdogJob = scope.launch {
-            while (isActive && activeEventSource === expectedSource) {
+            while (isActive && activeEventSource.get() === expectedSource) {
                 delay(15_000L)
                 val idleMs = SystemClock.elapsedRealtime() - lastStreamActivityAt.get()
-                if (idleMs > STREAM_WATCHDOG_TIMEOUT_MS && activeEventSource === expectedSource) {
+                if (idleMs > STREAM_WATCHDOG_TIMEOUT_MS && activeEventSource.get() === expectedSource) {
                     Log.w(TAG, "SSE watchdog timeout after ${idleMs}ms; reconnecting")
                     scheduleReconnect("Connection timed out")
                     break
@@ -1805,6 +1814,7 @@ class VoxLoopForegroundService : Service() {
 
     private fun scheduleReconnect(reason: String) {
         closeEventStream()
+        if (serviceDestroyed) return
         VoxLoopStateBus.update { it.copy(connected = false, error = reason) }
         maybeUpdateNotification(force = true)
 
@@ -1815,7 +1825,7 @@ class VoxLoopForegroundService : Service() {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(delayMs)
-            if (isActive && prefs.isConfigured()) {
+            if (isActive && !serviceDestroyed && prefs.isConfigured()) {
                 connectEventStream()
             }
         }
@@ -1826,9 +1836,8 @@ class VoxLoopForegroundService : Service() {
         watchdogJob = null
         reconnectJob?.cancel()
         reconnectJob = null
-        val prev = activeEventSource
-        activeEventSource = null
-        runCatching { prev?.cancel() }
+        val prev = activeEventSource.getAndSet(null)
+        VoxLoopApiClient.cancelEventSourceAsync(prev)
     }
 
     private fun handleStreamEventJson(rawJson: String) {

@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -15,8 +17,10 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class TvBackgroundService : Service() {
@@ -33,6 +37,9 @@ class TvBackgroundService : Service() {
     private lateinit var prefs: TvPrefs
     private lateinit var sseClient: TvSseClient
     private var activeConfig: ActiveConfig? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var networkReconnectJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -49,6 +56,7 @@ class TvBackgroundService : Service() {
                 handleIncomingSseEvent(event)
             },
         )
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -85,11 +93,53 @@ class TvBackgroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        unregisterNetworkCallback()
+        networkReconnectJob?.cancel()
+        networkReconnectJob = null
         activeConfig = null
-        sseClient.stop()
+        sseClient.shutdown()
         serviceScope.cancel()
         TvRuntimeBus.updateConnectionStatus(ConnectionState.IDLE, "Standby")
         super.onDestroy()
+    }
+
+    private fun registerNetworkCallback() {
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    serviceScope.launch {
+                        if (activeConfig == null) return@launch
+                        networkReconnectJob?.cancel()
+                        networkReconnectJob = launch {
+                            delay(NETWORK_RECOVERY_DELAY_MS)
+                            if (activeConfig != null) {
+                                sseClient.reconnectNowIfStale(force = false)
+                            }
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    serviceScope.launch {
+                        networkReconnectJob?.cancel()
+                        networkReconnectJob = null
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(callback)
+            connectivityManager = cm
+            networkCallback = callback
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            connectivityManager?.unregisterNetworkCallback(callback)
+        }
+        connectivityManager = null
     }
 
     private fun ensureSseRunning(forceRestart: Boolean) {
@@ -113,6 +163,8 @@ class TvBackgroundService : Service() {
     }
 
     private fun stopSseAndSelf() {
+        networkReconnectJob?.cancel()
+        networkReconnectJob = null
         activeConfig = null
         sseClient.stop()
         TvRuntimeBus.updateConnectionStatus(ConnectionState.IDLE, "Standby")
@@ -230,6 +282,7 @@ class TvBackgroundService : Service() {
         private const val CHANNEL_ID = "voxloop_tv_receiver"
         private const val CHANNEL_NAME = "VoxLoop TV Receiver"
         private const val NOTIFICATION_ID = 1001
+        private const val NETWORK_RECOVERY_DELAY_MS = 1_000L
 
         fun start(context: Context) {
             val appContext = context.applicationContext

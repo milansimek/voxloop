@@ -15,6 +15,8 @@ import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.SocketFactory
 
 data class DispatchMatchResult(
     val peer: String,
@@ -34,21 +36,30 @@ data class UploadedAttachment(
     val rawJson: String,
 )
 
-class VoxLoopApiClient {
+class VoxLoopApiClient internal constructor(
+    socketFactory: SocketFactory? = null,
+) {
+    constructor() : this(socketFactory = null)
+
+    private val shutdownInitiated = AtomicBoolean(false)
 
     private val apiClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .apply { if (socketFactory != null) socketFactory(socketFactory) }
         .build()
 
     private val sseClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // SSE streams stay open indefinitely
+        // Server emits SSE keepalives every 15s; 45s readTimeout ensures OkHttp drops
+        // half-open TCP sockets even when Android Doze pauses coroutine watchdogs.
+        .readTimeout(SSE_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .apply { if (socketFactory != null) socketFactory(socketFactory) }
         .build()
 
     private val diagnosticsClient: OkHttpClient = OkHttpClient.Builder()
@@ -56,6 +67,7 @@ class VoxLoopApiClient {
         .readTimeout(4, TimeUnit.SECONDS)
         .writeTimeout(4, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        .apply { if (socketFactory != null) socketFactory(socketFactory) }
         .build()
 
     fun openEventStream(
@@ -410,20 +422,52 @@ class VoxLoopApiClient {
     }
 
     fun shutdown() {
-        apiClient.dispatcher.executorService.shutdown()
-        apiClient.connectionPool.evictAll()
-        sseClient.dispatcher.executorService.shutdown()
-        sseClient.connectionPool.evictAll()
-        diagnosticsClient.dispatcher.executorService.shutdown()
-        diagnosticsClient.connectionPool.evictAll()
+        if (!shutdownInitiated.compareAndSet(false, true)) return
+        // Conscrypt TLS socket close() writes close_notify synchronously, which triggers
+        // NetworkOnMainThreadException if invoked from Service/Activity.onDestroy().
+        runNetworkTeardownAsync("voxloop-api-shutdown") {
+            teardownClient(apiClient)
+            teardownClient(sseClient)
+            teardownClient(diagnosticsClient)
+        }
+    }
+
+    private fun teardownClient(client: OkHttpClient) {
+        runCatching { client.dispatcher.cancelAll() }
+        runCatching { client.connectionPool.evictAll() }
+        runCatching { client.dispatcher.executorService.shutdown() }
     }
 
     companion object {
         const val API_PREFIX = "/api/v1/voice"
+        private const val SSE_READ_TIMEOUT_SECONDS = 45L
         private const val PLATFORM_ANDROID = "android"
         private val MEDIA_JSON = "application/json; charset=utf-8".toMediaType()
         private val MEDIA_WAV = "audio/wav".toMediaType()
         private val MEDIA_OCTET_STREAM = "application/octet-stream".toMediaType()
+
+        /**
+         * Dispatches socket/OkHttp teardown onto a dedicated daemon thread so it never runs
+         * synchronously on the Android main thread and cannot be aborted by coroutine scope cancellation.
+         */
+        internal fun runNetworkTeardownAsync(threadName: String, block: () -> Unit): Thread {
+            return Thread(
+                {
+                    runCatching(block)
+                },
+                threadName,
+            ).apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        internal fun cancelEventSourceAsync(eventSource: EventSource?): Thread? {
+            if (eventSource == null) return null
+            return runNetworkTeardownAsync("voxloop-sse-close") {
+                eventSource.cancel()
+            }
+        }
 
         internal fun parseDispatchMatchResponse(
             raw: String,

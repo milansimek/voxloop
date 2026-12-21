@@ -14,7 +14,7 @@ enum class VadSensitivity(
     val noiseMultiplier: Float,
 ) {
     LOW("low", "Low", 0.016f, 3.8f),
-    MEDIUM("medium", "Medium", 0.008f, 3.0f),
+    MEDIUM("medium", "Medium", 0.007f, 3.0f),
     HIGH("high", "High", 0.0045f, 2.3f);
 
     companion object {

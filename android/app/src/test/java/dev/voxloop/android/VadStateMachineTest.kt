@@ -26,7 +26,7 @@ class VadStateMachineTest {
         var now = 1_000L
 
         // Feed steady sub-threshold ambient noise (RMS ~0.013 < LOW minRms 0.016)
-        // so the adaptive noise floor climbs above its initial 0.003 baseline,
+        // so the adaptive noise floor climbs above its initial baseline,
         // raising onsetThreshold well above 0.028 (noiseFloor * 3.8 -> ~0.048).
         val ambientNoise = toneFrame(0.018)
         repeat(150) {
@@ -279,5 +279,146 @@ class VadStateMachineTest {
         controlThread.join(5_000L)
 
         assertNull("Concurrent VadStateMachine access threw: ${failure.get()}", failure.get())
+    }
+
+    @Test
+    fun learnedNoiseFloorIsPreservedAcrossEmittedUtterancesAndEchoGate() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Adapt down to a quiet room floor (~0.0008 RMS).
+        repeat(50) {
+            val res = vad.processFrame(silenceFrame(), now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val learnedFloor = vad.currentNoiseFloorRms
+        assertTrue("Expected quiet room floor < 0.001, got $learnedFloor", learnedFloor < 0.001f)
+
+        // Speak a complete utterance and let trailing silence emit it.
+        val speech = toneFrame(0.020)
+        repeat(20) {
+            vad.processFrame(speech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected VAD to enter SPEAKING", vad.isSpeaking())
+
+        var emitted: ShortArray? = null
+        repeat(35) {
+            val res = vad.processFrame(silenceFrame(), now)
+            if (res.completedUtterancePcm != null) emitted = res.completedUtterancePcm
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertNotNull("Expected utterance to emit after trailing silence", emitted)
+        assertEquals(
+            "Learned noise floor must be preserved after emitting an utterance",
+            learnedFloor,
+            vad.currentNoiseFloorRms,
+            0.0001f,
+        )
+        assertEquals(
+            "Onset threshold must stay anchored to MEDIUM minRms after utterance emission",
+            VadSensitivity.MEDIUM.minRms,
+            vad.currentOnsetThreshold,
+            0.0001f,
+        )
+
+        // Start a second utterance, then engage TTS echo gate mid-speech (flushing & clearing state).
+        repeat(20) {
+            vad.processFrame(speech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue(vad.isSpeaking())
+        vad.setTtsPlaying(true, now)
+        val gatedFlush = vad.processFrame(silenceFrame(), now)
+        assertEquals(VadPhase.ECHO_GATED, gatedFlush.phase)
+        assertNotNull(gatedFlush.completedUtterancePcm)
+        assertEquals(
+            "Learned noise floor must be preserved across echo-gate flush",
+            learnedFloor,
+            vad.currentNoiseFloorRms,
+            0.0001f,
+        )
+
+        // End TTS and verify echo-gate clearing without speaking also preserves the noise floor.
+        now += VadStateMachine.FRAME_DURATION_MS
+        vad.setTtsPlaying(false, now)
+        now += VadStateMachine.TTS_ECHO_COOLDOWN_MS + VadStateMachine.FRAME_DURATION_MS
+        // Put one frame into pre-roll, then re-engage echo gate to trigger the non-speaking reset path.
+        vad.processFrame(silenceFrame(), now)
+        now += VadStateMachine.FRAME_DURATION_MS
+        vad.setTtsPlaying(true, now)
+        val gatedIdle = vad.processFrame(silenceFrame(), now)
+        assertEquals(VadPhase.ECHO_GATED, gatedIdle.phase)
+        assertEquals(
+            "Learned noise floor must be preserved across idle echo-gate clear",
+            learnedFloor,
+            vad.currentNoiseFloorRms,
+            0.0001f,
+        )
+
+        // Explicit reset() still restores the initial baseline.
+        vad.reset()
+        assertTrue(
+            "Expected explicit reset() to restore initial noise floor baseline above learned quiet floor",
+            vad.currentNoiseFloorRms > 0.0015f,
+        )
+    }
+
+    @Test
+    fun onsetToleratesSingleBriefConsonantDipWhileStillRejectingClicks() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Settle onto a quiet room baseline.
+        repeat(40) {
+            assertEquals(VadPhase.LISTENING, vad.processFrame(silenceFrame(), now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Soft speech (~0.0078 RMS >= MEDIUM 0.007) and a brief consonant dip (~0.0035 RMS < 0.007).
+        val softSpeech = toneFrame(0.011)
+        val briefDip = toneFrame(0.005)
+
+        // 1-frame and 2-frame transient clicks/taps must stay LISTENING.
+        for (clickFrames in listOf(1, 2)) {
+            repeat(clickFrames) {
+                val res = vad.processFrame(softSpeech, now)
+                assertEquals(VadPhase.LISTENING, res.phase)
+                now += VadStateMachine.FRAME_DURATION_MS
+            }
+            repeat(4) {
+                val res = vad.processFrame(silenceFrame(), now)
+                assertEquals(VadPhase.LISTENING, res.phase)
+                now += VadStateMachine.FRAME_DURATION_MS
+            }
+            assertFalse("Expected $clickFrames-frame click to stay LISTENING", vad.isSpeaking())
+        }
+
+        // Two dips before reaching ONSET_CONFIRM_FRAMES must still abort onset.
+        val twoDipSequence = listOf(softSpeech, softSpeech, briefDip, softSpeech, briefDip, softSpeech, softSpeech)
+        for (frame in twoDipSequence) {
+            val res = vad.processFrame(frame, now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertFalse("Expected two dips before onset confirmation to abort onset", vad.isSpeaking())
+        repeat(3) {
+            assertEquals(VadPhase.LISTENING, vad.processFrame(silenceFrame(), now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Single brief dip mid-onset (active, active, dip, active, active, active) must confirm SPEAKING on frame 6.
+        val singleDipOnset = listOf(softSpeech, softSpeech, briefDip, softSpeech, softSpeech, softSpeech)
+        var confirmedOnIdx = -1
+        singleDipOnset.forEachIndexed { idx, frame ->
+            val res = vad.processFrame(frame, now)
+            if (res.phase == VadPhase.SPEAKING && confirmedOnIdx == -1) {
+                confirmedOnIdx = idx
+            }
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertEquals("Expected SPEAKING confirmation on 6th frame (5 active + 1 dip)", 5, confirmedOnIdx)
+        assertTrue("Expected VAD to be in SPEAKING phase after single-dip onset", vad.isSpeaking())
     }
 }

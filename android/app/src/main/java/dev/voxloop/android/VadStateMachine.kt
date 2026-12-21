@@ -34,7 +34,7 @@ class VadStateMachine(
 ) {
     private val stateLock = Any()
     private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAME_COUNT + 2)
-    private val onsetFrames = ArrayList<ShortArray>(ONSET_CONFIRM_FRAMES + 2)
+    private val onsetFrames = ArrayList<ShortArray>(ONSET_CONFIRM_FRAMES + MAX_ONSET_DIP_FRAMES + 2)
     private val utteranceFrames = ArrayList<ShortArray>(256)
 
     @Volatile private var noiseFloorRms = INITIAL_NOISE_FLOOR
@@ -42,7 +42,8 @@ class VadStateMachine(
     @Volatile private var lastFrameRms = 0f
     @Volatile private var lastPhase = VadPhase.IDLE
     @Volatile private var speaking = false
-    private var onsetConsecutiveActive = 0
+    private var onsetActiveFrames = 0
+    private var onsetDipFrames = 0
     private var trailingSilenceMs = 0L
     private var utteranceDurationMs = 0L
     private var speechDurationMs = 0L
@@ -88,21 +89,24 @@ class VadStateMachine(
 
     fun reset() {
         synchronized(stateLock) {
-            resetLocked()
+            resetLocked(resetNoiseFloor = true)
         }
     }
 
-    private fun resetLocked() {
+    private fun resetLocked(resetNoiseFloor: Boolean = true) {
         preRollFrames.clear()
         onsetFrames.clear()
         utteranceFrames.clear()
-        noiseFloorRms = INITIAL_NOISE_FLOOR
+        if (resetNoiseFloor) {
+            noiseFloorRms = INITIAL_NOISE_FLOOR
+        }
         val sens = sensitivity
-        lastOnsetThreshold = max(sens.minRms, INITIAL_NOISE_FLOOR * sens.noiseMultiplier)
+        lastOnsetThreshold = max(sens.minRms, noiseFloorRms * sens.noiseMultiplier)
         lastFrameRms = 0f
         lastPhase = VadPhase.IDLE
         speaking = false
-        onsetConsecutiveActive = 0
+        onsetActiveFrames = 0
+        onsetDipFrames = 0
         trailingSilenceMs = 0L
         utteranceDurationMs = 0L
         speechDurationMs = 0L
@@ -127,7 +131,7 @@ class VadStateMachine(
         } else {
             null
         }
-        resetLocked()
+        resetLocked(resetNoiseFloor = false)
         return completed
     }
 
@@ -135,7 +139,7 @@ class VadStateMachine(
         if (isEchoGatedLocked(nowMs)) {
             val flushed = if (speaking) flushPendingUtteranceLocked() else null
             if (flushed == null && (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty())) {
-                resetLocked()
+                resetLocked(resetNoiseFloor = false)
             }
             lastFrameRms = 0f
             lastPhase = VadPhase.ECHO_GATED
@@ -158,14 +162,14 @@ class VadStateMachine(
         if (!speaking) {
             val isSpeechEnergy = rms >= onsetThreshold
             if (isSpeechEnergy) {
-                onsetConsecutiveActive += 1
+                onsetActiveFrames += 1
                 onsetFrames.add(frameCopy)
 
-                if (onsetConsecutiveActive >= ONSET_CONFIRM_FRAMES) {
+                if (onsetActiveFrames >= ONSET_CONFIRM_FRAMES) {
                     // Speech confirmed: stitch pre-roll + onset frames into active utterance.
                     speaking = true
                     trailingSilenceMs = 0L
-                    speechDurationMs = onsetFrames.size * FRAME_DURATION_MS
+                    speechDurationMs = onsetActiveFrames * FRAME_DURATION_MS
                     utteranceFrames.clear()
                     for (pre in preRollFrames) {
                         utteranceFrames.add(pre)
@@ -173,11 +177,16 @@ class VadStateMachine(
                     preRollFrames.clear()
                     utteranceFrames.addAll(onsetFrames)
                     onsetFrames.clear()
-                    onsetConsecutiveActive = 0
+                    onsetActiveFrames = 0
+                    onsetDipFrames = 0
                     utteranceDurationMs = utteranceFrames.size * FRAME_DURATION_MS
                     lastPhase = VadPhase.SPEAKING
                     return@synchronized VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
                 }
+            } else if (onsetActiveFrames > 0 && onsetDipFrames < MAX_ONSET_DIP_FRAMES) {
+                // Tolerate a single brief 20 ms consonant dip during onset confirmation.
+                onsetDipFrames += 1
+                onsetFrames.add(frameCopy)
             } else {
                 // Brief click/tap failed onset confirmation — fold frames into pre-roll & update noise floor.
                 if (onsetFrames.isNotEmpty()) {
@@ -185,7 +194,8 @@ class VadStateMachine(
                         pushPreRollLocked(stale)
                     }
                     onsetFrames.clear()
-                    onsetConsecutiveActive = 0
+                    onsetActiveFrames = 0
+                    onsetDipFrames = 0
                 }
                 pushPreRollLocked(frameCopy)
                 updateNoiseFloorLocked(rms)
@@ -210,7 +220,7 @@ class VadStateMachine(
 
         if (hitSilenceEnd || hitMaxDuration) {
             val completed = finalizeUtteranceLocked(trimTrailingSilence = hitSilenceEnd)
-            resetLocked()
+            resetLocked(resetNoiseFloor = false)
             lastPhase = VadPhase.LISTENING
             return@synchronized VadFrameResult(
                 phase = VadPhase.LISTENING,
@@ -273,8 +283,9 @@ class VadStateMachine(
         const val TTS_ECHO_COOLDOWN_MS = 450L
 
         private const val TAIL_KEEP_MS = 240L
+        private const val MAX_ONSET_DIP_FRAMES = 1
         private const val SUSTAIN_HYSTERESIS_RATIO = 0.72f
-        private const val INITIAL_NOISE_FLOOR = 0.003f
+        private const val INITIAL_NOISE_FLOOR = 0.002f
         private const val MIN_NOISE_FLOOR = 0.0008f
         private const val MAX_NOISE_FLOOR = 0.060f
         private const val NOISE_ALPHA_UP = 0.03f

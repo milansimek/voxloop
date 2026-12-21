@@ -4114,6 +4114,7 @@ async fn window_action_route(
             timed_out: false,
             message,
             windows: None,
+            attachment_id: None,
         }));
     };
 
@@ -4128,6 +4129,10 @@ async fn window_action_route(
             timed_out: false,
             message: result.message,
             windows: result.windows,
+            attachment_id: result
+                .attachment_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
         })),
         Ok(Err(_)) | Err(_) => Ok(Json(WindowActionResponse {
             ok: false,
@@ -4138,6 +4143,7 @@ async fn window_action_route(
             timed_out: true,
             message: "Desktop did not respond in time".to_string(),
             windows: None,
+            attachment_id: None,
         })),
     }
 }

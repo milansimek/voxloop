@@ -85,6 +85,7 @@ pub enum WindowActionKind {
     Close,
     List,
     Launch,
+    Screenshot,
 }
 
 impl WindowActionKind {
@@ -98,6 +99,7 @@ impl WindowActionKind {
             Self::Close => "close",
             Self::List => "list",
             Self::Launch => "launch",
+            Self::Screenshot => "screenshot",
         }
     }
 
@@ -128,10 +130,41 @@ impl FromStr for WindowActionKind {
             "close" => Ok(Self::Close),
             "list" => Ok(Self::List),
             "launch" => Ok(Self::Launch),
+            "screenshot" => Ok(Self::Screenshot),
             other => Err(format!(
-                "unsupported window action '{other}' (expected minimize_all, restore_all, focus, minimize, maximize, close, list, or launch)"
+                "unsupported window action '{other}' (expected minimize_all, restore_all, focus, minimize, maximize, close, list, launch, or screenshot)"
             )),
         }
+    }
+}
+
+/// Target classification for a remote `WindowAction::Screenshot` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowScreenshotTarget {
+    /// Capture the current monitor (`None`, empty, `"monitor"`, or `"screen"`).
+    CurrentMonitor,
+    /// Capture all monitors / full desktop (`"full"`, `"all"`, or `"desktop"`).
+    FullDesktop,
+    /// Capture the currently active window (`"active"` or `"current"`).
+    ActiveWindow,
+    /// Focus the matching window first, wait briefly for the compositor to paint it,
+    /// then capture the active window.
+    Window { query: String },
+}
+
+/// Classify an optional `"screenshot"` action query into a `WindowScreenshotTarget`.
+pub fn classify_screenshot_target(query: Option<&str>) -> WindowScreenshotTarget {
+    let trimmed = query.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return WindowScreenshotTarget::CurrentMonitor;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "monitor" | "screen" => WindowScreenshotTarget::CurrentMonitor,
+        "full" | "all" | "desktop" => WindowScreenshotTarget::FullDesktop,
+        "active" | "current" => WindowScreenshotTarget::ActiveWindow,
+        _ => WindowScreenshotTarget::Window {
+            query: trimmed.to_string(),
+        },
     }
 }
 
@@ -146,6 +179,7 @@ pub enum WindowAction {
     Close { query: String },
     List,
     Launch { app: String },
+    Screenshot { target: WindowScreenshotTarget },
 }
 
 /// SSE event payload delivered for `event: window_action` on `GET /api/v1/voice/stream`.
@@ -202,6 +236,9 @@ impl WindowActionEvent {
                 let sanitized = sanitize_launch_query(&raw_app)?;
                 Ok(WindowAction::Launch { app: sanitized })
             }
+            WindowActionKind::Screenshot => Ok(WindowAction::Screenshot {
+                target: classify_screenshot_target(query),
+            }),
         }
     }
 }
@@ -236,6 +273,14 @@ pub struct WindowActionResult {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_filename: Option<String>,
 }
 
 impl WindowActionResult {
@@ -245,6 +290,10 @@ impl WindowActionResult {
             ok: true,
             message: message.into(),
             windows: None,
+            attachment_id: None,
+            screenshot_base64: None,
+            screenshot_mime: None,
+            screenshot_filename: None,
         }
     }
 
@@ -258,6 +307,29 @@ impl WindowActionResult {
             ok: true,
             message: message.into(),
             windows: Some(windows),
+            attachment_id: None,
+            screenshot_base64: None,
+            screenshot_mime: None,
+            screenshot_filename: None,
+        }
+    }
+
+    pub fn ok_with_screenshot(
+        id: impl Into<String>,
+        message: impl Into<String>,
+        screenshot_base64: impl Into<String>,
+        screenshot_mime: impl Into<String>,
+        screenshot_filename: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            ok: true,
+            message: message.into(),
+            windows: None,
+            attachment_id: None,
+            screenshot_base64: Some(screenshot_base64.into()),
+            screenshot_mime: Some(screenshot_mime.into()),
+            screenshot_filename: Some(screenshot_filename.into()),
         }
     }
 
@@ -267,6 +339,10 @@ impl WindowActionResult {
             ok: false,
             message: message.into(),
             windows: None,
+            attachment_id: None,
+            screenshot_base64: None,
+            screenshot_mime: None,
+            screenshot_filename: None,
         }
     }
 }
@@ -1162,6 +1238,32 @@ mod tests {
                     app: "firefox".to_string(),
                 },
             ),
+            (
+                r#"{"id":"wact-8b","action":"screenshot","target_device":"linux-desk","created_at":"2026-01-01T00:00:00Z"}"#,
+                WindowAction::Screenshot {
+                    target: WindowScreenshotTarget::CurrentMonitor,
+                },
+            ),
+            (
+                r#"{"id":"wact-8c","action":"screenshot","target_device":"linux-desk","query":"full","created_at":"2026-01-01T00:00:00Z"}"#,
+                WindowAction::Screenshot {
+                    target: WindowScreenshotTarget::FullDesktop,
+                },
+            ),
+            (
+                r#"{"id":"wact-8d","action":"screenshot","target_device":"linux-desk","query":"active","created_at":"2026-01-01T00:00:00Z"}"#,
+                WindowAction::Screenshot {
+                    target: WindowScreenshotTarget::ActiveWindow,
+                },
+            ),
+            (
+                r#"{"id":"wact-8e","action":"screenshot","target_device":"linux-desk","query":"firefox","created_at":"2026-01-01T00:00:00Z"}"#,
+                WindowAction::Screenshot {
+                    target: WindowScreenshotTarget::Window {
+                        query: "firefox".to_string(),
+                    },
+                },
+            ),
         ];
 
         for (raw, expected) in cases {
@@ -1177,22 +1279,86 @@ mod tests {
         .unwrap();
         assert!(missing_query.into_action().is_err());
 
-        // Control characters in query fail validation.
+        // Control characters in query fail validation (including screenshot).
         let ctrl_query = parse_window_action_event(
             r#"{"id":"wact-10","action":"focus","target_device":"linux-desk","query":"fire\nfox","created_at":"2026-01-01T00:00:00Z"}"#,
         )
         .unwrap();
         assert!(ctrl_query.into_action().is_err());
+
+        let ctrl_shot = parse_window_action_event(
+            r#"{"id":"wact-11","action":"screenshot","target_device":"linux-desk","query":"fire\u0000fox","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(ctrl_shot.into_action().is_err());
     }
 
     #[test]
-    fn result_payload_serializes_with_optional_windows() {
+    fn classifies_screenshot_targets_for_monitor_full_active_and_window_queries() {
+        assert_eq!(
+            WindowActionKind::from_str("screenshot").unwrap(),
+            WindowActionKind::Screenshot
+        );
+        assert_eq!(WindowActionKind::Screenshot.as_str(), "screenshot");
+        assert!(!WindowActionKind::Screenshot.requires_query());
+
+        for q in [None, Some(""), Some("   "), Some("monitor"), Some("SCREEN"), Some("  monitor  ")] {
+            assert_eq!(
+                classify_screenshot_target(q),
+                WindowScreenshotTarget::CurrentMonitor,
+                "expected CurrentMonitor for {q:?}"
+            );
+        }
+
+        for q in [Some("full"), Some("ALL"), Some("desktop"), Some(" Full ")] {
+            assert_eq!(
+                classify_screenshot_target(q),
+                WindowScreenshotTarget::FullDesktop,
+                "expected FullDesktop for {q:?}"
+            );
+        }
+
+        for q in [Some("active"), Some("CURRENT"), Some(" Active ")] {
+            assert_eq!(
+                classify_screenshot_target(q),
+                WindowScreenshotTarget::ActiveWindow,
+                "expected ActiveWindow for {q:?}"
+            );
+        }
+
+        assert_eq!(
+            classify_screenshot_target(Some("  firefox  ")),
+            WindowScreenshotTarget::Window {
+                query: "firefox".to_string()
+            }
+        );
+        assert_eq!(
+            classify_screenshot_target(Some("Project Roadmap")),
+            WindowScreenshotTarget::Window {
+                query: "Project Roadmap".to_string()
+            }
+        );
+        assert_eq!(
+            classify_screenshot_target(Some("ghostty")),
+            WindowScreenshotTarget::Window {
+                query: "ghostty".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn result_payload_serializes_with_optional_windows_and_screenshot_fields() {
         let simple = WindowActionResult::ok("wact-1", "Minimized 3 window(s)");
         let json = serde_json::to_string(&simple).unwrap();
         assert_eq!(
             json,
             r#"{"id":"wact-1","ok":true,"message":"Minimized 3 window(s)"}"#
         );
+        assert!(!json.contains("windows"));
+        assert!(!json.contains("attachment_id"));
+        assert!(!json.contains("screenshot_base64"));
+        assert!(!json.contains("screenshot_mime"));
+        assert!(!json.contains("screenshot_filename"));
 
         let listed = WindowActionResult::ok_with_windows(
             "wact-2",
@@ -1209,6 +1375,29 @@ mod tests {
         let back: WindowActionResult =
             serde_json::from_str(&serde_json::to_string(&listed).unwrap()).unwrap();
         assert_eq!(back, listed);
+
+        let shot = WindowActionResult::ok_with_screenshot(
+            "wact-3",
+            "Captured screenshot (active window, 1280x720)",
+            "iVBORw0KGgo=",
+            "image/png",
+            "screenshot.png",
+        );
+        let shot_json = serde_json::to_string(&shot).unwrap();
+        assert_eq!(
+            shot_json,
+            r#"{"id":"wact-3","ok":true,"message":"Captured screenshot (active window, 1280x720)","screenshot_base64":"iVBORw0KGgo=","screenshot_mime":"image/png","screenshot_filename":"screenshot.png"}"#
+        );
+        let shot_back: WindowActionResult = serde_json::from_str(&shot_json).unwrap();
+        assert_eq!(shot_back, shot);
+
+        let mut uploaded = WindowActionResult::ok("wact-4", "Captured screenshot (current monitor)");
+        uploaded.attachment_id = Some("att-123".to_string());
+        let uploaded_json = serde_json::to_string(&uploaded).unwrap();
+        assert_eq!(
+            uploaded_json,
+            r#"{"id":"wact-4","ok":true,"message":"Captured screenshot (current monitor)","attachment_id":"att-123"}"#
+        );
     }
 
     #[test]

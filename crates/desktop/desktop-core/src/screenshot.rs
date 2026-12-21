@@ -20,6 +20,7 @@ const MAX_CAPTURE_DIMENSION: u32 = 32_768;
 pub enum ScreenshotMode {
     ActiveWindow,
     CurrentMonitor,
+    FullDesktop,
     Region,
     Clipboard,
 }
@@ -29,6 +30,7 @@ impl ScreenshotMode {
         match self {
             Self::ActiveWindow => "active_window",
             Self::CurrentMonitor => "current_monitor",
+            Self::FullDesktop => "full_desktop",
             Self::Region => "region",
             Self::Clipboard => "clipboard",
         }
@@ -48,10 +50,11 @@ impl FromStr for ScreenshotMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "active_window" => Ok(Self::ActiveWindow),
             "current_monitor" => Ok(Self::CurrentMonitor),
+            "full_desktop" => Ok(Self::FullDesktop),
             "region" => Ok(Self::Region),
             "clipboard" => Ok(Self::Clipboard),
             other => Err(format!(
-                "invalid screenshot mode '{other}' (expected active_window, current_monitor, region, or clipboard)"
+                "invalid screenshot mode '{other}' (expected active_window, current_monitor, full_desktop, region, or clipboard)"
             )),
         }
     }
@@ -603,6 +606,7 @@ fn spectacle_flag_sequence(mode: ScreenshotMode) -> &'static [&'static str] {
     match mode {
         ScreenshotMode::ActiveWindow => &["-a", "-m", "-f"],
         ScreenshotMode::CurrentMonitor => &["-m", "-f"],
+        ScreenshotMode::FullDesktop => &["-f"],
         ScreenshotMode::Region => &["-r"],
         ScreenshotMode::Clipboard => &[],
     }
@@ -1061,7 +1065,9 @@ mod platform {
         let run = match mode {
             ScreenshotMode::ActiveWindow => run_command("gnome-screenshot", &["-w", "-f", path_str]),
             ScreenshotMode::Region => run_command("gnome-screenshot", &["-a", "-f", path_str]),
-            ScreenshotMode::CurrentMonitor => run_command("gnome-screenshot", &["-f", path_str]),
+            ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
+                run_command("gnome-screenshot", &["-f", path_str])
+            }
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
         };
 
@@ -1116,7 +1122,7 @@ mod platform {
                 ]);
                 run_command("gdbus", &args)
             }
-            ScreenshotMode::CurrentMonitor => {
+            ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
                 let mut args = base_args.to_vec();
                 args.extend_from_slice(&[
                     "org.gnome.Shell.Screenshot.Screenshot",
@@ -1173,7 +1179,9 @@ mod platform {
     fn capture_with_xdg_portal(mode: ScreenshotMode) -> ToolAttempt {
         let interactive = match mode {
             ScreenshotMode::Region => "1",
-            ScreenshotMode::ActiveWindow | ScreenshotMode::CurrentMonitor => "0",
+            ScreenshotMode::ActiveWindow
+            | ScreenshotMode::CurrentMonitor
+            | ScreenshotMode::FullDesktop => "0",
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
         };
 
@@ -1306,6 +1314,7 @@ else:
                 Some(output_name) => run_command("grim", &["-o", &output_name, path_str]),
                 None => run_command("grim", &[path_str]),
             },
+            ScreenshotMode::FullDesktop => run_command("grim", &[path_str]),
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
         };
 
@@ -1320,7 +1329,7 @@ else:
         let flag = match mode {
             ScreenshotMode::ActiveWindow => "-w",
             ScreenshotMode::Region => "-r",
-            ScreenshotMode::CurrentMonitor => "-f",
+            ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => "-f",
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
         };
         let tmp = TempPngFile::new();
@@ -1351,7 +1360,9 @@ else:
                     &["-window", target.as_deref().unwrap_or("root"), path_str],
                 )
             }
-            ScreenshotMode::CurrentMonitor => run_command("import", &["-window", "root", path_str]),
+            ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
+                run_command("import", &["-window", "root", path_str])
+            }
             ScreenshotMode::Region => run_command("import", &[path_str]),
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
         };
@@ -1371,7 +1382,9 @@ else:
 
         let run = match mode {
             ScreenshotMode::ActiveWindow => run_command("scrot", &["-u", path_str]),
-            ScreenshotMode::CurrentMonitor => run_command("scrot", &[path_str]),
+            ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
+                run_command("scrot", &[path_str])
+            }
             ScreenshotMode::Region => run_command("scrot", &["-s", path_str]),
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
         };
@@ -1470,6 +1483,7 @@ else:
         match mode {
             ScreenshotMode::ActiveWindow
             | ScreenshotMode::CurrentMonitor
+            | ScreenshotMode::FullDesktop
             | ScreenshotMode::Region => capture_screen_mode(mode),
             ScreenshotMode::Clipboard => capture_clipboard(),
         }
@@ -1499,6 +1513,10 @@ mod platform {
     const CF_DIB: u32 = 8;
     const CF_DIBV5: u32 = 17;
     const SW_SHOWNORMAL: i32 = 1;
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -1571,6 +1589,7 @@ mod platform {
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
         fn GetClipboardSequenceNumber() -> u32;
+        fn GetSystemMetrics(n_index: i32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -1919,6 +1938,22 @@ mod platform {
         build_captured_screenshot(png_bytes, ScreenshotMode::CurrentMonitor)
     }
 
+    fn capture_full_desktop() -> Result<CapturedScreenshot, String> {
+        let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        let rect = Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+        let (rgba, w, h) = bitblt_screen_rect(rect)?;
+        let png_bytes = encode_rgba_to_png(&rgba, w, h)?;
+        build_captured_screenshot(png_bytes, ScreenshotMode::FullDesktop)
+    }
+
     fn read_clipboard_format_bytes(format: u32) -> Option<Vec<u8>> {
         if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
             return None;
@@ -2025,6 +2060,7 @@ mod platform {
         match mode {
             ScreenshotMode::ActiveWindow => capture_active_window(),
             ScreenshotMode::CurrentMonitor => capture_current_monitor(),
+            ScreenshotMode::FullDesktop => capture_full_desktop(),
             ScreenshotMode::Region => capture_region(),
             ScreenshotMode::Clipboard => capture_clipboard(),
         }
@@ -2117,6 +2153,24 @@ mod platform {
         build_captured_screenshot(bytes, ScreenshotMode::CurrentMonitor)
     }
 
+    fn capture_full_desktop() -> Result<CapturedScreenshot, String> {
+        let tmp = TempPngFile::new();
+        let path_str = tmp
+            .path()
+            .to_str()
+            .ok_or_else(|| "temporary screenshot path is not valid UTF-8".to_string())?;
+
+        let out = run_screencapture(&["-x", path_str])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("screencapture failed: {stderr}"));
+        }
+        let bytes = tmp
+            .read_non_empty()
+            .ok_or_else(|| "screencapture exited without producing a screenshot".to_string())?;
+        build_captured_screenshot(bytes, ScreenshotMode::FullDesktop)
+    }
+
     fn capture_region() -> Result<CapturedScreenshot, String> {
         let tmp = TempPngFile::new();
         let path_str = tmp
@@ -2174,6 +2228,7 @@ mod platform {
         match mode {
             ScreenshotMode::ActiveWindow => capture_active_window(),
             ScreenshotMode::CurrentMonitor => capture_current_monitor(),
+            ScreenshotMode::FullDesktop => capture_full_desktop(),
             ScreenshotMode::Region => capture_region(),
             ScreenshotMode::Clipboard => capture_clipboard(),
         }
@@ -2199,6 +2254,7 @@ mod tests {
             ("active_window", ScreenshotMode::ActiveWindow),
             ("  ACTIVE_WINDOW  ", ScreenshotMode::ActiveWindow),
             ("current_monitor", ScreenshotMode::CurrentMonitor),
+            ("full_desktop", ScreenshotMode::FullDesktop),
             ("region", ScreenshotMode::Region),
             ("clipboard", ScreenshotMode::Clipboard),
         ] {
@@ -2462,6 +2518,10 @@ mod tests {
         assert_eq!(
             spectacle_flag_sequence(ScreenshotMode::CurrentMonitor),
             &["-m", "-f"]
+        );
+        assert_eq!(
+            spectacle_flag_sequence(ScreenshotMode::FullDesktop),
+            &["-f"]
         );
         assert_eq!(spectacle_flag_sequence(ScreenshotMode::Region), &["-r"]);
         assert!(spectacle_flag_sequence(ScreenshotMode::Clipboard).is_empty());

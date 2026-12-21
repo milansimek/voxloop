@@ -103,6 +103,7 @@ pub const SUPPORTED_WINDOW_ACTIONS: &[&str] = &[
     "close",
     "list",
     "launch",
+    "screenshot",
 ];
 
 /// Maximum allowed character length for a window control query or application target.
@@ -110,6 +111,9 @@ pub const MAX_WINDOW_QUERY_CHARS: usize = 256;
 
 /// Default timeout (ms) to wait for a desktop client to reply with a window action result.
 pub const DEFAULT_WINDOW_ACTION_WAIT_MS: u64 = 5_000;
+
+/// Default timeout (ms) to wait for a desktop screenshot capture and upload result.
+pub const DEFAULT_WINDOW_SCREENSHOT_WAIT_MS: u64 = 10_000;
 
 /// Minimum clamped timeout (ms) for waiting on a window action result.
 pub const MIN_WINDOW_ACTION_WAIT_MS: u64 = 500;
@@ -760,6 +764,8 @@ pub struct WindowActionResult {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,6 +779,8 @@ pub struct WindowActionResponse {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -781,6 +789,20 @@ pub struct ValidatedWindowAction {
     pub query: Option<String>,
     pub from_peer: Option<String>,
     pub wait_ms: u64,
+}
+
+fn validate_window_query(q: &str) -> Result<(), CoreError> {
+    if q.chars().count() > MAX_WINDOW_QUERY_CHARS {
+        return Err(CoreError::InvalidValue(format!(
+            "window query must not exceed {MAX_WINDOW_QUERY_CHARS} characters"
+        )));
+    }
+    if q.chars().any(|c| c.is_control()) {
+        return Err(CoreError::InvalidValue(
+            "window query must not contain control characters".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate and normalize a [`WindowActionRequest`] against the remote desktop window control contract.
@@ -806,17 +828,16 @@ pub fn validate_window_action_request(
                     "non-empty query is required when action is '{action}'"
                 ))
             })?;
-        if q.chars().count() > MAX_WINDOW_QUERY_CHARS {
-            return Err(CoreError::InvalidValue(format!(
-                "window query must not exceed {MAX_WINDOW_QUERY_CHARS} characters"
-            )));
-        }
-        if q.chars().any(|c| c.is_control()) {
-            return Err(CoreError::InvalidValue(
-                "window query must not contain control characters".to_string(),
-            ));
-        }
+        validate_window_query(q)?;
         Some(q.to_string())
+    } else if action == "screenshot" {
+        match req.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => {
+                validate_window_query(q)?;
+                Some(q.to_string())
+            }
+            None => None,
+        }
     } else {
         None
     };
@@ -828,9 +849,14 @@ pub fn validate_window_action_request(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let default_wait_ms = if action == "screenshot" {
+        DEFAULT_WINDOW_SCREENSHOT_WAIT_MS
+    } else {
+        DEFAULT_WINDOW_ACTION_WAIT_MS
+    };
     let wait_ms = req
         .wait_ms
-        .unwrap_or(DEFAULT_WINDOW_ACTION_WAIT_MS)
+        .unwrap_or(default_wait_ms)
         .clamp(MIN_WINDOW_ACTION_WAIT_MS, MAX_WINDOW_ACTION_WAIT_MS);
 
     Ok(ValidatedWindowAction {
@@ -2506,10 +2532,23 @@ mod tests {
             ok: true,
             message: "Listed 1 window(s)".to_string(),
             windows: Some(vec![win.clone()]),
+            attachment_id: None,
         };
         let res_json = serde_json::to_string(&res).unwrap();
+        assert!(!res_json.contains("attachment_id"));
         let decoded_res: WindowActionResult = serde_json::from_str(&res_json).unwrap();
         assert_eq!(decoded_res, res);
+
+        let shot_res = WindowActionResult {
+            id: "wact-01SHOT".to_string(),
+            ok: true,
+            message: "Captured monitor screenshot".to_string(),
+            windows: None,
+            attachment_id: Some("att-01SHOT123".to_string()),
+        };
+        let shot_res_json = serde_json::to_string(&shot_res).unwrap();
+        let decoded_shot_res: WindowActionResult = serde_json::from_str(&shot_res_json).unwrap();
+        assert_eq!(decoded_shot_res, shot_res);
 
         let resp = WindowActionResponse {
             ok: true,
@@ -2520,10 +2559,60 @@ mod tests {
             timed_out: false,
             message: "Listed 1 window(s)".to_string(),
             windows: Some(vec![win]),
+            attachment_id: Some("att-01SHOT123".to_string()),
         };
         let resp_json = serde_json::to_string(&resp).unwrap();
         let decoded_resp: WindowActionResponse = serde_json::from_str(&resp_json).unwrap();
         assert_eq!(decoded_resp, resp);
+
+        // Screenshot action: optional trimmed query & 10s default wait_ms
+        assert!(!window_action_requires_query("screenshot"));
+        let shot_default = validate_window_action_request(&WindowActionRequest {
+            action: "SCREENSHOT".to_string(),
+            device: None,
+            query: None,
+            from_peer: None,
+            wait_ms: None,
+        })
+        .unwrap();
+        assert_eq!(shot_default.action, "screenshot");
+        assert_eq!(shot_default.query, None);
+        assert_eq!(shot_default.wait_ms, DEFAULT_WINDOW_SCREENSHOT_WAIT_MS);
+
+        let shot_blank = validate_window_action_request(&WindowActionRequest {
+            action: "screenshot".to_string(),
+            device: None,
+            query: Some("   ".to_string()),
+            from_peer: None,
+            wait_ms: None,
+        })
+        .unwrap();
+        assert_eq!(shot_blank.query, None);
+
+        for raw_q in ["  active ", "monitor", "full", "  Mozilla Firefox  "] {
+            let shot_q = validate_window_action_request(&WindowActionRequest {
+                action: "screenshot".to_string(),
+                device: None,
+                query: Some(raw_q.to_string()),
+                from_peer: None,
+                wait_ms: Some(12_000),
+            })
+            .unwrap();
+            assert_eq!(shot_q.action, "screenshot");
+            assert_eq!(shot_q.query.as_deref(), Some(raw_q.trim()));
+            assert_eq!(shot_q.wait_ms, 12_000);
+        }
+
+        assert!(
+            validate_window_action_request(&WindowActionRequest {
+                action: "screenshot".to_string(),
+                device: None,
+                query: Some("bad\nshot".to_string()),
+                from_peer: None,
+                wait_ms: None,
+            })
+            .is_err()
+        );
 
         // Actions that ignore query
         for action in ["minimize_all", "restore_all", "list"] {

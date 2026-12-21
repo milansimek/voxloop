@@ -10560,6 +10560,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "Listed 2 window(s)".to_string(),
             windows: Some(sample_windows.clone()),
+            attachment_id: None,
         })
         .send()
         .await
@@ -10577,10 +10578,73 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
     assert!(!list_resp.timed_out);
     assert_eq!(list_resp.message, "Listed 2 window(s)");
     assert_eq!(list_resp.windows, Some(sample_windows));
+    assert_eq!(list_resp.attachment_id, None);
     assert!(
         state.pending_window_actions.lock().unwrap().is_empty(),
         "pending_window_actions should be empty after completion"
     );
+
+    // 4b. Screenshot round-trip: optional query passes through trimmed, wait_ms defaults to 10s,
+    //     and attachment_id propagates from WindowActionResult to WindowActionResponse
+    let shot_client = client.clone();
+    let shot_url = format!("{base}/desktop/window");
+    let shot_handle = tokio::spawn(async move {
+        shot_client
+            .post(&shot_url)
+            .header(header::AUTHORIZATION, auth)
+            .json(&WindowActionRequest {
+                action: "screenshot".to_string(),
+                device: None,
+                query: Some("  active  ".to_string()),
+                from_peer: Some("agy-window-test".to_string()),
+                wait_ms: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json::<WindowActionResponse>()
+            .await
+            .unwrap()
+    });
+
+    let (ev_name, ev) = desk_sse.next_named_event().await;
+    assert_eq!(ev_name.as_deref(), Some("window_action"));
+    let shot_id = match ev {
+        StreamEvent::WindowAction(wa) => {
+            assert_eq!(wa.action, "screenshot");
+            assert_eq!(wa.query.as_deref(), Some("active"));
+            assert_eq!(wa.target_device, "linux-desk-1");
+            wa.id
+        }
+        other => panic!("expected WindowAction event, got: {other:?}"),
+    };
+
+    let shot_res_post = client
+        .post(format!("{base}/desktop/window/result"))
+        .header(header::ORIGIN, "tauri://localhost")
+        .json(&WindowActionResult {
+            id: shot_id.clone(),
+            ok: true,
+            message: "Captured active window screenshot".to_string(),
+            windows: None,
+            attachment_id: Some("att-01SHOT999".to_string()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shot_res_post.status(), StatusCode::OK);
+
+    let shot_resp = shot_handle.await.unwrap();
+    assert!(shot_resp.ok);
+    assert_eq!(shot_resp.id, shot_id);
+    assert_eq!(shot_resp.action, "screenshot");
+    assert_eq!(shot_resp.target_device, "linux-desk-1");
+    assert!(shot_resp.delivered_sse);
+    assert!(!shot_resp.timed_out);
+    assert_eq!(shot_resp.message, "Captured active window screenshot");
+    assert_eq!(shot_resp.windows, None);
+    assert_eq!(shot_resp.attachment_id.as_deref(), Some("att-01SHOT999"));
+    assert!(state.pending_window_actions.lock().unwrap().is_empty());
 
     // 5. Desktop failure propagation (e.g., focus query with no matching window)
     let focus_client = client.clone();
@@ -10624,6 +10688,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: false,
             message: "No open window matching 'nonexistent'".to_string(),
             windows: None,
+            attachment_id: None,
         })
         .send()
         .await
@@ -10735,6 +10800,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "ok".to_string(),
             windows: None,
+            attachment_id: None,
         })
         .send()
         .await
@@ -10749,6 +10815,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "ok".to_string(),
             windows: None,
+            attachment_id: None,
         })
         .send()
         .await

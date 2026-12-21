@@ -169,6 +169,12 @@ voxloop window close spotify
 
 # Launch a desktop application
 voxloop window launch dolphin
+
+# Capture a screenshot on the desktop (downloads to local cache and prints its file path)
+voxloop window screenshot                   # current monitor
+voxloop window screenshot --active          # currently active window
+voxloop window screenshot --full            # all monitors
+voxloop window screenshot firefox           # focus matching window, then capture it
 ```
 
 ## Common Commands

@@ -531,10 +531,19 @@ export async function postWindowActionResult(
   baseUrl: string,
   result: WindowActionResult,
 ): Promise<void> {
+  const payload: WindowActionResult = {
+    id: result.id,
+    ok: result.ok,
+    message: result.message,
+    ...(result.windows !== undefined ? { windows: result.windows } : {}),
+    ...(result.attachment_id !== undefined && result.attachment_id !== null
+      ? { attachment_id: result.attachment_id }
+      : {}),
+  };
   await requestJson<unknown>(apiUrl(baseUrl, '/desktop/window/result'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(result),
+    body: JSON.stringify(payload),
   });
 }
 

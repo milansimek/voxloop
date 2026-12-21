@@ -334,4 +334,158 @@ describe('Desktop remote window_action SSE bridge & settings toggle', () => {
 
     store.destroy();
   });
+
+  it('uploads screenshot_base64 via /api/v1/voice/attachments and posts only attachment_id (no base64) to /desktop/window/result', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const pngBase64 = Buffer.from(pngBytes).toString('base64');
+    const uploads = [];
+    const postedResults = [];
+
+    globalThis.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        if (cmd === 'execute_window_action') {
+          return {
+            id: args.event.id,
+            ok: true,
+            message: 'Captured active window screenshot',
+            screenshot_base64: pngBase64,
+            screenshot_mime: 'image/png',
+            screenshot_filename: 'active-window.png',
+          };
+        }
+        return null;
+      },
+    };
+
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/voice/attachments')) {
+        const form = init.body;
+        const file = form.get('file');
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        uploads.push({
+          url: urlStr,
+          method: init.method,
+          filename: file.name,
+          mime: file.type,
+          bytes: Array.from(bytes),
+        });
+        return jsonResponse({
+          id: 'att-01SCREENSHOT',
+          url: '/api/v1/voice/attachments/att-01SCREENSHOT',
+          mime: 'image/png',
+          bytes: bytes.length,
+          filename: file.name,
+        });
+      }
+      if (urlStr.endsWith('/api/v1/voice/desktop/window/result')) {
+        postedResults.push({
+          url: urlStr,
+          method: init.method,
+          rawBody: String(init.body),
+          body: JSON.parse(String(init.body)),
+        });
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    };
+
+    memoryStorage.set('voxloop.device_id', 'linux-desktop-shot');
+    const store = new VoxLoopStore();
+    store.settings = { ...store.settings, serverUrl: 'http://127.0.0.1:8787' };
+    store.connectStream();
+
+    const es = FakeEventSource.instances[0];
+    es.emit('window_action', {
+      type: 'window_action',
+      id: 'wact-shot-1',
+      action: 'screenshot',
+      target_device: 'linux-desktop-shot',
+      query: 'active',
+      from_peer: 'claude-main',
+      created_at: '2026-12-21T01:00:00Z',
+    });
+    await waitFor(() => postedResults.length === 1);
+
+    assert.equal(uploads.length, 1);
+    assert.equal(uploads[0].method, 'POST');
+    assert.equal(uploads[0].url, 'http://127.0.0.1:8787/api/v1/voice/attachments');
+    assert.equal(uploads[0].filename, 'active-window.png');
+    assert.equal(uploads[0].mime, 'image/png');
+    assert.deepEqual(uploads[0].bytes, Array.from(pngBytes));
+
+    assert.equal(postedResults.length, 1);
+    assert.equal(postedResults[0].method, 'POST');
+    assert.equal(postedResults[0].url, 'http://127.0.0.1:8787/api/v1/voice/desktop/window/result');
+    assert.deepEqual(postedResults[0].body, {
+      id: 'wact-shot-1',
+      ok: true,
+      message: 'Captured active window screenshot',
+      attachment_id: 'att-01SCREENSHOT',
+    });
+    assert.equal('screenshot_base64' in postedResults[0].body, false);
+    assert.equal('screenshot_mime' in postedResults[0].body, false);
+    assert.equal('screenshot_filename' in postedResults[0].body, false);
+    assert.ok(!postedResults[0].rawBody.includes(pngBase64));
+
+    store.destroy();
+  });
+
+  it('posts a failed WindowActionResult without base64 when screenshot attachment upload fails', async () => {
+    const pngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64');
+    const postedResults = [];
+
+    globalThis.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        if (cmd === 'execute_window_action') {
+          return {
+            id: args.event.id,
+            ok: true,
+            message: 'Captured monitor screenshot',
+            screenshot_base64: pngBase64,
+            screenshot_mime: 'image/png',
+            screenshot_filename: 'monitor.png',
+          };
+        }
+        return null;
+      },
+    };
+
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/voice/attachments')) {
+        return jsonResponse({ error: 'attachment storage full' }, 507);
+      }
+      if (urlStr.endsWith('/api/v1/voice/desktop/window/result')) {
+        postedResults.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    };
+
+    memoryStorage.set('voxloop.device_id', 'linux-desktop-shot-fail');
+    const store = new VoxLoopStore();
+    store.settings = { ...store.settings, serverUrl: 'http://127.0.0.1:8787' };
+    store.connectStream();
+
+    const es = FakeEventSource.instances[0];
+    es.emit('window_action', {
+      type: 'window_action',
+      id: 'wact-shot-fail',
+      action: 'screenshot',
+      target_device: 'linux-desktop-shot-fail',
+      query: null,
+      created_at: '2026-12-21T01:01:00Z',
+    });
+    await waitFor(() => postedResults.length === 1);
+
+    assert.equal(postedResults.length, 1);
+    assert.equal(postedResults[0].id, 'wact-shot-fail');
+    assert.equal(postedResults[0].ok, false);
+    assert.match(postedResults[0].message, /^Screenshot upload failed: .*attachment storage full/);
+    assert.equal('screenshot_base64' in postedResults[0], false);
+    assert.equal('attachment_id' in postedResults[0], false);
+
+    store.destroy();
+  });
 });

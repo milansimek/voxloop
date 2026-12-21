@@ -2587,6 +2587,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                         maximized: false,
                     },
                 ]),
+                attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
         }
@@ -2609,6 +2610,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                 timed_out: false,
                 message: "Focused Visual Studio Code".to_string(),
                 windows: None,
+                attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
         }
@@ -2629,6 +2631,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                 timed_out: false,
                 message: "Remote window control is disabled in desktop settings".to_string(),
                 windows: None,
+                attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
         }
@@ -2649,6 +2652,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                 timed_out: true,
                 message: "Desktop did not respond in time".to_string(),
                 windows: None,
+                attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
         }
@@ -2727,4 +2731,193 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
     let timeout_json: WindowActionResponse = serde_json::from_slice(&timeout_out.stdout).unwrap();
     assert!(!timeout_json.ok);
     assert!(timeout_json.timed_out);
+}
+
+#[tokio::test]
+async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let png_bytes: Arc<Vec<u8>> = Arc::new(vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let png_srv = Arc::clone(&png_bytes);
+
+    let server = tokio::spawn(async move {
+        // 1a. voxloop window screenshot --active (plain stdout -> local file path)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/desktop/window");
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "screenshot");
+            assert_eq!(parsed.query.as_deref(), Some("active"));
+            assert_eq!(parsed.wait_ms, Some(12_000));
+            let resp = WindowActionResponse {
+                ok: true,
+                id: "wact-01SHOT".to_string(),
+                action: "screenshot".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Captured active window".to_string(),
+                windows: None,
+                attachment_id: Some("att-01WINSHOT1".to_string()),
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+        // 1b. CLI auto-downloads att-01WINSHOT1
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/api/v1/voice/attachments/att-01WINSHOT1");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"active-shot.png\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_srv.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&png_srv).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+
+        // 2a. voxloop window screenshot Firefox --json (JSON output includes local_path)
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "screenshot");
+            assert_eq!(parsed.query.as_deref(), Some("Firefox"));
+            assert_eq!(parsed.wait_ms, Some(12_000));
+            let resp = WindowActionResponse {
+                ok: true,
+                id: "wact-02SHOT".to_string(),
+                action: "screenshot".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Captured Firefox window".to_string(),
+                windows: None,
+                attachment_id: Some("att-01WINSHOT2".to_string()),
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+        // 2b. CLI auto-downloads att-01WINSHOT2
+        {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/api/v1/voice/attachments/att-01WINSHOT2");
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png_srv.len()
+            );
+            stream.write_all(header.as_bytes()).await.unwrap();
+            stream.write_all(&png_srv).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+
+        // 3. voxloop window screenshot (default -> query: None) and --full -> Some("full"), --monitor -> Some("monitor")
+        for expected_query in [None, Some("full"), Some("monitor")] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "screenshot");
+            assert_eq!(parsed.query.as_deref(), expected_query);
+            assert_eq!(parsed.wait_ms, Some(12_000));
+            // Reuse already-cached attachment ID so no extra download HTTP call is needed
+            let resp = WindowActionResponse {
+                ok: true,
+                id: "wact-03SHOT".to_string(),
+                action: "screenshot".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Captured".to_string(),
+                windows: None,
+                attachment_id: Some("att-01WINSHOT1".to_string()),
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+    });
+
+    let xdg_data = std::env::temp_dir().join(format!(
+        "voxloop-win-shot-cli-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&xdg_data);
+
+    let server_url = format!("http://{addr}");
+    let url_clone = server_url.clone();
+    let xdg_clone = xdg_data.clone();
+    let results = tokio::task::spawn_blocking(move || {
+        let active_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args(["window", "screenshot", "--active", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let query_json_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args([
+                "window",
+                "screenshot",
+                "Firefox",
+                "--json",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+
+        let default_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args(["window", "screenshot", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let full_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args(["window", "screenshot", "--full", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let monitor_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args(["window", "screenshot", "--monitor", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        (active_out, query_json_out, default_out, full_out, monitor_out)
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    let (active_out, query_json_out, default_out, full_out, monitor_out) = results;
+
+    assert_eq!(active_out.status.code(), Some(0));
+    let active_path = String::from_utf8(active_out.stdout).unwrap().trim().to_string();
+    assert!(active_path.ends_with("att-01WINSHOT1.png"), "unexpected path: {active_path}");
+    assert_eq!(std::fs::read(&active_path).unwrap(), *png_bytes);
+
+    assert_eq!(query_json_out.status.code(), Some(0));
+    let val: serde_json::Value = serde_json::from_slice(&query_json_out.stdout).unwrap();
+    assert_eq!(val["ok"], true);
+    assert_eq!(val["action"], "screenshot");
+    assert_eq!(val["attachment_id"], "att-01WINSHOT2");
+    let json_local_path = val["local_path"].as_str().expect("local_path in --json");
+    assert!(json_local_path.ends_with("att-01WINSHOT2.png"));
+    assert_eq!(std::fs::read(json_local_path).unwrap(), *png_bytes);
+
+    for out in [default_out, full_out, monitor_out] {
+        assert_eq!(out.status.code(), Some(0));
+        let p = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        assert_eq!(p, active_path);
+    }
+
+    let _ = std::fs::remove_dir_all(&xdg_data);
 }

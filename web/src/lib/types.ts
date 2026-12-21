@@ -285,7 +285,8 @@ export type WindowActionKind =
   | 'maximize'
   | 'close'
   | 'list'
-  | 'launch';
+  | 'launch'
+  | 'screenshot';
 
 export interface WindowActionEvent {
   type: 'window_action';
@@ -311,6 +312,10 @@ export interface WindowActionResult {
   ok: boolean;
   message: string;
   windows?: DesktopWindowInfo[];
+  attachment_id?: string | null;
+  screenshot_base64?: string | null;
+  screenshot_mime?: string | null;
+  screenshot_filename?: string | null;
 }
 
 export type BrowserActionKind =

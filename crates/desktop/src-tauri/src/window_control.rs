@@ -53,8 +53,9 @@ mod linux {
     use tracing::{debug, info, warn};
     use voxloop_desktop_core::{
         DesktopWindowInfo, KWIN_CALLBACK_INTERFACE, KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH,
-        KwinCallbackPayload, KwinCallbackTarget, KwinScriptOperation, LaunchPlan,
-        build_kwin_script, match_windows, normalize_x11_window_id, parse_kwin_callback_payload,
+        KwinCallbackPayload, KwinCallbackTarget, KwinScriptOperation, LaunchPlan, ScreenshotMode,
+        WindowScreenshotTarget, build_kwin_script, capture_screenshot, encode_base64,
+        match_windows, normalize_x11_window_id, parse_kwin_callback_payload,
         parse_wmctrl_lx_output, parse_xprop_active_window, parse_xprop_wm_state,
         resolve_launch_plan, scan_xdg_desktop_entries, select_best_window, select_close_target,
     };
@@ -64,24 +65,102 @@ mod linux {
     const KWIN_SCRIPTING_IFACE: &str = "org.kde.kwin.Scripting";
     const KWIN_SCRIPT_IFACE: &str = "org.kde.kwin.Script";
     const KWIN_CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
+    const SCREENSHOT_FOCUS_SETTLE_MS: u64 = 220;
+    const SCREENSHOT_FILENAME: &str = "screenshot.png";
 
     static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
 
     pub async fn execute(event_id: &str, action: WindowAction) -> WindowActionResult {
-        if let WindowAction::Launch { app } = action {
-            return match tauri::async_runtime::spawn_blocking(move || launch_application(&app))
-                .await
-            {
-                Ok(Ok(message)) => WindowActionResult::ok(event_id, message),
-                Ok(Err(err)) => WindowActionResult::err(event_id, err),
-                Err(err) => WindowActionResult::err(
-                    event_id,
-                    format!("application launch task failed: {err}"),
-                ),
-            };
+        match action {
+            WindowAction::Launch { app } => {
+                return match tauri::async_runtime::spawn_blocking(move || launch_application(&app))
+                    .await
+                {
+                    Ok(Ok(message)) => WindowActionResult::ok(event_id, message),
+                    Ok(Err(err)) => WindowActionResult::err(event_id, err),
+                    Err(err) => WindowActionResult::err(
+                        event_id,
+                        format!("application launch task failed: {err}"),
+                    ),
+                };
+            }
+            WindowAction::Screenshot { target } => {
+                return execute_screenshot(event_id, target).await;
+            }
+            other => execute_kwin_or_x11(event_id, &other).await,
         }
+    }
 
-        match execute_kwin(&action).await {
+    async fn execute_screenshot(
+        event_id: &str,
+        target: WindowScreenshotTarget,
+    ) -> WindowActionResult {
+        let (mode, label) = match target {
+            WindowScreenshotTarget::CurrentMonitor => {
+                (ScreenshotMode::CurrentMonitor, "current monitor".to_string())
+            }
+            WindowScreenshotTarget::FullDesktop => {
+                (ScreenshotMode::FullDesktop, "full desktop".to_string())
+            }
+            WindowScreenshotTarget::ActiveWindow => {
+                (ScreenshotMode::ActiveWindow, "active window".to_string())
+            }
+            WindowScreenshotTarget::Window { query } => {
+                let focus_res =
+                    execute_kwin_or_x11(event_id, &WindowAction::Focus { query: query.clone() })
+                        .await;
+                if !focus_res.ok {
+                    return focus_res;
+                }
+                tokio::time::sleep(Duration::from_millis(SCREENSHOT_FOCUS_SETTLE_MS)).await;
+                let focused_label = focus_res
+                    .message
+                    .strip_prefix("Focused ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&query)
+                    .to_string();
+                (ScreenshotMode::ActiveWindow, focused_label)
+            }
+        };
+
+        let capture_res = tauri::async_runtime::spawn_blocking(move || {
+            let shot = capture_screenshot(mode)?;
+            let b64 = encode_base64(&shot.png_bytes);
+            Ok::<(String, String, Option<u32>, Option<u32>), String>((
+                b64,
+                shot.mime,
+                shot.width,
+                shot.height,
+            ))
+        })
+        .await;
+
+        match capture_res {
+            Ok(Ok((b64, mime, width, height))) => {
+                let message = match (width, height) {
+                    (Some(w), Some(h)) => format!("Captured screenshot ({label}, {w}x{h})"),
+                    _ => format!("Captured screenshot ({label})"),
+                };
+                WindowActionResult::ok_with_screenshot(
+                    event_id,
+                    message,
+                    b64,
+                    mime,
+                    SCREENSHOT_FILENAME,
+                )
+            }
+            Ok(Err(err)) => {
+                WindowActionResult::err(event_id, format!("Failed to capture screenshot ({label}): {err}"))
+            }
+            Err(err) => {
+                WindowActionResult::err(event_id, format!("screenshot capture task failed: {err}"))
+            }
+        }
+    }
+
+    async fn execute_kwin_or_x11(event_id: &str, action: &WindowAction) -> WindowActionResult {
+        match execute_kwin(action).await {
             Ok(result) => to_action_result(event_id, result),
             Err(KwinError::Unavailable(kwin_err)) => {
                 if !crate::tray::is_wayland_session() {
@@ -351,7 +430,9 @@ mod linux {
                     select_close_target(&windows, query).map_err(KwinError::ActionFailed)?;
                 run_kwin_script(&KwinScriptOperation::CloseById(target.id.clone())).await
             }
-            WindowAction::Launch { .. } => unreachable!("Launch is handled before KWin"),
+            WindowAction::Launch { .. } | WindowAction::Screenshot { .. } => {
+                unreachable!("Launch and Screenshot are handled before KWin")
+            }
         }
     }
 
@@ -591,7 +672,9 @@ mod linux {
                     windows: None,
                 })
             }
-            WindowAction::Launch { .. } => unreachable!("Launch is handled before X11"),
+            WindowAction::Launch { .. } | WindowAction::Screenshot { .. } => {
+                unreachable!("Launch and Screenshot are handled before X11")
+            }
         }
     }
 
@@ -680,6 +763,16 @@ mod tests {
         assert_eq!(res.id, "wact-test-1");
         assert!(res.message.contains("disabled"));
         assert!(res.windows.is_none());
+
+        let shot_res =
+            execute_window_action(sample_event(WindowActionKind::Screenshot, None), false).await;
+        assert!(!shot_res.ok);
+        assert_eq!(shot_res.id, "wact-test-1");
+        assert!(shot_res.message.contains("disabled"));
+        assert!(shot_res.screenshot_base64.is_none());
+        assert!(shot_res.screenshot_mime.is_none());
+        assert!(shot_res.screenshot_filename.is_none());
+        assert!(shot_res.attachment_id.is_none());
     }
 
     #[tokio::test]
@@ -689,6 +782,15 @@ mod tests {
         assert!(!res.ok);
         assert_eq!(res.id, "wact-test-1");
         assert!(res.message.contains("requires a non-empty query"));
+
+        let shot_ctrl = execute_window_action(
+            sample_event(WindowActionKind::Screenshot, Some("fire\nfox")),
+            true,
+        )
+        .await;
+        assert!(!shot_ctrl.ok);
+        assert!(shot_ctrl.message.contains("control characters"));
+        assert!(shot_ctrl.screenshot_base64.is_none());
     }
 
     #[tokio::test]

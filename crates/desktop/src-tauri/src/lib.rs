@@ -718,7 +718,10 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
     );
     let should_hide_hud = matches!(
         parsed_mode,
-        ScreenshotMode::ActiveWindow | ScreenshotMode::Region | ScreenshotMode::CurrentMonitor
+        ScreenshotMode::ActiveWindow
+            | ScreenshotMode::Region
+            | ScreenshotMode::CurrentMonitor
+            | ScreenshotMode::FullDesktop
     );
 
     let (main_was_visible, hud_was_visible) = if should_hide_main || should_hide_hud {

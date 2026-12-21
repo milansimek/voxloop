@@ -3893,7 +3893,39 @@ export class VoxLoopStore {
   private async runWindowAction(event: WindowActionEvent): Promise<void> {
     let result: WindowActionResult;
     try {
-      result = await executeWindowAction(event);
+      const res = await executeWindowAction(event);
+      if (res.ok && res.screenshot_base64) {
+        try {
+          const mime = res.screenshot_mime || 'image/png';
+          const filename = res.screenshot_filename || 'screenshot.png';
+          const blob = base64ToBlob(res.screenshot_base64, mime);
+          const uploaded = await uploadAttachment(this.baseUrl, blob, filename);
+          result = {
+            id: res.id,
+            ok: true,
+            message: res.message,
+            attachment_id: uploaded.id,
+          };
+        } catch (uploadErr) {
+          result = {
+            id: res.id,
+            ok: false,
+            message: `Screenshot upload failed: ${
+              uploadErr instanceof Error ? uploadErr.message : String(uploadErr)
+            }`,
+          };
+        }
+      } else {
+        result = {
+          id: res.id,
+          ok: res.ok,
+          message: res.message,
+          ...(res.windows !== undefined ? { windows: res.windows } : {}),
+          ...(res.attachment_id !== undefined && res.attachment_id !== null
+            ? { attachment_id: res.attachment_id }
+            : {}),
+        };
+      }
     } catch (err) {
       result = {
         id: event.id,

@@ -74,7 +74,7 @@ pub enum Command {
     Open(OpenArgs),
     /// Control a connected VoxLoop TV browser (open URLs, scroll, zoom, click, type, navigate, list TVs)
     Tv(TvArgs),
-    /// Control open windows on a connected desktop (list, minimize/restore, focus, close, launch)
+    /// Control open windows on a connected desktop (list, minimize/restore, focus, close, launch, screenshot)
     Window(WindowArgs),
     /// Download an attachment by ID and print its absolute local file path
     Attachment(AttachmentArgs),
@@ -491,6 +491,8 @@ pub enum WindowCommand {
     Close(WindowQueryArgs),
     /// Launch an application on the target desktop
     Launch(WindowLaunchArgs),
+    /// Capture a screenshot of the desktop, active window, full screen, or a matching window
+    Screenshot(WindowScreenshotArgs),
 }
 
 #[derive(Debug, Args)]
@@ -505,6 +507,25 @@ pub struct WindowLaunchArgs {
     /// Application name to launch
     #[arg(required = true, value_name = "APP")]
     pub app: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WindowScreenshotArgs {
+    /// Optional target: active, monitor, full, or a window title/app query (defaults to current monitor)
+    #[arg(value_name = "QUERY", conflicts_with_all = ["active", "monitor", "full"])]
+    pub query: Vec<String>,
+
+    /// Capture the currently active/focused window
+    #[arg(long, conflicts_with_all = ["monitor", "full", "query"])]
+    pub active: bool,
+
+    /// Capture the current monitor (default)
+    #[arg(long, conflicts_with_all = ["active", "full", "query"])]
+    pub monitor: bool,
+
+    /// Capture all monitors (full desktop)
+    #[arg(long, conflicts_with_all = ["active", "monitor", "query"])]
+    pub full: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1408,6 +1429,14 @@ fn format_window_state(w: &DesktopWindowInfo) -> String {
     }
 }
 
+#[derive(serde::Serialize)]
+struct WindowActionCliOutput<'a> {
+    #[serde(flatten)]
+    response: &'a voxloop_core::WindowActionResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_path: Option<String>,
+}
+
 async fn handle_window(
     args: WindowArgs,
     flag_server: Option<&str>,
@@ -1421,15 +1450,29 @@ async fn handle_window(
         .unwrap_or("linux")
         .to_string();
 
-    let (action, query) = match args.action {
-        WindowCommand::List => ("list", None),
-        WindowCommand::MinimizeAll => ("minimize_all", None),
-        WindowCommand::RestoreAll => ("restore_all", None),
-        WindowCommand::Focus(q) => ("focus", Some(q.query.join(" "))),
-        WindowCommand::Minimize(q) => ("minimize", Some(q.query.join(" "))),
-        WindowCommand::Maximize(q) => ("maximize", Some(q.query.join(" "))),
-        WindowCommand::Close(q) => ("close", Some(q.query.join(" "))),
-        WindowCommand::Launch(a) => ("launch", Some(a.app.join(" "))),
+    let (action, query, wait_ms) = match args.action {
+        WindowCommand::List => ("list", None, None),
+        WindowCommand::MinimizeAll => ("minimize_all", None, None),
+        WindowCommand::RestoreAll => ("restore_all", None, None),
+        WindowCommand::Focus(q) => ("focus", Some(q.query.join(" ")), None),
+        WindowCommand::Minimize(q) => ("minimize", Some(q.query.join(" ")), None),
+        WindowCommand::Maximize(q) => ("maximize", Some(q.query.join(" ")), None),
+        WindowCommand::Close(q) => ("close", Some(q.query.join(" ")), None),
+        WindowCommand::Launch(a) => ("launch", Some(a.app.join(" ")), None),
+        WindowCommand::Screenshot(s) => {
+            let query = if s.active {
+                Some("active".to_string())
+            } else if s.full {
+                Some("full".to_string())
+            } else if s.monitor {
+                Some("monitor".to_string())
+            } else {
+                let joined = s.query.join(" ");
+                let trimmed = joined.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            ("screenshot", query, Some(12_000))
+        }
     };
 
     let mut req = WindowActionRequest {
@@ -1437,7 +1480,7 @@ async fn handle_window(
         device: Some(target_device),
         query,
         from_peer: None,
-        wait_ms: None,
+        wait_ms,
     };
 
     let validated = validate_window_action_request(&req).map_err(|e| e.to_string())?;
@@ -1460,8 +1503,26 @@ async fn handle_window(
         .await
         .map_err(|e| e.to_string())?;
 
+    let local_path = if resp.ok {
+        if let Some(att_id) = resp.attachment_id.as_deref() {
+            let abs = download_attachment_to_path(&client, att_id, None)
+                .await
+                .map_err(|e| format!("failed to download screenshot attachment {att_id}: {e}"))?;
+            Some(abs.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if args.json {
-        print_json(&resp)?;
+        print_json(&WindowActionCliOutput {
+            response: &resp,
+            local_path,
+        })?;
+    } else if resp.ok && local_path.is_some() {
+        println!("{}", local_path.unwrap());
     } else if resp.ok && resp.action == "list" {
         let windows = resp.windows.as_deref().unwrap_or(&[]);
         if windows.is_empty() {
@@ -1506,6 +1567,47 @@ async fn handle_window(
     }
 }
 
+async fn download_attachment_to_path(
+    client: &VoiceClient,
+    raw_id: &str,
+    out: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let id = raw_id.trim();
+    if !is_valid_attachment_id(id) {
+        return Err(format!("invalid attachment id '{id}'"));
+    }
+
+    if out.is_none() {
+        let cache_dir = default_attachments_dir().map_err(|e| e.to_string())?;
+        if let Some(cached) = find_cached_attachment(&cache_dir, id) {
+            return Ok(to_absolute_path(&cached));
+        }
+    }
+
+    let downloaded = client
+        .download_attachment(id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let target = match out {
+        Some(path) => path,
+        None => {
+            let cache_dir = default_attachments_dir().map_err(|e| e.to_string())?;
+            let ext = resolve_downloaded_ext(
+                downloaded.filename.as_deref(),
+                downloaded.content_type.as_deref(),
+                &downloaded.bytes,
+            );
+            cache_dir.join(format!("{id}.{ext}"))
+        }
+    };
+
+    write_file_atomic(&target, &downloaded.bytes)
+        .map_err(|e| format!("failed writing attachment to {}: {e}", target.display()))?;
+
+    Ok(to_absolute_path(&target))
+}
+
 async fn handle_attachment(
     args: AttachmentArgs,
     flag_server: Option<&str>,
@@ -1529,28 +1631,7 @@ async fn handle_attachment(
     let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
         .map_err(|e| e.to_string())?;
 
-    let downloaded = client
-        .download_attachment(id)
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let target = match args.out {
-        Some(path) => path,
-        None => {
-            let cache_dir = default_attachments_dir().map_err(|e| e.to_string())?;
-            let ext = resolve_downloaded_ext(
-                downloaded.filename.as_deref(),
-                downloaded.content_type.as_deref(),
-                &downloaded.bytes,
-            );
-            cache_dir.join(format!("{id}.{ext}"))
-        }
-    };
-
-    write_file_atomic(&target, &downloaded.bytes)
-        .map_err(|e| format!("failed writing attachment to {}: {e}", target.display()))?;
-
-    let abs = to_absolute_path(&target);
+    let abs = download_attachment_to_path(&client, id, args.out).await?;
     println!("{}", abs.display());
     Ok(EXIT_OK)
 }
@@ -2251,5 +2332,77 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
         assert!(Cli::try_parse_from(["voxloop", "window", "launch"]).is_err());
+
+        // Screenshot subcommand: default, --active, --monitor, --full, and positional query
+        let shot_default = Cli::try_parse_from(["voxloop", "window", "screenshot"])
+            .expect("parsed window screenshot");
+        match shot_default.command {
+            Command::Window(WindowArgs {
+                action: WindowCommand::Screenshot(s),
+                ..
+            }) => {
+                assert!(s.query.is_empty());
+                assert!(!s.active && !s.monitor && !s.full);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for flag in ["--active", "--monitor", "--full"] {
+            let parsed = Cli::try_parse_from([
+                "voxloop",
+                "window",
+                "screenshot",
+                flag,
+                "--device",
+                "Workstation",
+                "--json",
+            ])
+            .unwrap_or_else(|e| panic!("failed parsing window screenshot {flag}: {e}"));
+            match parsed.command {
+                Command::Window(win) => {
+                    assert_eq!(win.device.as_deref(), Some("Workstation"));
+                    assert!(win.json);
+                    match win.action {
+                        WindowCommand::Screenshot(s) => {
+                            assert_eq!(s.active, flag == "--active");
+                            assert_eq!(s.monitor, flag == "--monitor");
+                            assert_eq!(s.full, flag == "--full");
+                            assert!(s.query.is_empty());
+                        }
+                        other => panic!("unexpected window action: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let shot_query = Cli::try_parse_from([
+            "voxloop",
+            "window",
+            "screenshot",
+            "Visual",
+            "Studio",
+            "Code",
+            "--device",
+            "linux-desk-1",
+        ])
+        .expect("parsed window screenshot query");
+        match shot_query.command {
+            Command::Window(win) => {
+                assert_eq!(win.device.as_deref(), Some("linux-desk-1"));
+                match win.action {
+                    WindowCommand::Screenshot(s) => {
+                        assert_eq!(s.query, vec!["Visual", "Studio", "Code"]);
+                        assert!(!s.active && !s.monitor && !s.full);
+                    }
+                    other => panic!("unexpected window action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Conflicting screenshot mode flags / query must fail clap parsing
+        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--active", "--full"]).is_err());
+        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--monitor", "Firefox"]).is_err());
     }
 }

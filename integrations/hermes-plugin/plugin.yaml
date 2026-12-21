@@ -1,0 +1,42 @@
+name: voxloop
+label: VoxLoop
+kind: platform
+version: "0.1.0"
+description: >
+  VoxLoop hands-free voice gateway adapter for Hermes Agent.
+  Registers a routable Hermes session with a VoxLoop server, receives
+  dispatched voice messages (and attachments) via HTTP long-polling,
+  and speaks replies back through VoxLoop TTS with clickable link cards
+  and interactive Ask cards for clarifications and exec approvals.
+  Zero extra dependencies — uses httpx (already bundled with Hermes).
+author: voxloop
+requires_env:
+  - name: VOXLOOP_SERVER_URL
+    description: "Base URL of your VoxLoop server (e.g. https://voice.example.ts.net)"
+    prompt: "VoxLoop server URL"
+    password: false
+optional_env:
+  - name: VOXLOOP_TOKEN
+    description: "Bearer token for authenticating with the VoxLoop server (optional)"
+    prompt: "VoxLoop bearer token (or empty)"
+    password: true
+  - name: VOXLOOP_PEER
+    description: "Routable VoxLoop peer name (default: hermes-<hostname>)"
+    prompt: "VoxLoop peer name (or empty for default)"
+    password: false
+  - name: VOXLOOP_VOICE
+    description: "Override VoxLoop TTS voice ID (optional; server assigns one if unset)"
+    prompt: "VoxLoop voice ID (or empty)"
+    password: false
+  - name: VOXLOOP_TITLE
+    description: "Display title for this Hermes session in VoxLoop (default: Hermes)"
+    prompt: "VoxLoop session title (default: Hermes)"
+    password: false
+  - name: VOXLOOP_HOME_CHANNEL
+    description: "Default peer/chat ID for cron voice delivery (defaults to VOXLOOP_PEER)"
+    prompt: "Home channel peer (or empty)"
+    password: false
+  - name: VOXLOOP_HOME_CHANNEL_NAME
+    description: "Human label for the home channel (default: Home)"
+    prompt: "Home channel display name (or empty)"
+    password: false

@@ -204,8 +204,9 @@ def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
             if best_covered * 4 >= total * 3:
                 return True
 
-    # Comma-separated prompt-glossary echo with repeated terms (even 3x).
-    if prompt and "," in trimmed:
+    # Prompt-glossary echo with repeated terms across ANY punctuation or whitespace
+    # (e.g. "KWin. KWin. KWin.", "KWin, kWin, kWin", "KWin KWin", "Three.js. Three.js.").
+    if prompt:
         body = prompt.strip()
         if body.startswith("Glossary:"):
             body = body[len("Glossary:") :]
@@ -215,12 +216,15 @@ def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
             if s.strip().rstrip(".")
         }
         if glossary_terms:
+            clause_parts = re.split(r"[,;!?\r\n]+|\.(?=\s|$)", trimmed)
             items = [
-                _PUNCT_STRIP_RE.sub("", part).strip().lower()
-                for part in trimmed.split(",")
+                part.strip().strip(".,;:!?\"'()[]{}-–—").lower()
+                for part in clause_parts
             ]
             items = [item for item in items if item]
-            if len(items) >= 3 and all(item in glossary_terms for item in items) and len(set(items)) < len(items):
+            if len(items) >= 2 and all(item in glossary_terms for item in items) and len(set(items)) < len(items):
+                return True
+            if total >= 2 and unique_count < total and all(tok in glossary_terms for tok in tokens):
                 return True
 
     return False

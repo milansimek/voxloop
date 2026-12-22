@@ -283,7 +283,8 @@ pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
         }
     }
 
-    // 6. Comma-separated prompt-glossary echo with repeated terms (even 3x, e.g. "KWin, kWin, kWin").
+    // 6. Prompt-glossary echo with repeated terms across ANY punctuation or whitespace
+    //    (e.g. "KWin. KWin. KWin.", "KWin, kWin, kWin", "KWin KWin", "Three.js. Three.js.").
     if let Some(raw_prompt) = prompt {
         let glossary_body = raw_prompt
             .trim()
@@ -295,21 +296,47 @@ pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        if !glossary_terms.is_empty() && trimmed.contains(',') {
-            let items: Vec<String> = trimmed
-                .split(',')
-                .map(|s| {
-                    s.trim()
+        if !glossary_terms.is_empty() {
+            // Split clauses on ',', ';', '!', '?', '\n', or '.' followed by whitespace/end
+            // so terms with internal dots like "Three.js" stay intact.
+            let mut items: Vec<String> = Vec::new();
+            let mut current = String::new();
+            let mut chars = trimmed.chars().peekable();
+            while let Some(ch) = chars.next() {
+                let is_sep = matches!(ch, ',' | ';' | '!' | '?' | '\n' | '\r')
+                    || (ch == '.' && chars.peek().is_none_or(|next| next.is_whitespace()));
+                if is_sep {
+                    let cleaned = current
+                        .trim()
                         .trim_matches(|c: char| !c.is_alphanumeric())
-                        .to_ascii_lowercase()
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            if items.len() >= 3 && items.iter().all(|item| glossary_terms.contains(item)) {
+                        .to_ascii_lowercase();
+                    if !cleaned.is_empty() {
+                        items.push(cleaned);
+                    }
+                    current.clear();
+                } else {
+                    current.push(ch);
+                }
+            }
+            let tail = current
+                .trim()
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase();
+            if !tail.is_empty() {
+                items.push(tail);
+            }
+            if items.len() >= 2 && items.iter().all(|item| glossary_terms.contains(item)) {
                 let unique_items: HashSet<&str> = items.iter().map(String::as_str).collect();
                 if unique_items.len() < items.len() {
                     return true;
                 }
+            }
+            // Also catch whitespace-separated repeated single-token glossary echoes ("KWin KWin").
+            if total >= 2
+                && unique_count < total
+                && tokens.iter().all(|tok| glossary_terms.contains(tok))
+            {
+                return true;
             }
         }
     }
@@ -786,6 +813,10 @@ mod tests {
             "KWin, kWin, kWin, kWin, kWin, kWin",
             "KWin, kWin, kWin, kWin, kWin, kWin, kWin",
             "KWin, kWin, kWin",
+            "KWin. KWin. KWin.",
+            "KWin. KWin.",
+            "KWin KWin KWin",
+            "Three.js. Three.js.",
             "A.java-v4, gps, gps, gps, gps, gps,",
             ". . . . . .",
             "---",

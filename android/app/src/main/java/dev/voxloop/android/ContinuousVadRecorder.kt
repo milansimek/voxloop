@@ -347,6 +347,15 @@ class ContinuousVadRecorder(
         vad.setTtsPlaying(playing, SystemClock.elapsedRealtime())
     }
 
+    fun cancelActiveUtterance(cooldownMs: Long = VadStateMachine.DEFAULT_CANCEL_COOLDOWN_MS): Boolean {
+        val nowMs = SystemClock.elapsedRealtime()
+        val discarded = vad.discardCurrentUtterance(nowMs = nowMs, cooldownMs = cooldownMs)
+        val nextPhase = if (isRunning()) vad.currentPhase else VadPhase.IDLE
+        lastVadPhase = nextPhase
+        onStateUpdate(nextPhase, 0f)
+        return discarded
+    }
+
     fun isRunning(): Boolean = sessionGuard.isRunning()
 
     fun snapshotTelemetry(resetWindow: Boolean = false): VadTelemetrySnapshot {

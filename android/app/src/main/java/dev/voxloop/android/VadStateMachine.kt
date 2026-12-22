@@ -50,6 +50,7 @@ class VadStateMachine(
 
     @Volatile private var ttsPlaying = false
     @Volatile private var ttsEndedAtMs = 0L
+    @Volatile private var cancelCooldownUntilMs = 0L
 
     val currentNoiseFloorRms: Float
         get() = noiseFloorRms
@@ -89,8 +90,31 @@ class VadStateMachine(
 
     fun reset() {
         synchronized(stateLock) {
+            cancelCooldownUntilMs = 0L
             resetLocked(resetNoiseFloor = true)
         }
+    }
+
+    /**
+     * Immediately discards any in-progress speech, onset, or pre-roll audio while preserving the
+     * learned ambient [noiseFloorRms], transitions back to LISTENING (or ECHO_GATED if TTS is
+     * active), and starts a brief post-cancel cooldown so trailing words don't immediately
+     * re-trigger a new utterance.
+     *
+     * Returns `true` if there was active speech, onset, or buffered utterance audio to discard.
+     */
+    fun discardCurrentUtterance(
+        nowMs: Long = 0L,
+        cooldownMs: Long = DEFAULT_CANCEL_COOLDOWN_MS,
+    ): Boolean = synchronized(stateLock) {
+        val hadActive = speaking ||
+            onsetActiveFrames > 0 ||
+            onsetFrames.isNotEmpty() ||
+            utteranceFrames.isNotEmpty()
+        resetLocked(resetNoiseFloor = false)
+        lastPhase = if (isEchoGatedLocked(nowMs)) VadPhase.ECHO_GATED else VadPhase.LISTENING
+        cancelCooldownUntilMs = if (cooldownMs > 0L && nowMs > 0L) nowMs + cooldownMs else 0L
+        hadActive
     }
 
     private fun resetLocked(resetNoiseFloor: Boolean = true) {
@@ -136,6 +160,10 @@ class VadStateMachine(
     }
 
     fun processFrame(frame: ShortArray, nowMs: Long): VadFrameResult = synchronized(stateLock) {
+        if (cancelCooldownUntilMs > 0L && nowMs >= cancelCooldownUntilMs) {
+            cancelCooldownUntilMs = 0L
+        }
+
         if (isEchoGatedLocked(nowMs)) {
             val flushed = if (speaking) flushPendingUtteranceLocked() else null
             if (flushed == null && (speaking || onsetFrames.isNotEmpty() || preRollFrames.isNotEmpty())) {
@@ -147,6 +175,15 @@ class VadStateMachine(
                 phase = VadPhase.ECHO_GATED,
                 micLevel = 0f,
                 completedUtterancePcm = flushed,
+            )
+        }
+
+        if (cancelCooldownUntilMs > 0L && nowMs < cancelCooldownUntilMs) {
+            lastFrameRms = 0f
+            lastPhase = VadPhase.LISTENING
+            return@synchronized VadFrameResult(
+                phase = VadPhase.LISTENING,
+                micLevel = 0f,
             )
         }
 
@@ -281,6 +318,7 @@ class VadStateMachine(
         const val MIN_UTTERANCE_MS = 320L
         const val MAX_UTTERANCE_MS = 180_000L
         const val TTS_ECHO_COOLDOWN_MS = 450L
+        const val DEFAULT_CANCEL_COOLDOWN_MS = 550L
 
         private const val TAIL_KEEP_MS = 240L
         private const val MAX_ONSET_DIP_FRAMES = 1

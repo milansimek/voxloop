@@ -37,6 +37,15 @@ export type AndroidNativeSettingKey =
   | 'silenceTimeoutMs'
   | 'vadSensitivity';
 
+export interface NativeAndroidLiveState {
+  isAlwaysListening: boolean;
+  vadPhase: string;
+  transcribing: boolean;
+  manualRecording: boolean;
+  isTtsPlaying: boolean;
+  playingMessageId: string | null;
+}
+
 export interface VoxLoopAndroidBridgeApi {
   getDeviceId?: () => string;
   getToken?: () => string;
@@ -52,6 +61,9 @@ export interface VoxLoopAndroidBridgeApi {
   setKeepScreenOn?: (enabled: boolean) => void;
   getPlaybackRate?: () => number;
   setPlaybackRate?: (rate: number) => void;
+  stopSpeaking?: () => boolean;
+  cancelHandsFreeUtterance?: () => boolean;
+  getNativeState?: () => string;
 }
 
 declare global {
@@ -163,6 +175,68 @@ export function openAndroidNativeSettings(): boolean {
   try {
     bridge.openNativeSettings();
     return true;
+  } catch {
+    return false;
+  }
+}
+
+export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveState | null {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const parsed = obj as Partial<Record<keyof NativeAndroidLiveState, unknown>>;
+  const vadPhase =
+    typeof parsed.vadPhase === 'string' && parsed.vadPhase.trim()
+      ? parsed.vadPhase.trim()
+      : 'IDLE';
+  const playingMessageId =
+    typeof parsed.playingMessageId === 'string' && parsed.playingMessageId.trim()
+      ? parsed.playingMessageId.trim()
+      : null;
+  return {
+    isAlwaysListening: asBool(parsed.isAlwaysListening, false),
+    vadPhase,
+    transcribing: asBool(parsed.transcribing, false),
+    manualRecording: asBool(parsed.manualRecording, false),
+    isTtsPlaying: asBool(parsed.isTtsPlaying, false),
+    playingMessageId,
+  };
+}
+
+export function readAndroidNativeState(): NativeAndroidLiveState | null {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.getNativeState !== 'function') return null;
+  try {
+    const raw = bridge.getNativeState();
+    return parseAndroidNativeStateDetail(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function stopAndroidNativePlayback(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.stopSpeaking !== 'function') return false;
+  try {
+    return Boolean(bridge.stopSpeaking());
+  } catch {
+    return false;
+  }
+}
+
+export function cancelAndroidNativeVadUtterance(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.cancelHandsFreeUtterance !== 'function') return false;
+  try {
+    return Boolean(bridge.cancelHandsFreeUtterance());
   } catch {
     return false;
   }

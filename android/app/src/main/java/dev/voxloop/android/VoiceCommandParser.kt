@@ -40,6 +40,70 @@ object VoiceCommandParser {
 
     private val MATCH_QUERY_DELIMITERS_REGEX = Regex("""[:,!\n]+|\s+[—–-]\s+""")
 
+    private val CANCEL_TRAILING_PUNCT_REGEX = Regex("""[\s.?!,;:'"”’…—–-]+$""")
+
+    private val CANCEL_TRAILING_PLEASE_REGEX = Regex(
+        pattern = """[\s,;—–-]+please$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val CANCEL_LEADING_FILLER_REGEX = Regex(
+        pattern = """^(?:oh|uh|um|wait|no|actually|sorry|ok|okay|well)(?:[\s,.;:!—–-]+|$)""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val STANDALONE_CANCEL_REGEX = Regex(
+        pattern = """^(?:cancel(?:\s+(?:that|this|it|message|the\s+message))?|scratch\s+that|never\s*mind|forget\s+(?:it|that)|discard(?:\s+(?:that|message))?|abort(?:\s+(?:that|message))?|disregard(?:\s+that)?|ignore\s+that)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val TRAILING_CANCEL_SUFFIX_REGEX = Regex(
+        pattern = """(?:^|[\s,.;:!?—–-]+)(?:cancel\s+(?:that|this|message|the\s+message)|scratch\s+that|never\s*mind|forget\s+(?:it|that)|discard\s+(?:that|message)|abort\s+message|disregard\s+that)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val NEGATED_CANCEL_GUARD_REGEX = Regex(
+        pattern = """\b(?:don['’]?t|do\s+not)\s+(?:forget\s+(?:it|that)|cancel\s+(?:that|this|message|the\s+message)|scratch\s+that|discard\s+(?:that|message)|abort\s+message|disregard\s+that)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Returns `true` when [transcript] is a spoken command to cancel/discard the current
+     * voice utterance — either as a standalone cancel phrase (with optional leading fillers
+     * and trailing "please") or as an explicit self-cancel suffix at the very end of a longer
+     * draft (e.g. "Deploy to prod, wait, scratch that.").
+     *
+     * Guards against false positives such as `"cancel the order"`, `"please cancel that deployment"`,
+     * `"never mind the warning, fix X"`, and `"don't forget it"` / `"do not forget that"`.
+     */
+    fun isCancelUtteranceCommand(transcript: String): Boolean {
+        var cleaned = transcript.trim().trimStart('"', '\'', '“', '‘')
+        if (cleaned.isEmpty()) return false
+
+        cleaned = CANCEL_TRAILING_PUNCT_REGEX.replace(cleaned, "").trim()
+        if (cleaned.isEmpty()) return false
+
+        cleaned = CANCEL_TRAILING_PLEASE_REGEX.replace(cleaned, "").trim()
+        cleaned = CANCEL_TRAILING_PUNCT_REGEX.replace(cleaned, "").trim()
+        if (cleaned.isEmpty()) return false
+
+        if (NEGATED_CANCEL_GUARD_REGEX.containsMatchIn(cleaned)) {
+            return false
+        }
+
+        var standalone = cleaned
+        for (i in 0 until 6) {
+            val match = CANCEL_LEADING_FILLER_REGEX.find(standalone) ?: break
+            standalone = standalone.substring(match.range.last + 1).trimStart()
+            if (standalone.isEmpty()) break
+        }
+        if (standalone.isNotEmpty() && STANDALONE_CANCEL_REGEX.matches(standalone)) {
+            return true
+        }
+
+        return TRAILING_CANCEL_SUFFIX_REGEX.containsMatchIn(cleaned)
+    }
+
     /**
      * Parses a spoken "switch/open/show/go to chat|thread|tab|session <target>" command.
      * Returns the trimmed non-empty target query, or `null` for normal messages,

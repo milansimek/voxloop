@@ -148,12 +148,30 @@
     </svg>
   </button>
 
+  {#if isCurrent && (audio.isOutputActive || isAwaitingBody)}
+    <button
+      type="button"
+      class="vi-icon-sm vi-stop-btn"
+      aria-label={audio.queueIds.length > 0
+        ? `Stop playback and clear ${audio.queueIds.length} queued`
+        : 'Stop playback'}
+      title={audio.queueIds.length > 0
+        ? `Stop playback and clear ${audio.queueIds.length} queued`
+        : 'Stop playback'}
+      onclick={() => audio.stop()}
+    >
+      <svg width="12" height="12" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="9" height="9" rx="1.8" />
+      </svg>
+    </button>
+  {/if}
+
   <button
     type="button"
     class="vi-icon-sm"
     disabled={!hasAudio && !isAnnouncing && !isAwaitingBody && audio.queueIds.length === 0}
     aria-label="Skip to next queued clip"
-    title={audio.queueIds.length > 0 ? `Skip (${audio.queueIds.length} queued)` : 'Stop playback'}
+    title={audio.queueIds.length > 0 ? `Skip (${audio.queueIds.length} queued)` : 'Skip'}
     onclick={() => audio.skip()}
   >
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

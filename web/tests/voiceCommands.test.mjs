@@ -4,6 +4,7 @@ import { createServer } from 'vite';
 
 let viteServer;
 let parseSwitchChatCommand;
+let isCancelVoiceCommand;
 
 before(async () => {
   viteServer = await createServer({
@@ -14,6 +15,7 @@ before(async () => {
   });
   const mod = await viteServer.ssrLoadModule('/src/lib/voiceCommands.ts');
   parseSwitchChatCommand = mod.parseSwitchChatCommand;
+  isCancelVoiceCommand = mod.isCancelVoiceCommand;
 });
 
 after(async () => {
@@ -41,5 +43,90 @@ describe('parseSwitchChatCommand comma and punctuation tolerance', () => {
     assert.equal(parseSwitchChatCommand('Switch, chat, to'), null);
     assert.equal(parseSwitchChatCommand('Switch, chat, please'), null);
     assert.equal(parseSwitchChatCommand('Open, chat:'), null);
+  });
+});
+
+describe('isCancelVoiceCommand', () => {
+  it('matches standalone cancel utterances with optional leading fillers, trailing please, and punctuation', () => {
+    const positives = [
+      'cancel',
+      'Cancel.',
+      'cancel that',
+      'Cancel this!',
+      'cancel it',
+      'cancel message',
+      'cancel the message',
+      'scratch that',
+      'never mind',
+      'nevermind',
+      'forget it',
+      'forget that',
+      'discard',
+      'discard that',
+      'discard message',
+      'abort',
+      'abort that',
+      'abort message',
+      'disregard',
+      'disregard that',
+      'ignore that',
+      'Oh, cancel that please.',
+      'Uh, wait, actually scratch that!',
+      'Um, sorry, never mind.',
+      'No, forget it.',
+      'Okay, discard message, please.',
+      'Well, disregard that.',
+      'Hey VoxLoop, cancel the message!',
+    ];
+    for (const phrase of positives) {
+      assert.equal(isCancelVoiceCommand(phrase), true, `expected cancel match for "${phrase}"`);
+    }
+  });
+
+  it('matches trailing self-cancel suffixes at the end of a longer spoken draft', () => {
+    const positives = [
+      'Scotty, deploy the build, cancel that.',
+      'Check the logs, wait, cancel this please!',
+      'Tell Alex to restart nginx — cancel message',
+      'Update the staging branch, actually cancel the message.',
+      'Send the report to finance, scratch that.',
+      'Ask the agent about the PR, never mind.',
+      'Check server load, nevermind!',
+      'Run the migration now, actually forget it.',
+      'Open the dashboard, forget that please.',
+      'Deploy to prod, wait, discard that.',
+      'Send to Scotty, discard message.',
+      'Check the tests, abort message.',
+      'Run the build again, disregard that.',
+    ];
+    for (const phrase of positives) {
+      assert.equal(isCancelVoiceCommand(phrase), true, `expected trailing cancel for "${phrase}"`);
+    }
+  });
+
+  it('rejects normal messages, trailing objects, and "don\'t / do not forget it/that"', () => {
+    const negatives = [
+      '',
+      '   ',
+      'cancel the order',
+      'please cancel that deployment',
+      'never mind the warning, fix the build',
+      "don't forget it",
+      "Don't forget it.",
+      "don't forget that",
+      'do not forget it',
+      'do not forget that',
+      "Hey Scotty, don't forget it please.",
+      'Oh, wait, do not forget that.',
+      'can you cancel the job?',
+      'Tell the user to cancel.',
+      'Please discard the old cache files',
+      'We should abort the migration if tests fail',
+      'Scratch that itch later',
+      'Ignore that warning and keep going',
+    ];
+    for (const phrase of negatives) {
+      assert.equal(isCancelVoiceCommand(phrase), false, `expected non-cancel for "${phrase}"`);
+    }
   });
 });

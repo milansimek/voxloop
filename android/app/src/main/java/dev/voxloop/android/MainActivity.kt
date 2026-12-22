@@ -59,6 +59,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micLevelBar: MicLevelBarView
     private lateinit var tvListenStatus: TextView
     private lateinit var tvListenSubtitle: TextView
+    private lateinit var btnQuickStopCancel: TextView
     private lateinit var btnBubbleToggle: View
     private lateinit var ivBubbleToggle: ImageView
     private lateinit var btnSettings: View
@@ -74,6 +75,7 @@ class MainActivity : AppCompatActivity() {
     private var webViewPageLoaded: Boolean = false
     private var pendingSharedAttachmentJson: String? = null
     private var lastDispatchedChatSwitchSeq: Long = 0L
+    private var lastDispatchedNativeState: NativeBridgeStateSnapshot? = null
     private var settingsDialog: BottomSheetDialog? = null
     private var settingsSheetView: View? = null
     private var suppressBubbleSwitchListener = false
@@ -245,6 +247,7 @@ class MainActivity : AppCompatActivity() {
         micLevelBar = findViewById(R.id.micLevelBar)
         tvListenStatus = findViewById(R.id.tvListenStatus)
         tvListenSubtitle = findViewById(R.id.tvListenSubtitle)
+        btnQuickStopCancel = findViewById(R.id.btnQuickStopCancel)
         btnBubbleToggle = findViewById(R.id.btnBubbleToggle)
         ivBubbleToggle = findViewById(R.id.ivBubbleToggle)
         btnSettings = findViewById(R.id.btnSettings)
@@ -284,6 +287,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 webViewPageLoaded = false
+                lastDispatchedNativeState = null
                 releaseWebMicIfActive()
                 injectNativeBootstrap(view)
             }
@@ -292,6 +296,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 webViewPageLoaded = true
                 injectNativeBootstrap(view)
+                maybeDispatchNativeStateToWebView(VoxLoopStateBus.state.value, force = true)
                 val pendingJson = pendingSharedAttachmentJson
                 if (pendingJson != null) {
                     pendingSharedAttachmentJson = null
@@ -435,6 +440,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        btnQuickStopCancel.setOnClickListener {
+            val state = VoxLoopStateBus.state.value
+            when {
+                state.isPlayingTts -> {
+                    VoxLoopForegroundService.stopTtsPlayback(this, clearQueue = true)
+                }
+                (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) || state.transcribing -> {
+                    VoxLoopForegroundService.cancelHandsFreeUtterance(this)
+                }
+            }
+        }
+
         btnBubbleToggle.setOnClickListener {
             if (!prefs.isConfigured()) {
                 openSettingsSheet()
@@ -499,6 +516,7 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     VoxLoopStateBus.state.collect { state ->
                         renderTopControlBar(state)
+                        maybeDispatchNativeStateToWebView(state)
                     }
                 }
                 launch {
@@ -571,6 +589,22 @@ class MainActivity : AppCompatActivity() {
             isConfigured = prefs.isConfigured(),
             silenceTimeoutMs = prefs.silenceTimeoutMs,
         )
+
+        when {
+            state.isPlayingTts -> {
+                btnQuickStopCancel.setText(R.string.action_stop_short)
+                btnQuickStopCancel.contentDescription = getString(R.string.action_stop_speaking)
+                btnQuickStopCancel.visibility = View.VISIBLE
+            }
+            (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) || state.transcribing -> {
+                btnQuickStopCancel.setText(R.string.action_cancel_short)
+                btnQuickStopCancel.contentDescription = getString(R.string.action_cancel_utterance)
+                btnQuickStopCancel.visibility = View.VISIBLE
+            }
+            else -> {
+                btnQuickStopCancel.visibility = View.GONE
+            }
+        }
     }
 
     private fun syncUiWithConfiguration(reloadWebView: Boolean) {
@@ -1128,6 +1162,29 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js, null)
     }
 
+    private fun maybeDispatchNativeStateToWebView(
+        state: VoxLoopServiceState,
+        force: Boolean = false,
+    ) {
+        if (isFinishing || isDestroyed || !::webView.isInitialized || !webViewPageLoaded || loadedServerUrl.isEmpty()) {
+            return
+        }
+        val snapshot = state.toNativeBridgeSnapshot()
+        if (!force && snapshot == lastDispatchedNativeState) {
+            return
+        }
+        lastDispatchedNativeState = snapshot
+        val quotedJson = JSONObject.quote(snapshot.toJsonString())
+        val js = """
+            (function() {
+              try {
+                window.dispatchEvent(new CustomEvent('voxloop:native-state-changed', { detail: JSON.parse($quotedJson) }));
+              } catch (e) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
     private fun handleNativeSettingSideEffects(result: NativeSettingUpdateResult.Applied) {
         if (isFinishing || isDestroyed) return
         when (result.key) {
@@ -1271,6 +1328,21 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun isAlwaysListening(): Boolean = VoxLoopStateBus.state.value.alwaysListening
+
+        @JavascriptInterface
+        fun stopSpeaking(): Boolean {
+            return VoxLoopForegroundService.stopTtsPlayback(this@MainActivity, clearQueue = true)
+        }
+
+        @JavascriptInterface
+        fun cancelHandsFreeUtterance(): Boolean {
+            return VoxLoopForegroundService.cancelHandsFreeUtterance(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun getNativeState(): String {
+            return VoxLoopStateBus.state.value.toNativeBridgeSnapshot().toJsonString()
+        }
 
         @JavascriptInterface
         fun setWebMicActive(active: Boolean) {

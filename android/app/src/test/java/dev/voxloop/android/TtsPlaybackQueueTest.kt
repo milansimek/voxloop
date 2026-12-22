@@ -735,6 +735,72 @@ class TtsPlaybackQueueTest {
         assertEquals((base / 0.5f).toLong(), TtsAudioPlayer.effectiveMaxClipPlayMs(0.1f))
     }
 
+    @Test
+    fun clearAllStopsActiveClipCancelsQueuedItemsAndClearsCurrentMessageId() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val started = Collections.synchronizedList(mutableListOf<String>())
+            val finished = Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
+            val m1Started = CompletableDeferred<Unit>()
+            val allFinished = CompletableDeferred<Unit>()
+            val stopCalls = AtomicInteger(0)
+            val activeStopper = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+
+            val queue = TtsPlaybackQueue(
+                scope = scope,
+                breathDelayMs = 0L,
+                onStopActiveClip = {
+                    stopCalls.incrementAndGet()
+                    activeStopper.getAndSet(null)?.invoke()
+                },
+                onItemFinished = { id, cancelled ->
+                    finished.add(id to cancelled)
+                    if (finished.size == 2) allFinished.complete(Unit)
+                },
+                playClip = { url, _, awaitGateOpen ->
+                    awaitGateOpen()
+                    started.add(url)
+                    if (url == "/audio/m1.ogg") {
+                        kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+                            val done = java.util.concurrent.atomic.AtomicBoolean(false)
+                            lateinit var stopper: () -> Unit
+                            stopper = {
+                                if (done.compareAndSet(false, true)) {
+                                    activeStopper.compareAndSet(stopper, null)
+                                    if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                                }
+                            }
+                            activeStopper.set(stopper)
+                            cont.invokeOnCancellation { stopper() }
+                            m1Started.complete(Unit)
+                        }
+                    }
+                },
+            )
+
+            assertEquals(null, queue.currentMessageId())
+            queue.enqueueMessage("m1", introAudioUrl = null, bodyAudioUrl = "/audio/m1.ogg")
+            queue.enqueueMessage("m2", introAudioUrl = null, bodyAudioUrl = "/audio/m2.ogg")
+
+            withTimeout(2_000L) { m1Started.await() }
+            assertEquals("m1", queue.currentMessageId())
+            assertTrue(queue.hasActiveOrQueuedItems())
+
+            queue.clearAll()
+
+            withTimeout(2_000L) { allFinished.await() }
+            delay(30L)
+            assertEquals(1, stopCalls.get())
+            assertEquals(null, queue.currentMessageId())
+            assertFalse(queue.hasActiveOrQueuedItems())
+            assertEquals(listOf("/audio/m1.ogg"), started)
+            assertEquals(listOf("m1" to true, "m2" to true), finished)
+            queue.release()
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun silenceFrame(): ShortArray = ShortArray(VadStateMachine.FRAME_SAMPLES)
 
     private fun speechFrame(amplitude: Double = 0.25): ShortArray {

@@ -1,5 +1,9 @@
 <script lang="ts">
   import { resolveAttachmentUrl } from '../lib/api';
+  import {
+    cancelAndroidNativeVadUtterance,
+    type NativeAndroidLiveState,
+  } from '../lib/androidBridge';
   import { formatTime, type AudioQueue } from '../lib/audio.svelte';
   import { formatMatchReason, type PttController } from '../lib/ptt.svelte';
   import type { VoxLoopStore } from '../lib/store.svelte';
@@ -25,12 +29,16 @@
     vad,
     audio,
     compactChat = false,
+    nativeState = null,
+    onCancelHandsFree,
   }: {
     store: VoxLoopStore;
     ptt: PttController;
     vad: ContinuousVadEngine;
     audio: AudioQueue;
     compactChat?: boolean;
+    nativeState?: NativeAndroidLiveState | null;
+    onCancelHandsFree?: () => void;
   } = $props();
 
   let draftText = $state('');
@@ -347,6 +355,27 @@
       (ptt.previewMode !== 'dispatch' || Boolean(ptt.selectedTarget)),
   );
 
+  const nativeVadSpeaking = $derived(
+    store.nativeAndroidRuntime &&
+      (nativeState?.vadPhase ?? '').trim().toUpperCase() === 'SPEAKING',
+  );
+  const nativeVadTranscribing = $derived(
+    store.nativeAndroidRuntime && Boolean(nativeState?.transcribing),
+  );
+  const nativeVadActive = $derived(nativeVadSpeaking || nativeVadTranscribing);
+  const webHandsFreeActive = $derived(
+    !store.nativeAndroidRuntime &&
+      (vad.phase === 'speaking' ||
+        store.handsFreePhase === 'transcribing' ||
+        store.handsFreePhase === 'sending'),
+  );
+  const canCancelHandsFree = $derived(webHandsFreeActive || nativeVadActive);
+  const showHandsFreeBar = $derived(
+    store.nativeAndroidRuntime
+      ? nativeVadActive || Boolean(store.handsFreeNotice)
+      : vad.active || Boolean(store.handsFreeNotice),
+  );
+
   const handsFreeStatus = $derived.by((): {
     label: string;
     tone: 'idle' | 'listening' | 'speaking' | 'busy' | 'gated' | 'warn' | 'error';
@@ -361,6 +390,15 @@
               ? 'warn'
               : 'listening',
       };
+    }
+    if (store.nativeAndroidRuntime) {
+      if (nativeVadTranscribing) {
+        return { label: 'Transcribing…', tone: 'busy' };
+      }
+      if (nativeVadSpeaking) {
+        return { label: 'Hearing you…', tone: 'speaking' };
+      }
+      return { label: 'Off', tone: 'idle' };
     }
     if (store.handsFreePhase === 'sending') {
       return { label: 'Sending…', tone: 'busy' };
@@ -402,6 +440,24 @@
     if (store.nativeAndroidRuntime) return;
     store.clearHandsFreeNotice();
     void vad.toggle();
+  }
+
+  function handleCancelHandsFree() {
+    if (onCancelHandsFree) {
+      onCancelHandsFree();
+      return;
+    }
+    if (store.nativeAndroidRuntime) {
+      if (cancelAndroidNativeVadUtterance()) {
+        store.setHandsFreeNotice('Cancelled', 'info', 1800);
+      }
+      return;
+    }
+    const storeCancelled = store.cancelHandsFreeUtterance();
+    const vadCancelled = vad.cancelCurrentUtterance();
+    if (!storeCancelled && vadCancelled) {
+      store.setHandsFreeNotice('Cancelled', 'info', 1800);
+    }
   }
 
   function switchMode(mode: ComposerMode) {
@@ -722,18 +778,30 @@
 {/snippet}
 
 {#snippet statusAndAttachments()}
-  {#if !store.nativeAndroidRuntime && (vad.active || store.handsFreeNotice)}
+  {#if showHandsFreeBar}
     <div class="vi-hf-bar" data-tone={handsFreeStatus.tone} role="status" aria-live="polite">
       <div class="vi-hf-bar-left">
         <span
           class="vi-hf-dot"
           data-tone={handsFreeStatus.tone}
-          style={`transform: scale(${(1 + vad.micLevel * 0.4).toFixed(2)})`}
+          style={`transform: scale(${(1 + (store.nativeAndroidRuntime ? 0 : vad.micLevel) * 0.4).toFixed(2)})`}
           aria-hidden="true"
         ></span>
         <span class="vi-hf-status-text">{handsFreeStatus.label}</span>
       </div>
       <div class="vi-hf-bar-right">
+        {#if canCancelHandsFree}
+          <button
+            type="button"
+            class="vi-hf-cancel-btn"
+            aria-label="Cancel voice message"
+            title="Cancel current voice message (Esc)"
+            onclick={handleCancelHandsFree}
+          >
+            <span aria-hidden="true">✕</span>
+            <span>Cancel</span>
+          </button>
+        {/if}
         {#if store.stickyTarget}
           <span
             class="vi-sticky-pill"
@@ -764,7 +832,7 @@
             Only my voice
           </span>
         {/if}
-        {#if vad.active && (vad.phase === 'listening' || vad.phase === 'speaking')}
+        {#if !store.nativeAndroidRuntime && vad.active && (vad.phase === 'listening' || vad.phase === 'speaking')}
           <span class="vi-hf-meter" aria-hidden="true">
             {#each handsFreeBars as h}
               <i style={`height: ${Math.round(h * 12)}px`}></i>

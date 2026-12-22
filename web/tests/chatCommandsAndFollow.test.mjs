@@ -158,7 +158,7 @@ function installMockFetch() {
     if (urlStr.includes('/dispatch/match')) {
       const payload =
         typeof mockHandlers.matchDispatch === 'function'
-          ? await mockHandlers.matchDispatch(parsedBody)
+          ? await mockHandlers.matchDispatch(parsedBody, init)
           : {
               matched: null,
               candidates: [],
@@ -1336,6 +1336,148 @@ describe('Bare-session-name chat switching', () => {
       assert.equal(dispatches[1].body.peer, 'voxloop');
       assert.equal(dispatches[1].body.text, 'check routing.');
       assert.equal(store.activeThreadPeer, 'voxloop');
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('store.cancelHandsFreeUtterance() aborts in-flight transcribe/match, clears queue, and never dispatches', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.sessions = async () => [scotty];
+
+    const store = new VoxLoopStore();
+    try {
+      store.sessions = [scotty];
+      store.openChatView('scotty');
+      fetchLog = [];
+
+      let observedSignal = null;
+      let signalAborted = false;
+      let resolveTranscribe;
+      mockHandlers.transcribe = ({ init }) =>
+        new Promise((resolve, reject) => {
+          observedSignal = init.signal;
+          init.signal?.addEventListener(
+            'abort',
+            () => {
+              signalAborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+          resolveTranscribe = resolve;
+        });
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(4);
+
+      assert.equal(store.handsFreePhase, 'transcribing');
+      assert.ok(observedSignal, 'transcribeAudio should receive an AbortSignal');
+
+      const cancelled = store.cancelHandsFreeUtterance();
+      assert.equal(cancelled, true);
+      assert.equal(signalAborted, true, 'in-flight transcribe request must be aborted');
+      assert.equal(store.handsFreePhase, 'idle');
+      assert.equal(store.handsFreePendingTranscript, '');
+      assert.equal(store.handsFreeNotice?.text, 'Cancelled');
+
+      // Even if a late resolver fired, nothing is dispatched and queued utterance was cleared
+      resolveTranscribe?.({
+        text: 'Deploy everything now',
+        inference_ms: 20,
+        duration_ms: 800,
+        language: 'en',
+      });
+      await flushMicrotasks(12);
+
+      assert.equal(
+        fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
+        false,
+      );
+      assert.equal(
+        fetchLog.filter((req) => req.url.includes('/transcribe')).length,
+        1,
+        'queued second utterance must be cleared without retrying or transcribing',
+      );
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('spoken "cancel that" and trailing "scratch that" abort Hands-Free without calling /dispatch/send', async () => {
+    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+    mockHandlers.sessions = async () => [scotty];
+
+    const store = new VoxLoopStore();
+    try {
+      store.sessions = [scotty];
+      store.openChatView('scotty');
+      fetchLog = [];
+
+      // 1. Standalone "Cancel that."
+      mockHandlers.transcribe = async () => ({
+        text: 'Cancel that.',
+        inference_ms: 18,
+        duration_ms: 500,
+        language: 'en',
+      });
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(15);
+
+      assert.equal(store.handsFreePhase, 'idle');
+      assert.equal(store.handsFreeNotice?.text, 'Cancelled');
+      assert.equal(
+        fetchLog.some(
+          (req) =>
+            req.url.includes('/dispatch/match') ||
+            req.url.endsWith('/dispatch/send') ||
+            req.url.includes('/reply'),
+        ),
+        false,
+      );
+
+      // 2. Trailing self-cancel suffix
+      mockHandlers.transcribe = async () => ({
+        text: 'Tell Scotty to deploy to prod, actually scratch that.',
+        inference_ms: 24,
+        duration_ms: 1400,
+        language: 'en',
+      });
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(15);
+
+      assert.equal(store.handsFreeNotice?.text, 'Cancelled');
+      assert.equal(
+        fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
+        false,
+      );
+
+      // 3. Guarded phrase "Don't forget it." still dispatches normally
+      mockHandlers.transcribe = async () => ({
+        text: "Don't forget it.",
+        inference_ms: 20,
+        duration_ms: 700,
+        language: 'en',
+      });
+      mockHandlers.matchDispatch = async () => ({
+        matched: null,
+        candidates: [],
+        address_phrase: null,
+        cleaned_body: "Don't forget it.",
+        explicit_address: false,
+        routed_by: 'none',
+      });
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(15);
+
+      const dispatches = fetchLog.filter((req) => req.url.endsWith('/dispatch/send'));
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].body.peer, 'scotty');
+      assert.equal(dispatches[0].body.text, "Don't forget it.");
     } finally {
       store.destroy();
     }

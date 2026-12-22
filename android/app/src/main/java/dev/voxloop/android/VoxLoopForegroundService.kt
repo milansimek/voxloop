@@ -30,16 +30,20 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -152,6 +156,8 @@ class VoxLoopForegroundService : Service() {
     private var manualRecording = false
     private var activeTranscriptions = 0
     @Volatile private var activeRecordingStartedElapsedMs: Long = 0L
+    private val activeUtteranceJobsLock = Any()
+    private val activeUtteranceJobs = LinkedHashSet<Job>()
 
     private val pendingRecordingAttachmentLock = Any()
     private val pendingRecordingAttachmentIds = ArrayList<String>()
@@ -295,7 +301,12 @@ class VoxLoopForegroundService : Service() {
                         fields = mapOf("playing" to playing),
                     )
                 }
-                VoxLoopStateBus.update { it.copy(isPlayingTts = playing) }
+                VoxLoopStateBus.update {
+                    it.copy(
+                        isPlayingTts = playing,
+                        playingMessageId = if (playing) messageId else null,
+                    )
+                }
                 if (playing && messageId != null) {
                     val pendingPopover = takePendingPopover(messageId)
                     mainHandler.post {
@@ -423,6 +434,18 @@ class VoxLoopForegroundService : Service() {
                 val active = intent.getBooleanExtra(EXTRA_WEB_MIC_ACTIVE, false)
                 updateWebMicActiveState(active = active, resumeVadIfNeeded = false)
             }
+            ACTION_CANCEL_HANDS_FREE -> {
+                if (hasStartedForeground) {
+                    cancelHandsFreeUtterance()
+                    return START_STICKY
+                }
+            }
+            ACTION_STOP_TTS -> {
+                if (hasStartedForeground) {
+                    stopTtsPlayback(clearQueue = intent.getBooleanExtra(EXTRA_CLEAR_QUEUE, true))
+                    return START_STICKY
+                }
+            }
         }
 
         if (!prefs.isConfigured()) {
@@ -523,6 +546,10 @@ class VoxLoopForegroundService : Service() {
         }
         if (intent?.action == ACTION_STOP_MANUAL_RECORDING_AND_SEND) {
             stopManualRecordingAndSend()
+        } else if (intent?.action == ACTION_CANCEL_HANDS_FREE) {
+            cancelHandsFreeUtterance()
+        } else if (intent?.action == ACTION_STOP_TTS) {
+            stopTtsPlayback(clearQueue = intent.getBooleanExtra(EXTRA_CLEAR_QUEUE, true))
         } else if (isSharedRecordingAction) {
             val sharedUri = intent?.data ?: intent?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
             val sharedMime = intent?.getStringExtra(EXTRA_SHARED_MIME)
@@ -777,7 +804,7 @@ class VoxLoopForegroundService : Service() {
         pendingAttachmentUploadJob: Job? = null,
     ) {
         beginTranscription()
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             handleCapturedUtterance(
                 wavBytes = wavBytes,
                 isPtt = isPtt,
@@ -785,9 +812,98 @@ class VoxLoopForegroundService : Service() {
                 pendingAttachmentUploadJob = pendingAttachmentUploadJob,
             )
         }
+        synchronized(activeUtteranceJobsLock) {
+            activeUtteranceJobs.add(job)
+        }
         job.invokeOnCompletion {
+            synchronized(activeUtteranceJobsLock) {
+                activeUtteranceJobs.remove(job)
+            }
             endTranscription()
         }
+        job.start()
+    }
+
+    fun cancelHandsFreeUtterance(): Boolean {
+        val prevState = VoxLoopStateBus.state.value
+        val wasSpeakingBefore = vadSpeaking || prevState.vadPhase == VadPhase.SPEAKING
+        val vadDiscarded = vadRecorder.cancelActiveUtterance()
+        val jobsToCancel = synchronized(activeUtteranceJobsLock) {
+            val copy = activeUtteranceJobs.toList()
+            activeUtteranceJobs.clear()
+            copy
+        }
+        var cancelledJob = false
+        for (job in jobsToCancel) {
+            if (job.isActive) {
+                cancelledJob = true
+                job.cancel(CancellationException("Cancelled by user"))
+            }
+        }
+        val wasActive = vadDiscarded ||
+            cancelledJob ||
+            wasSpeakingBefore ||
+            prevState.transcribing
+        activeRecordingStartedElapsedMs = 0L
+        updateVadSpeaking(false)
+        val nextPhase = if (vadRecorder.isRunning()) {
+            if (ourTtsPlaying.get()) VadPhase.ECHO_GATED else VadPhase.LISTENING
+        } else {
+            VadPhase.IDLE
+        }
+        VoxLoopStateBus.update { st ->
+            st.copy(
+                vadPhase = if (st.manualRecording) st.vadPhase else nextPhase,
+                micLevel = if (st.manualRecording) st.micLevel else 0f,
+                transcribing = false,
+                lastRouteLabel = if (wasActive) "Cancelled" else st.lastRouteLabel,
+                error = null,
+            )
+        }
+        if (wasActive) {
+            emitDiagnosticAsync(
+                event = "hands_free_utterance_cancelled",
+                fields = mapOf(
+                    "vadDiscarded" to vadDiscarded,
+                    "cancelledJobs" to jobsToCancel.size,
+                ),
+            )
+        }
+        maybeUpdateNotification(force = true)
+        return wasActive
+    }
+
+    fun stopTtsPlayback(clearQueue: Boolean = true): Boolean {
+        if (!::ttsPlayer.isInitialized) return false
+        val currentId = ttsPlayer.currentMessageId()
+        val hadActiveOrQueued = ttsPlayer.hasActiveOrQueuedItems() || ourTtsPlaying.get()
+        if (!hadActiveOrQueued) {
+            return false
+        }
+        if (clearQueue || currentId == null) {
+            clearPendingPopovers()
+            ttsPlayer.clearAll()
+            ourTtsPlaying.set(false)
+            vadRecorder.setTtsPlaying(false)
+            VoxLoopStateBus.update { it.copy(isPlayingTts = false, playingMessageId = null) }
+            mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
+        } else {
+            removePendingPopover(currentId)
+            ttsPlayer.cancelMessage(currentId)
+            ourTtsPlaying.set(false)
+            vadRecorder.setTtsPlaying(false)
+            VoxLoopStateBus.update { it.copy(isPlayingTts = false, playingMessageId = null) }
+            mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = currentId) }
+        }
+        emitDiagnosticAsync(
+            event = "tts_stopped_by_user",
+            fields = mapOf(
+                "clearQueue" to clearQueue,
+                "messageId" to currentId,
+            ),
+        )
+        maybeUpdateNotification(force = true)
+        return true
     }
 
     private fun startRecordingWithSharedFile(
@@ -1152,6 +1268,8 @@ class VoxLoopForegroundService : Service() {
                     onStartManualRecording = { startManualRecording() },
                     onStopManualRecordingAndSend = { stopManualRecordingAndSend() },
                     onCancelManualRecording = { cancelManualRecording() },
+                    onCancelHandsFreeUtterance = { cancelHandsFreeUtterance() },
+                    onStopTtsPlayback = { stopTtsPlayback(clearQueue = true) },
                     onCameraCaptureRequested = { onCameraCaptureRequested() },
                     hasPendingScreenshotAttachment = { hasAnyPendingScreenshotAttachment() },
                     onOpenPopoverUrl = { label, url -> openPopoverLinkOnMainThread(label, url) },
@@ -2395,6 +2513,7 @@ class VoxLoopForegroundService : Service() {
         var speakerScore: Double? = null
         try {
             val result = apiClient.transcribeWav(serverUrl, token, wavBytes, isPtt = isPtt)
+            coroutineContext.ensureActive()
             transcribedLen = result.text.length
             speakerScore = result.speakerScore
             if (result.speakerRejected) {
@@ -2460,9 +2579,35 @@ class VoxLoopForegroundService : Service() {
                 return
             }
 
+            if (VoiceCommandParser.isCancelUtteranceCommand(transcript)) {
+                clearPendingRecordingAttachments()
+                emitDiagnosticAsync(
+                    event = "vad_utterance_result",
+                    fields = mapOf(
+                        "isPtt" to isPtt,
+                        "textLen" to transcript.length,
+                        "speakerRejected" to false,
+                        "speakerScore" to result.speakerScore,
+                        "routeOutcome" to "cancelled_by_voice",
+                        "error" to null,
+                    ),
+                )
+                VoxLoopStateBus.update {
+                    it.copy(
+                        transcribing = false,
+                        lastTranscript = "",
+                        lastRouteLabel = "Cancelled",
+                        error = null,
+                    )
+                }
+                maybeUpdateNotification(force = true)
+                return
+            }
+
             val switchQuery = VoiceCommandParser.parseSwitchChatCommand(transcript)
             if (switchQuery != null) {
                 val matched = apiClient.matchDispatchTarget(serverUrl, token, switchQuery)
+                coroutineContext.ensureActive()
                 if (matched != null) {
                     performChatSwitch(
                         transcript = transcript,
@@ -2580,6 +2725,7 @@ class VoxLoopForegroundService : Service() {
                 floatingBubble?.setScreenshotAttached(attached = false)
             }
 
+            coroutineContext.ensureActive()
             val routeLabel = routeTranscript(
                 serverUrl = serverUrl,
                 token = token,
@@ -2610,6 +2756,18 @@ class VoxLoopForegroundService : Service() {
                     error = null,
                 )
             }
+        } catch (err: CancellationException) {
+            if (isPtt) {
+                clearPendingRecordingAttachments()
+            }
+            VoxLoopStateBus.update {
+                it.copy(
+                    transcribing = false,
+                    lastRouteLabel = "Cancelled",
+                    error = null,
+                )
+            }
+            throw err
         } catch (err: Exception) {
             Log.w(TAG, "Utterance pipeline failed (isPtt=$isPtt)", err)
             val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "Voice send failed"
@@ -2868,12 +3026,18 @@ class VoxLoopForegroundService : Service() {
         notificationManager.createNotificationChannel(alertsChannel)
     }
 
+    private fun notificationSlot2Mode(state: VoxLoopServiceState): String = when {
+        (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) || state.transcribing -> "cancel"
+        state.isPlayingTts -> "stop_tts"
+        else -> if (state.floatingBubbleVisible) "hide_bubble" else "show_bubble"
+    }
+
     private fun maybeUpdateNotification(force: Boolean = false) {
         if (serviceDestroyed || !::notificationManager.isInitialized) return
         val state = VoxLoopStateBus.state.value
-        val summary = state.statusSummary()
-        if (!force && summary == lastNotificationSummary) return
-        lastNotificationSummary = summary
+        val dedupeKey = "${state.statusSummary()}|listen=${state.alwaysListening}|slot2=${notificationSlot2Mode(state)}"
+        if (!force && dedupeKey == lastNotificationSummary) return
+        lastNotificationSummary = dedupeKey
         runCatching {
             notificationManager.notify(LIVE_NOTIFICATION_ID, buildLiveNotification(state))
         }.onFailure { err ->
@@ -2907,19 +3071,50 @@ class VoxLoopForegroundService : Service() {
             getString(R.string.action_listen)
         }
 
-        val toggleBubbleIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
-            action = ACTION_TOGGLE_FLOATING_BUBBLE
-        }
-        val toggleBubblePending = PendingIntent.getService(
-            this,
-            103,
-            toggleBubbleIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val toggleBubbleLabel = if (state.floatingBubbleVisible) {
-            getString(R.string.action_hide_bubble)
-        } else {
-            getString(R.string.action_show_bubble)
+        val slot2Label: String
+        val slot2Pending: PendingIntent
+        when {
+            (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) || state.transcribing -> {
+                val cancelIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
+                    action = ACTION_CANCEL_HANDS_FREE
+                }
+                slot2Label = getString(R.string.action_cancel_utterance)
+                slot2Pending = PendingIntent.getService(
+                    this,
+                    104,
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            state.isPlayingTts -> {
+                val stopTtsIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
+                    action = ACTION_STOP_TTS
+                    putExtra(EXTRA_CLEAR_QUEUE, true)
+                }
+                slot2Label = getString(R.string.action_stop_speaking)
+                slot2Pending = PendingIntent.getService(
+                    this,
+                    105,
+                    stopTtsIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            else -> {
+                val toggleBubbleIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
+                    action = ACTION_TOGGLE_FLOATING_BUBBLE
+                }
+                slot2Label = if (state.floatingBubbleVisible) {
+                    getString(R.string.action_hide_bubble)
+                } else {
+                    getString(R.string.action_show_bubble)
+                }
+                slot2Pending = PendingIntent.getService(
+                    this,
+                    103,
+                    toggleBubbleIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
         }
 
         val stopIntent = Intent(this, VoxLoopForegroundService::class.java).apply {
@@ -2943,7 +3138,7 @@ class VoxLoopForegroundService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPending)
             .addAction(0, toggleLabel, togglePending)
-            .addAction(0, toggleBubbleLabel, toggleBubblePending)
+            .addAction(0, slot2Label, slot2Pending)
             .addAction(0, getString(R.string.action_stop_service), stopPending)
             .build()
     }
@@ -3158,11 +3353,14 @@ class VoxLoopForegroundService : Service() {
         const val ACTION_SET_WEB_MIC_ACTIVE = "dev.voxloop.android.action.SET_WEB_MIC_ACTIVE"
         const val ACTION_START_SHARED_RECORDING = "dev.voxloop.android.action.START_SHARED_RECORDING"
         const val ACTION_STOP_MANUAL_RECORDING_AND_SEND = "dev.voxloop.android.action.STOP_MANUAL_RECORDING_AND_SEND"
+        const val ACTION_CANCEL_HANDS_FREE = "dev.voxloop.android.action.CANCEL_HANDS_FREE"
+        const val ACTION_STOP_TTS = "dev.voxloop.android.action.STOP_TTS"
         const val EXTRA_ENABLED = "extra_enabled"
         const val EXTRA_WEB_MIC_ACTIVE = "extra_web_mic_active"
         const val EXTRA_CLAIM_ACTIVE_SPEAKER = "extra_claim_active_speaker"
         const val EXTRA_SHARED_MIME = "extra_shared_mime"
         const val EXTRA_SHARED_TEXT_PREFIX = "extra_shared_text_prefix"
+        const val EXTRA_CLEAR_QUEUE = "extra_clear_queue"
 
         fun setWebMicActiveImmediateIfRunning(active: Boolean) {
             activeInstance?.updateWebMicActiveState(
@@ -3264,6 +3462,37 @@ class VoxLoopForegroundService : Service() {
                 action = ACTION_STOP_MANUAL_RECORDING_AND_SEND
             }
             safeStartForegroundService(context, intent, "stopManualRecordingAndSend")
+        }
+
+        fun cancelHandsFreeUtterance(context: Context): Boolean {
+            val runningInstance = activeInstance
+            if (runningInstance != null) {
+                return runningInstance.cancelHandsFreeUtterance()
+            }
+            if (!VoxLoopStateBus.state.value.serviceRunning) {
+                return false
+            }
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_CANCEL_HANDS_FREE
+            }
+            safeStartForegroundService(context, intent, "cancelHandsFreeUtterance")
+            return true
+        }
+
+        fun stopTtsPlayback(context: Context, clearQueue: Boolean = true): Boolean {
+            val runningInstance = activeInstance
+            if (runningInstance != null) {
+                return runningInstance.stopTtsPlayback(clearQueue = clearQueue)
+            }
+            if (!VoxLoopStateBus.state.value.serviceRunning) {
+                return false
+            }
+            val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                action = ACTION_STOP_TTS
+                putExtra(EXTRA_CLEAR_QUEUE, clearQueue)
+            }
+            safeStartForegroundService(context, intent, "stopTtsPlayback")
+            return true
         }
 
         private fun safeStartForegroundService(context: Context, intent: Intent, reason: String) {

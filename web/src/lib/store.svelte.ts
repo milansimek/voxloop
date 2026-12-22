@@ -42,6 +42,7 @@ import {
 } from './screenshotTrigger';
 import {
   isBareSessionAddress,
+  isCancelVoiceCommand,
   parseSwitchChatCommand,
   resolveMatchedSwitchSession,
 } from './voiceCommands';
@@ -686,6 +687,8 @@ export class VoxLoopStore {
   private handsFreeQueue: Array<{ wavBlob: Blob; snapshot: VoiceCaptureSnapshot }> = [];
   private handsFreeDraining = false;
   private handsFreeSentSeq = 0;
+  private handsFreeCancelGen = 0;
+  private handsFreeAbortController: AbortController | null = null;
   private externalVoiceCaptureProvider: (() => VoiceCaptureSnapshot | null) | null = null;
   private externalAudioPlaybackProvider: (() => ReadonlySet<string>) | null = null;
   private pttPollTimers: number[] = [];
@@ -1127,6 +1130,11 @@ export class VoxLoopStore {
     if (this.handsFreeNoticeTimer !== null) {
       window.clearTimeout(this.handsFreeNoticeTimer);
       this.handsFreeNoticeTimer = null;
+    }
+    this.handsFreeCancelGen += 1;
+    if (this.handsFreeAbortController) {
+      this.handsFreeAbortController.abort();
+      this.handsFreeAbortController = null;
     }
     this.handsFreeSpeakingSnapshot = null;
     this.handsFreeLockedCapture = null;
@@ -2463,6 +2471,31 @@ export class VoxLoopStore {
     }
   }
 
+  cancelHandsFreeUtterance(): boolean {
+    const hadWork = Boolean(
+      this.handsFreeSpeakingSnapshot ||
+        this.handsFreeLockedCapture ||
+        this.handsFreeQueue.length > 0 ||
+        this.handsFreeDraining ||
+        this.handsFreePhase !== 'idle' ||
+        this.handsFreeAbortController,
+    );
+    this.handsFreeCancelGen += 1;
+    if (this.handsFreeAbortController) {
+      this.handsFreeAbortController.abort();
+      this.handsFreeAbortController = null;
+    }
+    this.handsFreeQueue = [];
+    this.handsFreeSpeakingSnapshot = null;
+    this.handsFreeLockedCapture = null;
+    this.handsFreePendingTranscript = '';
+    this.handsFreePhase = 'idle';
+    if (hadWork && !this.disposed) {
+      this.setHandsFreeNotice('Cancelled', 'info', 1800);
+    }
+    return hadWork;
+  }
+
   enqueueHandsFreeUtterance(wavBlob: Blob, snapshot?: VoiceCaptureSnapshot): void {
     const captured = snapshot ?? this.handsFreeSpeakingSnapshot ?? this.captureVoiceTarget();
     this.handsFreeSpeakingSnapshot = null;
@@ -2484,12 +2517,14 @@ export class VoxLoopStore {
       while (this.handsFreeQueue.length > 0 && !this.disposed) {
         const nextItem = this.handsFreeQueue.shift();
         if (!nextItem) continue;
+        const gen = this.handsFreeCancelGen;
         this.handsFreeLockedCapture = nextItem.snapshot;
-        await this.processHandsFreeUtterance(nextItem.wavBlob, nextItem.snapshot);
+        await this.processHandsFreeUtterance(nextItem.wavBlob, nextItem.snapshot, gen);
       }
     } finally {
       this.handsFreeDraining = false;
       this.handsFreePhase = 'idle';
+      this.handsFreePendingTranscript = '';
       this.handsFreeLockedCapture = this.handsFreeSpeakingSnapshot;
     }
   }
@@ -2497,17 +2532,26 @@ export class VoxLoopStore {
   private async processHandsFreeUtterance(
     wavBlob: Blob,
     snapshot: VoiceCaptureSnapshot,
+    gen: number,
   ): Promise<void> {
+    const abortController = new AbortController();
+    this.handsFreeAbortController = abortController;
+    const isCancelled = () =>
+      this.disposed || gen !== this.handsFreeCancelGen || abortController.signal.aborted;
+
     this.handsFreePhase = 'transcribing';
     try {
+      if (isCancelled()) return;
       const res = await transcribeAudio(
         this.baseUrl,
         wavBlob,
         'utterance.wav',
         this.settings.stripFillers,
         true,
+        false,
+        abortController.signal,
       );
-      if (this.disposed) return;
+      if (isCancelled()) return;
 
       if (res.speaker_rejected) {
         const scorePart =
@@ -2521,15 +2565,27 @@ export class VoxLoopStore {
         return;
       }
 
-      const switchQuery = parseSwitchChatCommand(trimmed);
-      if (switchQuery) {
-        await this.handleVoiceSwitchChatCommand(switchQuery);
+      if (isCancelVoiceCommand(trimmed)) {
+        this.setHandsFreeNotice('Cancelled', 'info', 1800);
         return;
       }
 
+      const switchQuery = parseSwitchChatCommand(trimmed);
+      if (switchQuery) {
+        await this.handleVoiceSwitchChatCommand(switchQuery, abortController.signal, gen);
+        return;
+      }
+
+      if (isCancelled()) return;
       this.handsFreePhase = 'sending';
       this.handsFreePendingTranscript = trimmed;
-      const sent = await this.routeAndSendHandsFreeText(trimmed, snapshot);
+      const sent = await this.routeAndSendHandsFreeText(
+        trimmed,
+        snapshot,
+        abortController.signal,
+        gen,
+      );
+      if (isCancelled()) return;
       if (sent) {
         this.handsFreeSentSeq += 1;
         this.lastHandsFreeSent = {
@@ -2544,23 +2600,37 @@ export class VoxLoopStore {
         );
       }
     } catch (err) {
-      if (this.disposed) return;
+      if (
+        isCancelled() ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Transcription failed.';
       this.setHandsFreeNotice(msg, 'error', 3600);
     } finally {
-      if (!this.disposed) {
+      if (this.handsFreeAbortController === abortController) {
+        this.handsFreeAbortController = null;
+      }
+      if (!this.disposed && gen === this.handsFreeCancelGen) {
         this.handsFreePhase = 'idle';
         this.handsFreePendingTranscript = '';
       }
     }
   }
 
-  private async handleVoiceSwitchChatCommand(query: string): Promise<void> {
+  private async handleVoiceSwitchChatCommand(
+    query: string,
+    signal: AbortSignal,
+    gen: number,
+  ): Promise<void> {
+    const isCancelled = () => this.disposed || gen !== this.handsFreeCancelGen || signal.aborted;
     this.handsFreePhase = 'sending';
     this.handsFreePendingTranscript = query;
     try {
-      const match = await matchDispatchTarget(this.baseUrl, query);
-      if (this.disposed) return;
+      const match = await matchDispatchTarget(this.baseUrl, query, { signal });
+      if (isCancelled()) return;
       const matchedSession = resolveMatchedSwitchSession(match);
       if (matchedSession) {
         this.switchChatToSession(matchedSession);
@@ -2569,8 +2639,14 @@ export class VoxLoopStore {
         this.setHandsFreeNotice(msg, 'warn', 3500);
         this.showToast(msg, 'info');
       }
-    } catch {
-      if (this.disposed) return;
+    } catch (err) {
+      if (
+        isCancelled() ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = `No session matched "${query}"`;
       this.setHandsFreeNotice(msg, 'error', 3500);
       this.showToast(msg, 'error');
@@ -2590,7 +2666,12 @@ export class VoxLoopStore {
   private async routeAndSendHandsFreeText(
     trimmed: string,
     snapshot: VoiceCaptureSnapshot,
+    signal: AbortSignal,
+    gen: number,
   ): Promise<{ text: string; targetLabel: string | null } | null> {
+    const isCancelled = () => this.disposed || gen !== this.handsFreeCancelGen || signal.aborted;
+    if (isCancelled()) return null;
+
     const lockedReply = snapshot.replyMessage;
     const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
     const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
@@ -2600,11 +2681,13 @@ export class VoxLoopStore {
     if (!isReplyMode && snapshot.pinnedDispatchTarget) {
       let pinnedMatch: DispatchMatchResponse | null = null;
       try {
-        pinnedMatch = await matchDispatchTarget(this.baseUrl, trimmed);
-        if (this.disposed) return null;
+        pinnedMatch = await matchDispatchTarget(this.baseUrl, trimmed, { signal });
+        if (isCancelled()) return null;
       } catch {
+        if (isCancelled()) return null;
         // Matcher error should never block dispatching to a pinned target
       }
+      if (isCancelled()) return null;
       const bareTarget = isBareSessionAddress(pinnedMatch, hasPendingAttachments);
       if (bareTarget) {
         this.switchChatToSession(bareTarget);
@@ -2613,10 +2696,12 @@ export class VoxLoopStore {
       if (pinnedMatch?.explicit_address && pinnedMatch.matched) {
         const cleaned = (pinnedMatch.cleaned_body ?? '').trim();
         const body = hasPendingAttachments ? cleaned : cleaned || trimmed;
+        if (isCancelled()) return null;
         const ok = await this.dispatchToSession(pinnedMatch.matched.session, body, {
           silentToast: true,
           fromVoiceCommit: true,
         });
+        if (isCancelled()) return null;
         return ok
           ? {
               text: body,
@@ -2624,11 +2709,13 @@ export class VoxLoopStore {
             }
           : null;
       }
+      if (isCancelled()) return null;
       const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
       const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
         silentToast: true,
         fromVoiceCommit: true,
       });
+      if (isCancelled()) return null;
       return ok ? { text: trimmed, targetLabel } : null;
     }
 
@@ -2642,10 +2729,13 @@ export class VoxLoopStore {
           ? {
               activeNotifyPeer: lockedReply.agent_peer,
               activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at),
+              signal,
             }
-          : undefined;
+          : { signal };
       match = await matchDispatchTarget(this.baseUrl, trimmed, matchOpts);
+      if (isCancelled()) return null;
     } catch (err) {
+      if (isCancelled()) return null;
       // Matcher error should never block replying to a locked card or locked sticky target
       if (!isReplyMode && !snapshot.stickyTarget) {
         const msg = err instanceof Error ? err.message : 'Could not route spoken message.';
@@ -2656,8 +2746,10 @@ export class VoxLoopStore {
 
     if (!hadSessions) {
       await sessionsPromise;
+      if (isCancelled()) return null;
     }
 
+    if (isCancelled()) return null;
     const bareTarget = isBareSessionAddress(match, hasPendingAttachments);
     if (bareTarget) {
       this.switchChatToSession(bareTarget);
@@ -2668,17 +2760,20 @@ export class VoxLoopStore {
     if (match?.explicit_address && match.matched) {
       const cleaned = (match.cleaned_body ?? '').trim();
       const body = hasPendingAttachments ? cleaned : cleaned || trimmed;
+      if (isCancelled()) return null;
       if (isReplyMode && lockedReply && match.matched.session.peer === lockedReply.agent_peer) {
         const ok = await this.replyToLockedMessage(lockedReply, body, 'voice', {
           silentToast: true,
           fromVoiceCommit: true,
         });
+        if (isCancelled()) return null;
         return ok ? { text: body, targetLabel: lockedReply.label } : null;
       }
       const ok = await this.dispatchToSession(match.matched.session, body, {
         silentToast: true,
         fromVoiceCommit: true,
       });
+      if (isCancelled()) return null;
       return ok
         ? {
             text: body,
@@ -2689,6 +2784,7 @@ export class VoxLoopStore {
 
     // 2a. Unaddressed speech while a locked `ask` card was active replies to that `ask` card
     if (isWaitingAsk && lockedReply) {
+      if (isCancelled()) return null;
       if (!this.canCommitLockedReply(lockedReply)) {
         this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
         return null;
@@ -2697,6 +2793,7 @@ export class VoxLoopStore {
         silentToast: true,
         fromVoiceCommit: true,
       });
+      if (isCancelled()) return null;
       return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
 
@@ -2711,6 +2808,7 @@ export class VoxLoopStore {
         !shouldStickyOverrideNotify(sticky, lockedReply),
     );
     if (sticky && !newerNotifyBeatsSticky) {
+      if (isCancelled()) return null;
       if (isWaitingNotify && lockedReply && lockedReply.agent_peer === sticky.peer) {
         if (!this.canCommitLockedReply(lockedReply)) {
           this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
@@ -2720,23 +2818,28 @@ export class VoxLoopStore {
           silentToast: true,
           fromVoiceCommit: true,
         });
+        if (isCancelled()) return null;
         return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
       }
       if (!this.sessions.some((s) => s.peer === sticky.peer)) {
         await sessionsPromise;
+        if (isCancelled()) return null;
       }
+      if (isCancelled()) return null;
       const targetSession = this.resolveStickySession(sticky);
       const targetLabel = this.formatHandsFreeSessionLabel(targetSession) || sticky.label;
       const ok = await this.dispatchToSession(targetSession, trimmed, {
         silentToast: true,
         fromVoiceCommit: true,
       });
+      if (isCancelled()) return null;
       return ok ? { text: trimmed, targetLabel } : null;
     }
 
     // 2c. Fall back to locked notify card (replied directly if still waiting, or dispatched
     // to locked agent_peer if auto-dismissed remotely mid-speech)
     if (isWaitingNotify && lockedReply) {
+      if (isCancelled()) return null;
       if (!this.canCommitLockedReply(lockedReply)) {
         this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
         return null;
@@ -2745,15 +2848,18 @@ export class VoxLoopStore {
         silentToast: true,
         fromVoiceCommit: true,
       });
+      if (isCancelled()) return null;
       return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
 
     if (match?.matched) {
+      if (isCancelled()) return null;
       const body = (match.cleaned_body ?? '').trim() || trimmed;
       const ok = await this.dispatchToSession(match.matched.session, body, {
         silentToast: true,
         fromVoiceCommit: true,
       });
+      if (isCancelled()) return null;
       return ok
         ? {
             text: body,
@@ -2762,6 +2868,7 @@ export class VoxLoopStore {
         : null;
     }
 
+    if (isCancelled()) return null;
     const snippet = trimmed.length > 42 ? `${trimmed.slice(0, 42)}…` : trimmed;
     this.setHandsFreeNotice(`No agent matched: "${snippet}"`, 'warn', 3500);
     return null;

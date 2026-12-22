@@ -125,7 +125,12 @@ export class AudioQueue {
       this.isPlaying = false;
       this.isStartingPlayback = false;
       this.lastAudioEndedAt = performance.now();
-      if (!this.el.ended && this.currentPhase !== 'awaiting_body') {
+      if (
+        !this.el.ended &&
+        this.currentPhase !== 'awaiting_body' &&
+        this.currentPhase !== 'idle' &&
+        this.currentMessageId !== null
+      ) {
         this.setMediaPlaybackState('paused');
       }
     });
@@ -463,6 +468,30 @@ export class AudioQueue {
       this.el.pause();
     }
     this.isPlaying = false;
+  }
+
+  stop(): void {
+    this.cancelPendingWake();
+    this.clearHoldReleaseTimer();
+    this.isStartingPlayback = false;
+    this.pendingDeferredPlayback = false;
+    this.queueIds = [];
+    this.currentPhase = 'idle';
+    this.currentResolvedUrl = null;
+    this.currentMessageId = null;
+    this.error = null;
+    this.autoplayBlocked = false;
+    this.el.pause();
+    try {
+      this.el.currentTime = 0;
+    } catch {
+      // Ignore if media element has no active timeline
+    }
+    this.currentTime = 0;
+    this.duration = 0;
+    this.isPlaying = false;
+    this.lastAudioEndedAt = performance.now();
+    this.setMediaPlaybackState('none');
   }
 
   unlockAndPlay(): void {
@@ -1071,6 +1100,10 @@ export class AudioQueue {
 
     safeHandler('pause', () => {
       this.pause();
+    });
+
+    safeHandler('stop', () => {
+      this.stop();
     });
 
     safeHandler('nexttrack', () => {

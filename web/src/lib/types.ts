@@ -784,6 +784,7 @@ export interface RecordingHudState {
 
 export type RecordingHudAction =
   | { type: 'stop' }
+  | { type: 'stop-playback' }
   | { type: 'cancel' }
   | { type: 'send' }
   | { type: 'expand'; messageId?: string | null }

@@ -8,7 +8,17 @@
   } from '../lib/tauri';
   import type { ThemeMode } from '../lib/types';
 
-  let { store }: { store: VoxLoopStore } = $props();
+  let {
+    store,
+    isAgentSpeaking = false,
+    queuedAudioCount = 0,
+    onStopPlayback,
+  }: {
+    store: VoxLoopStore;
+    isAgentSpeaking?: boolean;
+    queuedAudioCount?: number;
+    onStopPlayback?: () => void;
+  } = $props();
 
   const isFloating = $derived(store.settings.windowMode === 'floating');
   let isMaximized = $state(false);
@@ -243,6 +253,36 @@
   </div>
 
   <div class="vi-tools">
+    {#if isAgentSpeaking}
+      <button
+        type="button"
+        class="vi-pill-btn vi-stop-tts-pill"
+        data-no-drag
+        aria-label={queuedAudioCount > 0
+          ? `Stop speaking and clear ${queuedAudioCount} queued`
+          : 'Stop speaking'}
+        title={queuedAudioCount > 0
+          ? `Stop speaking and clear ${queuedAudioCount} queued (Esc)`
+          : 'Stop speaking (Esc)'}
+        onclick={() => onStopPlayback?.()}
+      >
+        <svg
+          class="vi-stop-tts-ico"
+          width="10"
+          height="10"
+          viewBox="0 0 12 12"
+          fill="currentColor"
+          aria-hidden="true"
+        >
+          <rect x="2" y="2" width="8" height="8" rx="1.5" />
+        </svg>
+        <span class="vi-stop-tts-label">Stop</span>
+        {#if queuedAudioCount > 0}
+          <span class="vi-stop-tts-queue">+{queuedAudioCount}</span>
+        {/if}
+      </button>
+    {/if}
+
     <button
       type="button"
       class="vi-pill-btn vi-speaker-pill"
@@ -604,6 +644,32 @@
     flex-shrink: 0;
   }
 
+  .vi-stop-tts-pill {
+    background: var(--vi-tx-soft);
+    color: var(--vi-tx);
+    border-color: color-mix(in srgb, var(--vi-tx) 32%, var(--vi-border));
+    font-weight: 620;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .vi-stop-tts-pill:hover {
+    background: color-mix(in srgb, var(--vi-tx) 20%, var(--vi-surface));
+    color: var(--vi-tx);
+    border-color: color-mix(in srgb, var(--vi-tx) 48%, var(--vi-border));
+  }
+
+  .vi-stop-tts-ico {
+    flex-shrink: 0;
+  }
+
+  .vi-stop-tts-queue {
+    font-size: 10px;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.9;
+  }
+
   @media (min-width: 521px) and (max-width: 767px) {
     :global(.vi-viewport[data-view-mode='inbox']) .vi-view-ico {
       display: none;
@@ -781,6 +847,11 @@
       gap: 2.5px;
     }
 
+    .vi-stop-tts-pill {
+      padding: 3.5px 6px;
+      gap: 3px;
+    }
+
     .vi-pill-btn {
       font-size: 10.5px;
       padding: 3.5px 5px;
@@ -817,6 +888,11 @@
     .vi-speaker-pill {
       padding: 3px 4.5px;
       gap: 2px;
+    }
+
+    .vi-stop-tts-pill {
+      padding: 3px 5.5px;
+      gap: 2.5px;
     }
 
     .vi-pill-btn {

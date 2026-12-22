@@ -26,6 +26,7 @@ globalThis.location = { search: '', origin: 'http://127.0.0.1:8787', href: 'http
 
 let viteServer;
 let VoxLoopStore;
+let AudioQueue;
 
 function makeNotify(id, peer, createdAt) {
   return {
@@ -60,6 +61,8 @@ describe('Audio queue auto-acknowledge safety', () => {
     });
     const mod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
     VoxLoopStore = mod.VoxLoopStore;
+    const audioMod = await viteServer.ssrLoadModule('/src/lib/audio.svelte.ts');
+    AudioQueue = audioMod.AudioQueue;
   });
 
   after(async () => {
@@ -203,5 +206,128 @@ describe('Audio queue auto-acknowledge safety', () => {
     assert.deepEqual(dismissedIds, ['msg-a']);
     assert.equal(store.getMessageById('msg-a')?.status, 'dismissed');
     assert.equal(store.getMessageById('msg-b')?.status, 'waiting');
+  });
+
+  it('AudioQueue.stop() silences playback, clears the queue, sets mediaSession none, and does not fire onPlaybackFinished', () => {
+    const origAudio = globalThis.Audio;
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+    const mediaHandlers = new Map();
+    const fakeMediaSession = {
+      playbackState: 'none',
+      setActionHandler(action, fn) {
+        mediaHandlers.set(action, fn);
+      },
+      setPositionState() {},
+    };
+
+    class FakeAudio {
+      constructor() {
+        this.listeners = new Map();
+        this.preload = '';
+        this.volume = 1;
+        this.playbackRate = 1;
+        this.defaultPlaybackRate = 1;
+        this.preservesPitch = true;
+        this.src = '';
+        this.currentTime = 0;
+        this.duration = 6;
+        this.paused = true;
+        this.ended = false;
+        this.readyState = 4;
+        this.pauseCalls = 0;
+        FakeAudio.last = this;
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      emit(type) {
+        for (const fn of this.listeners.get(type) ?? []) fn();
+      }
+      play() {
+        this.paused = false;
+        this.ended = false;
+        this.emit('play');
+        return Promise.resolve();
+      }
+      pause() {
+        this.pauseCalls += 1;
+        this.paused = true;
+        this.emit('pause');
+      }
+    }
+    FakeAudio.last = null;
+
+    globalThis.Audio = FakeAudio;
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaSession: fakeMediaSession },
+    });
+
+    try {
+      const msgA = makeNotify('msg-a', 'agent-a', '2026-12-19T18:50:00.000Z');
+      const msgB = makeNotify('msg-b', 'agent-b', '2026-12-19T18:51:00.000Z');
+      const msgs = new Map([
+        [msgA.id, msgA],
+        [msgB.id, msgB],
+      ]);
+      const finishedIds = [];
+
+      const queue = new AudioQueue({
+        getBaseUrl: () => 'http://127.0.0.1:8787',
+        getMessage: (id) => msgs.get(id),
+        getSelectedMessage: () => msgA,
+        onAutoFocusMessage: () => {},
+        onPlaybackFinished: (id) => {
+          finishedIds.push(id);
+        },
+      });
+
+      assert.equal(typeof mediaHandlers.get('stop'), 'function', 'registers MediaSession stop handler');
+
+      queue.enqueueIncoming(msgA);
+      queue.enqueueIncoming(msgB);
+      FakeAudio.last.currentTime = 2.4;
+      queue.currentTime = 2.4;
+      queue.error = 'stale error';
+      queue.autoplayBlocked = true;
+
+      assert.equal(queue.currentMessageId, 'msg-a');
+      assert.equal(queue.isPlaying, true);
+      assert.deepEqual(queue.queueIds, ['msg-b']);
+      assert.equal(fakeMediaSession.playbackState, 'playing');
+
+      queue.stop();
+
+      assert.equal(queue.isPlaying, false);
+      assert.equal(queue.isOutputActive, false);
+      assert.equal(queue.currentPhase, 'idle');
+      assert.equal(queue.currentMessageId, null);
+      assert.deepEqual(queue.queueIds, []);
+      assert.equal(queue.currentTime, 0);
+      assert.equal(queue.duration, 0);
+      assert.equal(queue.error, null);
+      assert.equal(queue.autoplayBlocked, false);
+      assert.equal(FakeAudio.last.paused, true);
+      assert.equal(FakeAudio.last.currentTime, 0);
+      assert.equal(fakeMediaSession.playbackState, 'none');
+      assert.deepEqual(finishedIds, [], 'stop() must not trigger ended / auto-dismiss');
+
+      // Calling the MediaSession stop handler also stops active playback cleanly
+      queue.enqueueIncoming(msgB);
+      assert.equal(queue.isPlaying, true);
+      mediaHandlers.get('stop')();
+      assert.equal(queue.isPlaying, false);
+      assert.equal(queue.currentMessageId, null);
+      assert.deepEqual(finishedIds, []);
+
+      queue.destroy();
+    } finally {
+      globalThis.Audio = origAudio;
+      if (origNavigator) {
+        Object.defineProperty(globalThis, 'navigator', origNavigator);
+      }
+    }
   });
 });

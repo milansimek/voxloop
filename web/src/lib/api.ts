@@ -48,9 +48,24 @@ class TranscribeAttemptError extends Error {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    window.setTimeout(resolve, ms);
+function createAbortError(message = 'The operation was aborted.'): DOMException {
+  return new DOMException(message, 'AbortError');
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError('Request cancelled.'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(createAbortError('Request cancelled.'));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -317,7 +332,12 @@ export async function transcribeAudio(
   stripFillers = false,
   verifySpeaker = false,
   isPtt = false,
+  signal?: AbortSignal,
 ): Promise<TranscribeResponse> {
+  if (signal?.aborted) {
+    throw createAbortError('Transcription cancelled.');
+  }
+
   const params = new URLSearchParams();
   if (stripFillers) params.set('strip_fillers', 'true');
   if (verifySpeaker) params.set('verify_speaker', 'true');
@@ -326,8 +346,16 @@ export async function transcribeAudio(
   const url = apiUrl(baseUrl, query ? `/transcribe?${query}` : '/transcribe');
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (signal?.aborted) {
+      throw createAbortError('Transcription cancelled.');
+    }
+
     const controller = new AbortController();
     let timedOut = false;
+    const onCallerAbort = () => {
+      controller.abort();
+    };
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
     const timeoutId = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
@@ -343,6 +371,10 @@ export async function transcribeAudio(
         signal: controller.signal,
       });
 
+      if (signal?.aborted) {
+        throw createAbortError('Transcription cancelled.');
+      }
+
       if (!res.ok) {
         if (RETRYABLE_TRANSCRIBE_STATUSES.has(res.status)) {
           throw new TranscribeAttemptError(
@@ -355,6 +387,10 @@ export async function transcribeAudio(
 
       return (await res.json()) as TranscribeResponse;
     } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError('Transcription cancelled.');
+      }
+
       let attemptErr: TranscribeAttemptError;
       if (err instanceof TranscribeAttemptError) {
         attemptErr = err;
@@ -371,12 +407,13 @@ export async function transcribeAudio(
       }
 
       if (attemptErr.retryable && attempt === 0) {
-        await sleep(TRANSCRIBE_RETRY_DELAY_MS);
+        await sleep(TRANSCRIBE_RETRY_DELAY_MS, signal);
         continue;
       }
       throw new Error(attemptErr.message);
     } finally {
       window.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onCallerAbort);
     }
   }
 
@@ -455,8 +492,12 @@ export async function matchDispatchTarget(
   opts?: {
     activeNotifyPeer?: string | null;
     activeNotifyAgeSecs?: number | null;
+    signal?: AbortSignal;
   },
 ): Promise<DispatchMatchResponse> {
+  if (opts?.signal?.aborted) {
+    throw createAbortError('Dispatch match cancelled.');
+  }
   const payload: DispatchMatchRequest = {
     transcript,
     ...(opts?.activeNotifyPeer ? { active_notify_peer: opts.activeNotifyPeer } : {}),
@@ -468,6 +509,7 @@ export async function matchDispatchTarget(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    ...(opts?.signal ? { signal: opts.signal } : {}),
   });
 }
 

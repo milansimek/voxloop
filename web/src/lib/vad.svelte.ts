@@ -15,6 +15,7 @@ const ONSET_MAX_CREST_FACTOR = 6.5;
 const ONSET_MIN_ZCR_16K = 0.015;
 const ONSET_MAX_ZCR_16K = 0.36;
 const ECHO_COOLDOWN_MS = 450;
+const CANCEL_COOLDOWN_MS = 550;
 const ECHO_GATE_FLUSH_MIN_MS = 350;
 const MAX_UTTERANCE_MS = 180_000;
 const TRAILING_SILENCE_KEEP_MS = 260;
@@ -458,6 +459,7 @@ export class ContinuousVadEngine {
   private silenceMs = 0;
   private noiseFloor = 0.008;
   private echoGateUntil = 0;
+  private cancelCooldownUntil = 0;
 
   private externalPaused = false;
   private resumeTimer: number | null = null;
@@ -510,11 +512,17 @@ export class ContinuousVadEngine {
   }
 
   cancelCurrentUtterance(): boolean {
-    if (!this.active || this.phase !== 'speaking') {
+    if (!this.active) {
+      return false;
+    }
+    const hasActiveSpeech =
+      this.phase === 'speaking' || (this.phase === 'listening' && this.onsetFrames.length > 0);
+    if (!hasActiveSpeech) {
       return false;
     }
     this.resetSpeechBuffers();
-    this.phase = 'listening';
+    this.cancelCooldownUntil = performance.now() + CANCEL_COOLDOWN_MS;
+    this.phase = this.hooks.isAgentSpeaking() ? 'gated' : 'listening';
     this.hooks.onSpeechCancel?.();
     return true;
   }
@@ -568,6 +576,7 @@ export class ContinuousVadEngine {
     this.resetSpeechBuffers();
     this.noiseFloor = 0.008;
     this.echoGateUntil = 0;
+    this.cancelCooldownUntil = 0;
 
     try {
       const stream = await requestMonoMicStream();
@@ -653,6 +662,11 @@ export class ContinuousVadEngine {
 
     if (now < this.echoGateUntil) {
       this.enterEchoGate(now, frameMs, false);
+      return;
+    }
+
+    if (now < this.cancelCooldownUntil) {
+      this.micLevel = 0;
       return;
     }
 

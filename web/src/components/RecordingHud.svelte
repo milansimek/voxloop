@@ -391,6 +391,18 @@
         </div>
 
         <div class="vi-hud-top-actions">
+          {#if !speechLingering}
+            <button
+              type="button"
+              class="vi-hud-stop-playback-btn"
+              aria-label="Stop agent speaking"
+              title="Stop speaking"
+              onclick={() => dispatchAction({ type: 'stop-playback' })}
+            >
+              <span class="vi-hud-stop-sq" aria-hidden="true"></span>
+              <span>Stop</span>
+            </button>
+          {/if}
           <button
             type="button"
             class="vi-hud-open-btn"

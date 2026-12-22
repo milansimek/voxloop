@@ -105,6 +105,8 @@ class TtsAudioPlayer(
         },
     )
 
+    fun currentMessageId(): String? = playbackQueue.currentMessageId()
+
     fun hasActiveOrQueuedItems(): Boolean = playbackQueue.hasActiveOrQueuedItems()
 
     fun isMessageActiveOrQueued(messageId: String): Boolean = playbackQueue.isMessageActiveOrQueued(messageId)

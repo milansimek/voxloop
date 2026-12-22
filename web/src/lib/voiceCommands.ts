@@ -15,6 +15,17 @@ const LEADING_FILLER_RE =
 const BARE_LEADING_FILLER_RE =
   /^(?:(?:(?:ok|okay|alright|all\s+right|hey|hi|hello|yo)[\s,:;!—–-]+)?vox\s*loop[\s,:;!—–-]+|(?:oh\s+yeah|oh\s+well|all\s+right|alright|please|hello|okay|well|umm|hey|ok|oh|yo|hi|uh|um|so)[\s,:;!—–-]+)/i;
 
+const CANCEL_LEADING_FILLER_RE =
+  /^(?:(?:(?:ok|okay|alright|all\s+right|hey)[\s,:;!—–-]+)?vox\s*loop[\s,:;!—–-]+|(?:all\s+right|actually|alright|please|sorry|okay|wait|well|nope|umm|hey|ok|oh|uh|um|no)[\s,:;.!?—–-]+)/i;
+
+const STANDALONE_CANCEL_RE =
+  /^(?:cancel(?:\s+(?:that|this|it|(?:the\s+)?message))?|scratch\s+that|never[\s-]?mind|forget\s+(?:it|that)|discard(?:\s+(?:that|message))?|abort(?:\s+(?:that|message))?|disregard(?:\s+that)?|ignore\s+that)$/i;
+
+const TRAILING_CANCEL_SUFFIX_RE =
+  /(?:^|[\s,:;.!?—–-])((?:cancel\s+(?:that|this|(?:the\s+)?message)|scratch\s+that|never[\s-]?mind|forget\s+(?:it|that)|discard\s+(?:that|message)|abort\s+message|disregard\s+that))$/i;
+
+const NEGATED_FORGET_PREFIX_RE = /\b(?:don['’]?t|do\s+not|never)$/i;
+
 const SWITCH_CHAT_RE =
   /^(?:(?:switch(?:[\s,:-]+to)?[\s,:-]+(?:the[\s,:-]+)?(?:chat|thread|tab|session))|(?:(?:open|show|go[\s,:-]+to)[\s,:-]+(?:the[\s,:-]+)?chat))(?:[\s,:-]+(?:to|with|for)(?=[\s,:-]))?[\s,:-]+(.+)$/i;
 
@@ -236,4 +247,45 @@ export function isBareSessionAddress(
 
   const sessionTokens = buildSessionIdentifierTokens(session);
   return areAllWordsCoveredBySession(remaining, sessionTokens) ? session : null;
+}
+
+/**
+ * Return `true` when the user spoke a hands-free cancel command — either a
+ * standalone cancel utterance (with optional leading conversational fillers and
+ * optional trailing "please") or a trailing self-cancel suffix at the very end
+ * of a longer spoken draft (guarding against "don't forget it" / "do not forget that").
+ */
+export function isCancelVoiceCommand(transcript: string): boolean {
+  const trimmed = transcript.trim();
+  if (!trimmed) return false;
+
+  let cleaned = trimmed.replace(/[\p{P}\p{S}\s]+$/gu, '').trim();
+  cleaned = cleaned.replace(/(?:,\s*|\s+)please$/iu, '').trim();
+  cleaned = cleaned.replace(/[\p{P}\p{S}\s]+$/gu, '').trim();
+  if (!cleaned) return false;
+
+  let standalone = cleaned.replace(/^[\p{P}\p{S}\s]+/gu, '').trim();
+  for (let i = 0; i < 6; i += 1) {
+    const next = standalone.replace(CANCEL_LEADING_FILLER_RE, '').trim();
+    if (next === standalone) break;
+    standalone = next;
+  }
+  const normalizedStandalone = standalone.replace(/\s+/g, ' ').trim();
+  if (normalizedStandalone && STANDALONE_CANCEL_RE.test(normalizedStandalone)) {
+    return true;
+  }
+
+  const suffixMatch = TRAILING_CANCEL_SUFFIX_RE.exec(cleaned);
+  if (!suffixMatch) return false;
+
+  const matchedPhrase = suffixMatch[1];
+  if (/^forget\b/i.test(matchedPhrase)) {
+    const prefixEnd = cleaned.length - matchedPhrase.length;
+    const prefix = cleaned.slice(0, prefixEnd).replace(/[\p{P}\p{S}\s]+$/gu, '').trim();
+    if (NEGATED_FORGET_PREFIX_RE.test(prefix)) {
+      return false;
+    }
+  }
+
+  return true;
 }

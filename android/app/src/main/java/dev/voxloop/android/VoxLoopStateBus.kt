@@ -7,8 +7,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+data class NativeBridgeStateSnapshot(
+    val isAlwaysListening: Boolean,
+    val vadPhase: String,
+    val transcribing: Boolean,
+    val manualRecording: Boolean,
+    val isTtsPlaying: Boolean,
+    val playingMessageId: String?,
+) {
+    fun toJsonString(): String {
+        return JSONObject()
+            .put("isAlwaysListening", isAlwaysListening)
+            .put("vadPhase", vadPhase)
+            .put("transcribing", transcribing)
+            .put("manualRecording", manualRecording)
+            .put("isTtsPlaying", isTtsPlaying)
+            .put("playingMessageId", playingMessageId ?: JSONObject.NULL)
+            .toString()
+    }
+}
 
 data class ChatSwitchRequest(
     val seq: Long,
@@ -28,6 +49,7 @@ data class VoxLoopServiceState(
     val micLevel: Float = 0f,
     val transcribing: Boolean = false,
     val isPlayingTts: Boolean = false,
+    val playingMessageId: String? = null,
     val isActiveSpeaker: Boolean = false,
     val dndEnabled: Boolean = false,
     val unreadCount: Int = 0,
@@ -36,6 +58,22 @@ data class VoxLoopServiceState(
     val stickyTargetLabel: String? = null,
     val error: String? = null,
 ) {
+    fun toNativeBridgeSnapshot(): NativeBridgeStateSnapshot {
+        val wireVadPhase = if (alwaysListening && webMicActive) {
+            "PAUSED"
+        } else {
+            vadPhase.name
+        }
+        return NativeBridgeStateSnapshot(
+            isAlwaysListening = alwaysListening,
+            vadPhase = wireVadPhase,
+            transcribing = transcribing,
+            manualRecording = manualRecording,
+            isTtsPlaying = isPlayingTts,
+            playingMessageId = if (isPlayingTts) playingMessageId else null,
+        )
+    }
+
     fun statusSummary(): String = when {
         !serviceRunning -> "Service stopped"
         manualRecording -> "Recording push-to-talk…"

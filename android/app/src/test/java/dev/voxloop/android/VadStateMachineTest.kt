@@ -421,4 +421,86 @@ class VadStateMachineTest {
         assertEquals("Expected SPEAKING confirmation on 6th frame (5 active + 1 dip)", 5, confirmedOnIdx)
         assertTrue("Expected VAD to be in SPEAKING phase after single-dip onset", vad.isSpeaking())
     }
+
+    @Test
+    fun discardCurrentUtteranceDropsSpeechPreservesNoiseFloorAndEnforcesCooldown() {
+        val vad = VadStateMachine(silenceTimeoutMs = 1_500L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Idle discard returns false.
+        assertFalse(vad.discardCurrentUtterance(nowMs = now))
+
+        // Adapt down to a quiet room noise floor.
+        repeat(50) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val learnedFloor = vad.currentNoiseFloorRms
+        assertTrue("Expected learned quiet floor < 0.001, got $learnedFloor", learnedFloor < 0.001f)
+
+        // Start speaking and buffer active speech.
+        val speech = toneFrame(0.25)
+        repeat(15) {
+            vad.processFrame(speech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected VAD to be actively speaking", vad.isSpeaking())
+
+        // Discard mid-sentence with 550ms cooldown.
+        val discarded = vad.discardCurrentUtterance(nowMs = now, cooldownMs = 550L)
+        assertTrue("Expected discardCurrentUtterance to report active speech was discarded", discarded)
+        assertFalse("Expected VAD speaking flag to clear immediately", vad.isSpeaking())
+        assertEquals(VadPhase.LISTENING, vad.currentPhase)
+        assertEquals(
+            "Expected learned noise floor to be preserved after discard",
+            learnedFloor,
+            vad.currentNoiseFloorRms,
+            0.0001f,
+        )
+
+        // During the 550ms cooldown, speech frames must stay LISTENING with 0 micLevel and never emit or start onset.
+        val cooldownStart = now
+        while (now < cooldownStart + 550L) {
+            val res = vad.processFrame(speech, now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            assertEquals(0f, res.micLevel, 0.0001f)
+            assertNull(res.completedUtterancePcm)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Once cooldown expires, normal speech detection resumes cleanly.
+        var retriggered = false
+        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES + 2) {
+            val res = vad.processFrame(speech, now)
+            if (res.phase == VadPhase.SPEAKING) retriggered = true
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected VAD to resume speech detection after cooldown", retriggered)
+
+        // Discard while TTS echo gate is active transitions phase to ECHO_GATED.
+        vad.setTtsPlaying(true, now)
+        assertTrue(vad.discardCurrentUtterance(nowMs = now))
+        assertEquals(VadPhase.ECHO_GATED, vad.currentPhase)
+    }
+
+    @Test
+    fun discardCurrentUtteranceDuringOnsetReturnsTrueAndPreventsTrigger() {
+        val vad = VadStateMachine(silenceTimeoutMs = 1_000L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 2_000L
+        val speech = toneFrame(0.25)
+
+        // Feed fewer than ONSET_CONFIRM_FRAMES so onsetFrames are buffered without entering SPEAKING.
+        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES - 1) {
+            val res = vad.processFrame(speech, now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertFalse(vad.isSpeaking())
+        assertTrue(
+            "Expected discardCurrentUtterance to return true when onset frames are buffered",
+            vad.discardCurrentUtterance(nowMs = now, cooldownMs = 0L),
+        )
+        assertFalse("Second discard when buffer is empty must return false", vad.discardCurrentUtterance(nowMs = now))
+    }
 }

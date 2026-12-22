@@ -75,6 +75,25 @@
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Contextual Stop Speaking / Cancel Utterance Action Pill -->
+        <TextView
+            android:id="@+id/btnQuickStopCancel"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_pill_speaking"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:minWidth="60dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="@string/action_stop_short"
+            android:textColor="@color/vi_tx"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
         <!-- Compact Floating PTT Bubble Toggle -->
         <FrameLayout
             android:id="@+id/btnBubbleToggle"

@@ -186,4 +186,42 @@ class VoxLoopStateBusTest {
         VoxLoopStateBus.reset()
         assertNull(VoxLoopStateBus.playbackRate.value)
     }
+
+    @Test
+    fun nativeBridgeSnapshotSerializesContractFieldsAndIgnoresMicLevelJitter() {
+        val base = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            vadPhase = VadPhase.SPEAKING,
+            micLevel = 0.25f,
+            transcribing = false,
+            manualRecording = false,
+            isPlayingTts = true,
+            playingMessageId = "msg-42",
+        )
+
+        val snap1 = base.toNativeBridgeSnapshot()
+        val snap2 = base.copy(micLevel = 0.91f).toNativeBridgeSnapshot()
+        assertEquals("Mic level changes must not change native state snapshot", snap1, snap2)
+
+        val json = org.json.JSONObject(snap1.toJsonString())
+        assertEquals(true, json.getBoolean("isAlwaysListening"))
+        assertEquals("SPEAKING", json.getString("vadPhase"))
+        assertEquals(false, json.getBoolean("transcribing"))
+        assertEquals(false, json.getBoolean("manualRecording"))
+        assertEquals(true, json.getBoolean("isTtsPlaying"))
+        assertEquals("msg-42", json.getString("playingMessageId"))
+
+        // When TTS stops, playingMessageId must serialize as explicit JSON null.
+        val stoppedTtsJson = org.json.JSONObject(
+            base.copy(isPlayingTts = false, playingMessageId = "stale-id").toNativeBridgeSnapshot().toJsonString(),
+        )
+        assertTrue(stoppedTtsJson.has("playingMessageId"))
+        assertTrue(stoppedTtsJson.isNull("playingMessageId"))
+
+        // When web mic pauses hands-free listening, wire vadPhase reports PAUSED.
+        val pausedSnap = base.copy(webMicActive = true, vadPhase = VadPhase.IDLE).toNativeBridgeSnapshot()
+        assertEquals("PAUSED", pausedSnap.vadPhase)
+    }
 }

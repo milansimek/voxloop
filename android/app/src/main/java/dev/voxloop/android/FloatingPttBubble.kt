@@ -61,6 +61,8 @@ class FloatingPttBubble(
     private val onStartManualRecording: () -> Boolean,
     private val onStopManualRecordingAndSend: () -> Unit,
     private val onCancelManualRecording: () -> Unit,
+    private val onCancelHandsFreeUtterance: () -> Unit = {},
+    private val onStopTtsPlayback: () -> Unit = {},
     private val onCameraCaptureRequested: () -> Unit = {},
     private val hasPendingScreenshotAttachment: () -> Boolean = { false },
     private val onOpenPopoverUrl: (label: String, url: String) -> Unit = { _, _ -> },
@@ -82,9 +84,17 @@ class FloatingPttBubble(
     private var popoverParams: WindowManager.LayoutParams? = null
     private val popoverController = BubblePopoverLifecycleController()
 
+    private enum class SecondaryActionMode {
+        NONE,
+        MANUAL_CANCEL,
+        HANDS_FREE_CANCEL,
+        TTS_STOP,
+    }
+
     private var cancelButtonView: CancelBubbleButtonView? = null
     private var cancelButtonParams: WindowManager.LayoutParams? = null
     private var cancelButtonPlacement: BubbleCancelPlacement? = null
+    private var cancelButtonMode: SecondaryActionMode = SecondaryActionMode.NONE
 
     private var cameraButtonView: CameraBubbleButtonView? = null
     private var cameraButtonParams: WindowManager.LayoutParams? = null
@@ -154,10 +164,7 @@ class FloatingPttBubble(
             layoutParams = params
             startObservingState(view)
             registerConfigCallbacks()
-            if (VoxLoopStateBus.state.value.manualRecording) {
-                dismissReplyPopover(messageId = null)
-                showRecordingActionButtons()
-            }
+            syncActionButtonsForState(VoxLoopStateBus.state.value)
             true
         } catch (err: SecurityException) {
             Log.w(TAG, "Overlay permission revoked while showing PTT bubble", err)
@@ -232,6 +239,7 @@ class FloatingPttBubble(
         val card = popoverView ?: ReplyPopoverCardView(
             context = context,
             onDismissClicked = { dismissReplyPopover(messageId = null) },
+            onStopSpeakingClicked = { onStopTtsPlayback() },
             onBodyClicked = {
                 applyPopoverTransition(popoverController.onBodyClicked())
             },
@@ -296,10 +304,15 @@ class FloatingPttBubble(
         // Re-align once laid out in case line wrapping changed final height/width.
         card.post { updatePopoverPosition() }
         applyPopoverTimer(transition.timer)
+        syncActionButtonsForState(VoxLoopStateBus.state.value)
     }
 
     fun onMessagePlaybackStarted(messageId: String?) {
-        applyPopoverTransition(popoverController.onPlaybackStarted(messageId))
+        val transition = popoverController.onPlaybackStarted(messageId)
+        applyPopoverTransition(transition)
+        if (transition.visualsChanged) {
+            popoverView?.post { updatePopoverPosition() }
+        }
     }
 
     fun onMessagePlaybackFinished(messageId: String?) {
@@ -354,6 +367,9 @@ class FloatingPttBubble(
         popoverParams = null
         if (view != null) {
             safeRemoveOverlayView(view, "reply popover")
+        }
+        if (isAttached) {
+            syncActionButtonsForState(VoxLoopStateBus.state.value)
         }
     }
 
@@ -470,12 +486,46 @@ class FloatingPttBubble(
         }
     }
 
+    private fun resolveSecondaryActionMode(state: VoxLoopServiceState): SecondaryActionMode = when {
+        state.manualRecording -> SecondaryActionMode.MANUAL_CANCEL
+        (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) || state.transcribing -> {
+            SecondaryActionMode.HANDS_FREE_CANCEL
+        }
+        state.isPlayingTts && popoverView == null -> SecondaryActionMode.TTS_STOP
+        else -> SecondaryActionMode.NONE
+    }
+
+    private fun syncActionButtonsForState(state: VoxLoopServiceState) {
+        if (!isAttached || !Settings.canDrawOverlays(context)) return
+        when (val mode = resolveSecondaryActionMode(state)) {
+            SecondaryActionMode.MANUAL_CANCEL -> {
+                if (popoverController.activeMessageId() != null) {
+                    dismissReplyPopover(messageId = null)
+                }
+                showRecordingActionButtons()
+            }
+            SecondaryActionMode.HANDS_FREE_CANCEL,
+            SecondaryActionMode.TTS_STOP,
+            -> {
+                hideCameraButton()
+                val bounds = currentScreenBounds()
+                val cancelPlacement = computeCancelPlacement(bounds)
+                showCancelButton(cancelPlacement, mode)
+            }
+            SecondaryActionMode.NONE -> {
+                if (cancelButtonView != null || cameraButtonView != null) {
+                    hideRecordingActionButtons()
+                }
+            }
+        }
+    }
+
     private fun showRecordingActionButtons() {
         if (!isAttached || !Settings.canDrawOverlays(context)) return
         dismissReplyPopover(messageId = null)
         val bounds = currentScreenBounds()
         val cancelPlacement = computeCancelPlacement(bounds)
-        showCancelButton(cancelPlacement)
+        showCancelButton(cancelPlacement, SecondaryActionMode.MANUAL_CANCEL)
         val cameraPlacement = computeCameraPlacement(bounds, cancelPlacement)
         showCameraButton(cameraPlacement)
     }
@@ -518,12 +568,22 @@ class FloatingPttBubble(
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun showCancelButton(placement: BubbleCancelPlacement) {
+    private fun showCancelButton(
+        placement: BubbleCancelPlacement,
+        mode: SecondaryActionMode,
+    ) {
         cancelButtonPlacement = placement
+        cancelButtonMode = mode
+        val visualMode = if (mode == SecondaryActionMode.TTS_STOP) {
+            CancelButtonIconMode.STOP_SQUARE
+        } else {
+            CancelButtonIconMode.CANCEL_CROSS
+        }
 
         val existingView = cancelButtonView
         val existingParams = cancelButtonParams
         if (existingView != null && existingParams != null) {
+            existingView.setIconMode(visualMode)
             existingParams.x = placement.x - cancelWindowPaddingPx
             existingParams.y = placement.y - cancelWindowPaddingPx
             safeUpdateCancelLayout(existingView, existingParams)
@@ -534,7 +594,9 @@ class FloatingPttBubble(
             context = context,
             buttonDiameterPx = cancelButtonSizePx.toFloat(),
             paddingPx = cancelWindowPaddingPx.toFloat(),
-        )
+        ).apply {
+            setIconMode(visualMode)
+        }
         cancelView.setOnTouchListener { v, event ->
             val currentPlacement = cancelButtonPlacement ?: return@setOnTouchListener false
             when (event.actionMasked) {
@@ -566,9 +628,15 @@ class FloatingPttBubble(
                     )
                     cancelView.setHighlighted(false)
                     if (inside) {
+                        val tappedMode = cancelButtonMode
                         performCancelHaptic(v)
                         hideRecordingActionButtons()
-                        onCancelManualRecording()
+                        when (tappedMode) {
+                            SecondaryActionMode.MANUAL_CANCEL -> onCancelManualRecording()
+                            SecondaryActionMode.HANDS_FREE_CANCEL -> onCancelHandsFreeUtterance()
+                            SecondaryActionMode.TTS_STOP -> onStopTtsPlayback()
+                            SecondaryActionMode.NONE -> Unit
+                        }
                     }
                     true
                 }
@@ -626,6 +694,7 @@ class FloatingPttBubble(
 
     private fun hideCancelButton() {
         cancelButtonPlacement = null
+        cancelButtonMode = SecondaryActionMode.NONE
         val view = cancelButtonView
         cancelButtonView = null
         cancelButtonParams = null
@@ -1027,16 +1096,7 @@ class FloatingPttBubble(
         stateCollectJob = scope.launch {
             VoxLoopStateBus.state.collect { state ->
                 view.updateFromState(state)
-                if (state.manualRecording) {
-                    if (popoverController.activeMessageId() != null) {
-                        dismissReplyPopover(messageId = null)
-                    }
-                    if (cancelButtonView == null || cameraButtonView == null) {
-                        showRecordingActionButtons()
-                    }
-                } else if (cancelButtonView != null || cameraButtonView != null) {
-                    hideRecordingActionButtons()
-                }
+                syncActionButtonsForState(state)
             }
         }
     }
@@ -1171,6 +1231,7 @@ private class MaxHeightScrollView(
 private class ReplyPopoverCardView(
     context: Context,
     private val onDismissClicked: () -> Unit,
+    private val onStopSpeakingClicked: () -> Unit,
     private val onBodyClicked: () -> Unit,
     private val onLinkClicked: (label: String, url: String) -> Unit,
 ) : LinearLayout(context) {
@@ -1182,6 +1243,7 @@ private class ReplyPopoverCardView(
     private val statusDot: View
     private val tvSender: TextView
     private val tvPausedPill: TextView
+    private val btnStopSpeaking: TextView
     private val btnDismiss: TextView
     private val bodyScroll: MaxHeightScrollView
     private val tvBody: TextView
@@ -1250,6 +1312,29 @@ private class ReplyPopoverCardView(
             visibility = View.GONE
         }
         headerRow.addView(tvPausedPill)
+
+        btnStopSpeaking = TextView(context).apply {
+            layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dpToPx(4f)
+            }
+            text = "Stop"
+            contentDescription = "Stop agent speech"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor("#EF4444"))
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dpToPx(8f), dpToPx(3f), dpToPx(8f), dpToPx(3f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpToPxFloat(999f)
+                setColor(Color.parseColor("#2EEF4444"))
+                setStroke(dpToPx(1f), Color.parseColor("#EF4444"))
+            }
+            isClickable = true
+            isFocusable = false
+            visibility = View.GONE
+            setOnClickListener { onStopSpeakingClicked() }
+        }
+        headerRow.addView(btnStopSpeaking)
 
         btnDismiss = TextView(context).apply {
             val hitPx = dpToPx(28f)
@@ -1388,6 +1473,7 @@ private class ReplyPopoverCardView(
         } else {
             View.GONE
         }
+        btnStopSpeaking.visibility = if (isSpeaking) View.VISIBLE else View.GONE
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -1733,10 +1819,15 @@ private class FloatingBubbleButtonView(
     }
 }
 
+private enum class CancelButtonIconMode {
+    CANCEL_CROSS,
+    STOP_SQUARE,
+}
+
 /**
- * Circular 44dp Hardware-Synth Matte Carbon Cancel (`×`) overlay button anchored beside the
- * floating PTT bubble during active manual recording. Smoothly highlights to crimson and scales
- * to 1.12x when pressed.
+ * Circular 44dp Hardware-Synth Matte Carbon Cancel (`×`) / Stop (`■`) overlay button anchored
+ * beside the floating PTT bubble during active manual recording, hands-free capture/transcription,
+ * or agent TTS playback. Smoothly highlights to crimson and scales to 1.10x when pressed.
  */
 private class CancelBubbleButtonView(
     context: Context,
@@ -1749,6 +1840,7 @@ private class CancelBubbleButtonView(
     private val fillIdleColor = Color.argb(240, 0x16, 0x16, 0x1B) // #16161B @ 0.94 alpha
     private val fillActiveColor = Color.argb(248, 0x3B, 0x15, 0x18) // #3B1518
     private val borderIdleColor = Color.parseColor("#3A3A46")
+    private val borderStopIdleColor = Color.parseColor("#F59E0B")
     private val borderActiveColor = Color.parseColor("#EF4444")
     private val iconIdleColor = Color.parseColor("#E4E4E7")
     private val iconActiveColor = Color.WHITE
@@ -1769,7 +1861,12 @@ private class CancelBubbleButtonView(
         strokeCap = Paint.Cap.ROUND
         strokeWidth = 2.1f * density
     }
+    private val squarePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val stopSquareBounds = RectF()
 
+    private var iconMode: CancelButtonIconMode = CancelButtonIconMode.CANCEL_CROSS
     private var highlighted: Boolean = false
     private var highlightProgress: Float = 0f
     private var highlightAnimator: ValueAnimator? = null
@@ -1778,6 +1875,18 @@ private class CancelBubbleButtonView(
         isClickable = true
         isFocusable = false
         contentDescription = "Cancel recording"
+    }
+
+    fun setIconMode(mode: CancelButtonIconMode) {
+        if (iconMode != mode) {
+            iconMode = mode
+            contentDescription = if (mode == CancelButtonIconMode.STOP_SQUARE) {
+                "Stop agent speech"
+            } else {
+                "Cancel recording"
+            }
+            invalidate()
+        }
     }
 
     fun setHighlighted(active: Boolean) {
@@ -1816,14 +1925,33 @@ private class CancelBubbleButtonView(
         fillPaint.color = blendArgb(fillIdleColor, fillActiveColor, highlightProgress)
         canvas.drawCircle(cx, cy, radius, fillPaint)
 
-        borderPaint.color = blendArgb(borderIdleColor, borderActiveColor, highlightProgress)
+        val idleBorder = if (iconMode == CancelButtonIconMode.STOP_SQUARE) {
+            borderStopIdleColor
+        } else {
+            borderIdleColor
+        }
+        borderPaint.color = blendArgb(idleBorder, borderActiveColor, highlightProgress)
         val borderInset = borderPaint.strokeWidth / 2f
         canvas.drawCircle(cx, cy, (radius - borderInset).coerceAtLeast(1f), borderPaint)
 
-        crossPaint.color = blendArgb(iconIdleColor, iconActiveColor, highlightProgress)
-        val halfArm = 6.8f * density * scale
-        canvas.drawLine(cx - halfArm, cy - halfArm, cx + halfArm, cy + halfArm, crossPaint)
-        canvas.drawLine(cx + halfArm, cy - halfArm, cx - halfArm, cy + halfArm, crossPaint)
+        val iconColor = blendArgb(iconIdleColor, iconActiveColor, highlightProgress)
+        if (iconMode == CancelButtonIconMode.STOP_SQUARE) {
+            squarePaint.color = iconColor
+            val halfSquare = 5.8f * density * scale
+            val corner = 2.2f * density * scale
+            stopSquareBounds.set(
+                cx - halfSquare,
+                cy - halfSquare,
+                cx + halfSquare,
+                cy + halfSquare,
+            )
+            canvas.drawRoundRect(stopSquareBounds, corner, corner, squarePaint)
+        } else {
+            crossPaint.color = iconColor
+            val halfArm = 6.8f * density * scale
+            canvas.drawLine(cx - halfArm, cy - halfArm, cx + halfArm, cy + halfArm, crossPaint)
+            canvas.drawLine(cx + halfArm, cy - halfArm, cx - halfArm, cy + halfArm, crossPaint)
+        }
     }
 
     private fun blendArgb(from: Int, to: Int, fraction: Float): Int {

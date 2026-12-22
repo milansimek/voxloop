@@ -10,6 +10,13 @@
   import SettingsPanel from './components/SettingsPanel.svelte';
   import TvRemoteModal from './components/TvRemoteModal.svelte';
   import { resolveAttachmentUrl } from './lib/api';
+  import {
+    cancelAndroidNativeVadUtterance,
+    parseAndroidNativeStateDetail,
+    readAndroidNativeState,
+    stopAndroidNativePlayback,
+    type NativeAndroidLiveState,
+  } from './lib/androidBridge';
   import { AudioQueue } from './lib/audio.svelte';
   import { PttController } from './lib/ptt.svelte';
   import { VoxLoopStore } from './lib/store.svelte';
@@ -48,7 +55,17 @@
   const HUD_ERROR_HIDE_MS = 2400;
   const HUD_SPEECH_LINGER_MS = 2200;
 
+  const EMPTY_NATIVE_STATE: NativeAndroidLiveState = {
+    isAlwaysListening: false,
+    vadPhase: 'IDLE',
+    transcribing: false,
+    manualRecording: false,
+    isTtsPlaying: false,
+    playingMessageId: null,
+  };
+
   const store = new VoxLoopStore();
+  let nativeState = $state<NativeAndroidLiveState>(EMPTY_NATIVE_STATE);
 
   const audio: AudioQueue = new AudioQueue({
     getBaseUrl: () => store.baseUrl,
@@ -828,6 +845,59 @@
     }
   });
 
+  const isAgentSpeaking = $derived(
+    audio.isOutputActive ||
+      audio.currentPhase === 'awaiting_body' ||
+      (store.nativeAndroidRuntime && nativeState.isTtsPlaying),
+  );
+  const queuedAudioCount = $derived(audio.queueIds.length);
+  const isHandsFreeActive = $derived(
+    vad.phase === 'speaking' ||
+      store.handsFreePhase !== 'idle' ||
+      (store.nativeAndroidRuntime &&
+        ((nativeState.vadPhase ?? '').trim().toUpperCase() === 'SPEAKING' ||
+          nativeState.transcribing)),
+  );
+
+  function cancelHandsFree(): void {
+    const storeCancelled = store.cancelHandsFreeUtterance();
+    const vadCancelled = vad.cancelCurrentUtterance();
+    const nativeCancelled = store.nativeAndroidRuntime
+      ? cancelAndroidNativeVadUtterance()
+      : false;
+    if (!storeCancelled && (vadCancelled || nativeCancelled)) {
+      store.setHandsFreeNotice('Cancelled', 'info', 1800);
+    }
+    if (store.nativeAndroidRuntime && nativeCancelled) {
+      nativeState = {
+        ...nativeState,
+        vadPhase: 'LISTENING',
+        transcribing: false,
+      };
+    }
+    if (hudSource === 'hands-free' && hudSessionActive) {
+      hideHudNow();
+    }
+  }
+
+  function stopAgentPlayback(): void {
+    audio.stop();
+    clearSpeechCaptionState();
+    if (!hudSessionActive) {
+      hideHudNow();
+    }
+    if (store.nativeAndroidRuntime) {
+      stopAndroidNativePlayback();
+      if (nativeState.isTtsPlaying) {
+        nativeState = {
+          ...nativeState,
+          isTtsPlaying: false,
+          playingMessageId: null,
+        };
+      }
+    }
+  }
+
   function handleRecordingHudAction(action: RecordingHudAction): void {
     switch (action.type) {
       case 'stop':
@@ -837,13 +907,16 @@
           vad.flushCurrentUtterance();
         }
         break;
+      case 'stop-playback':
+        stopAgentPlayback();
+        break;
       case 'cancel':
         if (ptt.isRecording) {
           ptt.cancelRecording();
         } else if (ptt.phase === 'preview') {
           ptt.cancelPreview();
-        } else if (vad.phase === 'speaking') {
-          vad.cancelCurrentUtterance();
+        } else if (vad.phase === 'speaking' || store.handsFreePhase !== 'idle') {
+          cancelHandsFree();
         } else {
           ptt.error = null;
           store.clearHandsFreeNotice();
@@ -922,6 +995,23 @@
 
   onMount(() => {
     store.start();
+
+    if (store.nativeAndroidRuntime) {
+      const initialNative = readAndroidNativeState();
+      if (initialNative) {
+        nativeState = initialNative;
+      }
+    }
+
+    const onNativeStateChanged = (ev: Event) => {
+      if (!store.nativeAndroidRuntime) return;
+      const detail = (ev as CustomEvent<unknown>).detail;
+      const parsed = parseAndroidNativeStateDetail(detail) ?? readAndroidNativeState();
+      if (parsed) {
+        nativeState = parsed;
+      }
+    };
+    window.addEventListener('voxloop:native-state-changed', onNativeStateChanged);
 
     const switchChatHook = (peer: string, label?: string) => {
       const cleanPeer = peer.trim();
@@ -1029,6 +1119,10 @@
           ptt.cancelRecording();
         } else if (ptt.phase === 'preview') {
           ptt.cancelPreview();
+        } else if (isHandsFreeActive) {
+          cancelHandsFree();
+        } else if (isAgentSpeaking) {
+          stopAgentPlayback();
         } else if (store.settingsOpen) {
           store.settingsOpen = false;
         } else if (store.activeThreadPeer) {
@@ -1064,6 +1158,7 @@
       clearHudThrottleTimer();
       clearSpeechLingerTimer();
       window.removeEventListener('keydown', onKeydown);
+      window.removeEventListener('voxloop:native-state-changed', onNativeStateChanged);
       if (!store.desktopRuntime && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', onSwMessage);
       }
@@ -1193,7 +1288,12 @@
   data-view-mode={store.viewMode}
 >
   <main class="vi-shell" aria-label="VoxLoop dispatch console">
-    <Header {store} />
+    <Header
+      {store}
+      {isAgentSpeaking}
+      {queuedAudioCount}
+      onStopPlayback={stopAgentPlayback}
+    />
 
     {#if !store.settingsOpen && store.viewMode === 'inbox'}
       <nav class="vi-tabs" aria-label="Primary sections">
@@ -1269,7 +1369,15 @@
       <div class="vi-main-workspace vi-chat-workspace" data-view="chat">
         <ConversationsView {store} {audio}>
           {#snippet composer()}
-            <ReplyConsole {store} {ptt} {vad} {audio} compactChat={true} />
+            <ReplyConsole
+              {store}
+              {ptt}
+              {vad}
+              {audio}
+              compactChat={true}
+              {nativeState}
+              onCancelHandsFree={cancelHandsFree}
+            />
           {/snippet}
         </ConversationsView>
       </div>
@@ -1300,7 +1408,14 @@
           </div>
         {/if}
         <div class="vi-workspace-composer">
-          <ReplyConsole {store} {ptt} {vad} {audio} />
+          <ReplyConsole
+            {store}
+            {ptt}
+            {vad}
+            {audio}
+            {nativeState}
+            onCancelHandsFree={cancelHandsFree}
+          />
         </div>
       </div>
     {/if}

@@ -297,4 +297,91 @@ class VoiceCommandParserTest {
         assertNotNull(fallbackMatch)
         assertEquals("Scotty, check server", fallbackMatch!!.cleanedBody)
     }
+
+    @Test
+    fun detectsStandaloneCancelUtteranceCommandsWithFillersAndPunctuation() {
+        val positiveStandalone = listOf(
+            "cancel",
+            "Cancel.",
+            "cancel that",
+            "cancel this",
+            "cancel it",
+            "cancel message",
+            "cancel the message",
+            "scratch that",
+            "never mind",
+            "nevermind",
+            "forget it",
+            "forget that",
+            "discard",
+            "discard that",
+            "discard message",
+            "abort",
+            "abort that",
+            "abort message",
+            "disregard",
+            "disregard that",
+            "ignore that",
+            "Oh, wait, cancel that, please!",
+            "Uh, um, never mind.",
+            "No, actually, scratch that please...",
+            "Sorry, forget it!",
+            "Okay, well, discard message, please.",
+        )
+
+        for (phrase in positiveStandalone) {
+            assertTrue("Expected standalone cancel match for: $phrase", VoiceCommandParser.isCancelUtteranceCommand(phrase))
+        }
+    }
+
+    @Test
+    fun detectsTrailingSelfCancelSuffixAtEndOfLongerDraft() {
+        val positiveTrailing = listOf(
+            "Hey Scotty deploy to prod, wait, scratch that.",
+            "Check the build logs — never mind!",
+            "Restart the worker and run migrations, nevermind.",
+            "Tell ops to roll back, cancel that please.",
+            "Ask Alice about the invoice, cancel this",
+            "Update the homepage copy, cancel message.",
+            "Send the release notes, cancel the message!",
+            "Actually tell Bob to wait... forget it.",
+            "Look into the timeout error, forget that, please.",
+            "Check the database replica, discard that.",
+            "Deploy the hotfix, discard message",
+            "Open the ticket, abort message.",
+            "Run the benchmark suite, disregard that.",
+        )
+
+        for (phrase in positiveTrailing) {
+            assertTrue("Expected trailing self-cancel match for: $phrase", VoiceCommandParser.isCancelUtteranceCommand(phrase))
+        }
+    }
+
+    @Test
+    fun rejectsNormalMessagesAndNegatedForgetPhrasesFromCancelDetection() {
+        val negativeCases = listOf(
+            "",
+            "   ",
+            "...",
+            "cancel the order",
+            "please cancel that deployment",
+            "never mind the warning, fix X",
+            "don't forget it",
+            "do not forget it",
+            "don't forget that",
+            "do not forget that",
+            "Hey Scotty, don't forget it.",
+            "Please do not forget that!",
+            "Remember, don’t forget that, please.",
+            "Ask ops to cancel",
+            "Tell him we can ignore that",
+            "We should discard",
+            "Click abort",
+            "Run the unit tests and deploy",
+        )
+
+        for (phrase in negativeCases) {
+            assertFalse("Expected non-cancel for: $phrase", VoiceCommandParser.isCancelUtteranceCommand(phrase))
+        }
+    }
 }

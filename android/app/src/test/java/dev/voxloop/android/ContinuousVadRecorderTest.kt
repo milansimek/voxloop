@@ -464,4 +464,19 @@ class ContinuousVadRecorderTest {
         assertEquals(VadPhase.IDLE, snap.vadPhase)
         assertNull(snap.lastInterruptionDetail)
     }
+
+    @Test
+    fun cancelActiveUtteranceEmitsImmediateStateUpdateWithZeroMicLevel() {
+        val updates = mutableListOf<Pair<VadPhase, Float>>()
+        val recorder = ContinuousVadRecorder(
+            onStateUpdate = { phase, level -> updates.add(phase to level) },
+            onUtteranceCaptured = {},
+            onError = {},
+        )
+
+        val discarded = recorder.cancelActiveUtterance()
+        assertFalse("Idle recorder should report no active utterance discarded", discarded)
+        assertEquals(listOf(VadPhase.IDLE to 0f), updates)
+        assertEquals(VadPhase.IDLE, recorder.snapshotTelemetry().vadPhase)
+    }
 }

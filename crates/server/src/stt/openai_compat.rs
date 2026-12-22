@@ -1,8 +1,9 @@
 use super::{STT_SAMPLE_RATE, SttError};
 use crate::dictionary::builtin_dev_dictionary_entries;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+use tracing::warn;
 use voxloop_core::{DictionaryConfig, TranscribeResponse};
 
 /// Maximum character length for the Whisper `initial_prompt` (~160 tokens, safely under 224).
@@ -180,6 +181,142 @@ pub fn build_stt_prompt(dict: &DictionaryConfig, session_terms: &[String]) -> Op
     }
 }
 
+/// Detect classic Whisper decoder hallucinations (punctuation-only noise, consecutive
+/// word/phrase repetition loops like `"KWin, kWin, kWin, kWin, kWin, kWin"` or
+/// `"A.java-v4, gps, gps, gps, gps, gps,"`, or verbatim `Glossary:` prompt echoes)
+/// without suppressing legitimate short commands or bare session switches (`"VoxLoop."`,
+/// `"Scotty."`, `"Yes, yes, yes."`).
+pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // 1. Pure punctuation / symbols (e.g. ". . . . . .", "---").
+    if !trimmed.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+
+    // 2. Literal prompt-prefix echo ("Glossary: ...").
+    let lower = trimmed.to_ascii_lowercase();
+    if prompt.is_some_and(|p| p.trim_start().starts_with(PROMPT_PREFIX))
+        && lower.starts_with("glossary:")
+    {
+        return true;
+    }
+
+    // Extract lowercase alphanumeric word tokens.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return true;
+    }
+
+    let total = tokens.len();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for tok in &tokens {
+        *counts.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    let unique_count = counts.len();
+
+    // 3. Consecutive single-word repetition loop (>= 4 in a row covering >= 60% of transcript
+    //    or <= 2 unique words overall, e.g. "KWin, kWin, kWin, kWin, kWin, kWin" or
+    //    "A.java-v4, gps, gps, gps, gps, gps,").
+    let mut max_run = 1usize;
+    let mut run = 1usize;
+    for i in 1..total {
+        if tokens[i] == tokens[i - 1] {
+            run += 1;
+            if run > max_run {
+                max_run = run;
+            }
+        } else {
+            run = 1;
+        }
+    }
+    if max_run >= 4 && (max_run * 5 >= total * 3 || unique_count <= 2) {
+        return true;
+    }
+
+    // 4. Low-entropy single-word dominance on 6+ tokens (>= 75% identical token).
+    if total >= 6 {
+        let max_freq = counts.values().copied().max().unwrap_or(0);
+        if max_freq * 4 >= total * 3 {
+            return true;
+        }
+    }
+
+    // 5. Consecutive 2- or 3-word phrase loop (>= 3 repeats covering >= 75% of transcript).
+    for width in [2usize, 3] {
+        if total >= width * 3 {
+            let mut best_covered = 0usize;
+            let mut i = 0usize;
+            while i + width <= total {
+                let mut reps = 1usize;
+                while i + (reps + 1) * width <= total
+                    && tokens[i..i + width] == tokens[i + reps * width..i + (reps + 1) * width]
+                {
+                    reps += 1;
+                }
+                if reps >= 3 {
+                    best_covered = best_covered.max(reps * width);
+                    i += reps * width;
+                } else {
+                    i += 1;
+                }
+            }
+            if best_covered * 4 >= total * 3 {
+                return true;
+            }
+        }
+    }
+
+    // 6. Comma-separated prompt-glossary echo with repeated terms (even 3x, e.g. "KWin, kWin, kWin").
+    if let Some(raw_prompt) = prompt {
+        let glossary_body = raw_prompt
+            .trim()
+            .strip_prefix(PROMPT_PREFIX)
+            .unwrap_or(raw_prompt.trim())
+            .trim_end_matches('.');
+        let glossary_terms: HashSet<String> = glossary_body
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !glossary_terms.is_empty() && trimmed.contains(',') {
+            let items: Vec<String> = trimmed
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_ascii_lowercase()
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if items.len() >= 3 && items.iter().all(|item| glossary_terms.contains(item)) {
+                let unique_items: HashSet<&str> = items.iter().map(String::as_str).collect();
+                if unique_items.len() < items.len() {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Pluggable OpenAI-compatible `/v1/audio/transcriptions` STT client.
 pub struct OpenAiCompatStt {
     client: reqwest::Client,
@@ -282,8 +419,20 @@ impl OpenAiCompatStt {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let mut text = parsed.text.trim().to_string();
+        if is_stt_hallucination(&text, prompt) {
+            warn!(
+                model = %self.model,
+                duration_ms,
+                language = ?language,
+                hallucinated = %text,
+                "suppressed remote STT hallucination"
+            );
+            text.clear();
+        }
+
         Ok(TranscribeResponse {
-            text: parsed.text.trim().to_string(),
+            text,
             raw_text: None,
             language,
             duration_ms,
@@ -627,5 +776,42 @@ mod tests {
             .await
             .expect("should fall back to local Parakeet on connection refused");
         assert_eq!(out_down.text, "local parakeet fallback offline");
+    }
+
+    #[test]
+    fn detects_and_suppresses_whisper_repetition_and_prompt_echo_hallucinations() {
+        let prompt = Some("Glossary: VoxLoop, Tailscale, KWin, Three.js, Qwen.");
+
+        for hallucination in [
+            "KWin, kWin, kWin, kWin, kWin, kWin",
+            "KWin, kWin, kWin, kWin, kWin, kWin, kWin",
+            "KWin, kWin, kWin",
+            "A.java-v4, gps, gps, gps, gps, gps,",
+            ". . . . . .",
+            "---",
+            "Glossary: VoxLoop, Tailscale, KWin.",
+            "Three.js, Three.js, Three.js",
+        ] {
+            assert!(
+                is_stt_hallucination(hallucination, prompt),
+                "expected hallucination suppression for {hallucination:?}"
+            );
+        }
+
+        for legitimate in [
+            "VoxLoop.",
+            "Scotty.",
+            "KWin.",
+            "Three.js.",
+            "Yes, yes, yes.",
+            "Thank you. Thank you.",
+            "Okay, that Qwen thing was an issue with the voice to text.",
+            "Can you fix the KWin window rules for VoxLoop?",
+        ] {
+            assert!(
+                !is_stt_hallucination(legitimate, prompt),
+                "must NOT suppress legitimate speech {legitimate:?}"
+            );
+        }
     }
 }

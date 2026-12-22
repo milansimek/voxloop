@@ -143,7 +143,99 @@ def _decode_audio_bytes(raw_bytes: bytes) -> np.ndarray:
     return decode_audio(io.BytesIO(raw_bytes), sampling_rate=SAMPLE_RATE)
 
 
-def _is_silence_hallucination(text: str, no_speech_prob: float, rms: float) -> bool:
+_WORD_TOKEN_RE = re.compile(r"[0-9A-Za-z]+")
+
+
+def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
+    """Detect Whisper decoder repetition loops and verbatim Glossary prompt echoes."""
+    trimmed = (text or "").strip()
+    if not trimmed:
+        return False
+    if not any(ch.isalnum() for ch in trimmed):
+        return True
+    if prompt and prompt.lstrip().startswith("Glossary:") and trimmed.lower().startswith("glossary:"):
+        return True
+
+    tokens = [m.group(0).lower() for m in _WORD_TOKEN_RE.finditer(trimmed)]
+    if not tokens:
+        return True
+
+    total = len(tokens)
+    counts: Dict[str, int] = {}
+    for tok in tokens:
+        counts[tok] = counts.get(tok, 0) + 1
+    unique_count = len(counts)
+
+    # Consecutive single-word loop (>= 4 repeats covering >= 60% or <= 2 unique words).
+    max_run = 1
+    run = 1
+    for i in range(1, total):
+        if tokens[i] == tokens[i - 1]:
+            run += 1
+            if run > max_run:
+                max_run = run
+        else:
+            run = 1
+    if max_run >= 4 and (max_run * 5 >= total * 3 or unique_count <= 2):
+        return True
+
+    # Low-entropy single-word dominance on 6+ tokens (>= 75% identical token).
+    if total >= 6 and max(counts.values()) * 4 >= total * 3:
+        return True
+
+    # Consecutive 2- or 3-word phrase loop (>= 3 repeats covering >= 75%).
+    for width in (2, 3):
+        if total >= width * 3:
+            best_covered = 0
+            i = 0
+            while i + width <= total:
+                reps = 1
+                while (
+                    i + (reps + 1) * width <= total
+                    and tokens[i : i + width]
+                    == tokens[i + reps * width : i + (reps + 1) * width]
+                ):
+                    reps += 1
+                if reps >= 3:
+                    best_covered = max(best_covered, reps * width)
+                    i += reps * width
+                else:
+                    i += 1
+            if best_covered * 4 >= total * 3:
+                return True
+
+    # Comma-separated prompt-glossary echo with repeated terms (even 3x).
+    if prompt and "," in trimmed:
+        body = prompt.strip()
+        if body.startswith("Glossary:"):
+            body = body[len("Glossary:") :]
+        glossary_terms = {
+            s.strip().rstrip(".").lower()
+            for s in body.split(",")
+            if s.strip().rstrip(".")
+        }
+        if glossary_terms:
+            items = [
+                _PUNCT_STRIP_RE.sub("", part).strip().lower()
+                for part in trimmed.split(",")
+            ]
+            items = [item for item in items if item]
+            if len(items) >= 3 and all(item in glossary_terms for item in items) and len(set(items)) < len(items):
+                return True
+
+    return False
+
+
+def _is_silence_hallucination(
+    text: str,
+    no_speech_prob: float,
+    rms: float,
+    prompt: Optional[str] = None,
+) -> bool:
+    if not text or not any(ch.isalnum() for ch in text):
+        return True
+    if _is_repetition_loop(text, prompt):
+        return True
     if no_speech_prob > 0.85 and rms < 0.015:
         return True
     normalized = _PUNCT_STRIP_RE.sub("", text).strip().lower()
@@ -179,6 +271,9 @@ def _single_encode_transcribe(
 
     tokenizer, suppressed_tokens = _get_tokenizer(model, lang)
 
+    base_prompt_ids = list(tokenizer.sot_sequence)
+    base_prompt_ids.append(tokenizer.no_timestamps)
+
     prompt_ids = []
     if prompt and prompt.strip():
         encoded = tokenizer.encode(" " + prompt.strip())
@@ -188,8 +283,7 @@ def _single_encode_transcribe(
             prompt_ids.append(tokenizer.sot_prev)
             prompt_ids.extend(encoded)
 
-    prompt_ids.extend(tokenizer.sot_sequence)
-    prompt_ids.append(tokenizer.no_timestamps)
+    prompt_ids.extend(base_prompt_ids)
 
     result = model.model.generate(
         encoder_output,
@@ -209,11 +303,15 @@ def _single_encode_transcribe(
     text = tokenizer.decode(result.sequences_ids[0]).strip()
     no_speech_prob = float(result.no_speech_prob)
 
-    # Guard against rare greedy/beam repetition loops without penalizing normal latency.
-    if text and get_compression_ratio(text) > 2.4:
+    # Guard against greedy/beam repetition loops and prompt-echo loops (zlib compression
+    # ratio alone misses short <50-byte loops like "KWin, kWin, kWin, kWin, kWin, kWin").
+    # Retry without the glossary prompt prefix so real speech recovers cleanly while pure
+    # noise/breath collapses to empty.
+    is_loop = bool(text) and (get_compression_ratio(text) > 2.4 or _is_repetition_loop(text, prompt))
+    if is_loop:
         fallback = model.model.generate(
             encoder_output,
-            [prompt_ids],
+            [base_prompt_ids],
             beam_size=1,
             num_hypotheses=1,
             sampling_topk=0,
@@ -228,7 +326,10 @@ def _single_encode_transcribe(
             suppress_tokens=suppressed_tokens,
         )[0]
         fb_text = tokenizer.decode(fallback.sequences_ids[0]).strip()
-        if fb_text and get_compression_ratio(fb_text) < get_compression_ratio(text):
+        if not fb_text or _is_repetition_loop(fb_text, prompt):
+            text = ""
+            no_speech_prob = float(fallback.no_speech_prob)
+        elif get_compression_ratio(fb_text) < get_compression_ratio(text) or _is_repetition_loop(text, prompt):
             text = fb_text
             no_speech_prob = float(fallback.no_speech_prob)
 
@@ -298,9 +399,9 @@ def _transcribe_sync(
                 _model, audio, norm_lang, prompt
             )
 
-    if _is_silence_hallucination(text, no_speech_prob, rms):
+    if _is_silence_hallucination(text, no_speech_prob, rms, prompt):
         logger.info(
-            "Suppressed silence hallucination: text=%r no_speech_prob=%.3f rms=%.5f",
+            "Suppressed hallucination: text=%r no_speech_prob=%.3f rms=%.5f",
             text,
             no_speech_prob,
             rms,

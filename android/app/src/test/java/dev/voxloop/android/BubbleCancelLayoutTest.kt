@@ -357,4 +357,104 @@ class BubbleCancelLayoutTest {
         assertTrue(below.y >= 120 + bubbleSizePx)
         assertTrue(below.y + stripH <= 2260)
     }
+
+    @Test
+    fun belowPlacementCentersHorizontallyDirectlyBelowBubble() {
+        val bubbleX = 1080 - 36 - bubbleSizePx // 870
+        val bubbleY = 1200
+        val placement = BubbleCancelLayout.computeBelowPlacement(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            safeLeftPx = 24,
+            safeTopPx = 100,
+            safeRightPx = 1056,
+            safeBottomPx = 2260,
+            bubbleX = bubbleX,
+            bubbleY = bubbleY,
+            bubbleSizePx = bubbleSizePx,
+            cancelSizePx = cancelSizePx,
+            gapPx = gapPx,
+        )
+
+        assertEquals(bubbleX + (bubbleSizePx - cancelSizePx) / 2, placement.x)
+        assertEquals(bubbleY + bubbleSizePx + gapPx, placement.y)
+        assertEquals(BubblePopoverAnchorSide.LEFT, placement.side)
+        assertTrue(placement.y + cancelSizePx <= 2260)
+    }
+
+    @Test
+    fun belowPlacementClampsHorizontallyAtLeftAndRightSafeInsets() {
+        val leftClamped = BubbleCancelLayout.computeBelowPlacement(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            safeLeftPx = 60,
+            safeTopPx = 100,
+            safeRightPx = 1020,
+            safeBottomPx = 2260,
+            bubbleX = 12,
+            bubbleY = 1000,
+            bubbleSizePx = bubbleSizePx,
+            cancelSizePx = cancelSizePx,
+            gapPx = gapPx,
+        )
+        assertEquals(60, leftClamped.x)
+        assertEquals(1000 + bubbleSizePx + gapPx, leftClamped.y)
+
+        val rightClamped = BubbleCancelLayout.computeBelowPlacement(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            safeLeftPx = 60,
+            safeTopPx = 100,
+            safeRightPx = 1020,
+            safeBottomPx = 2260,
+            bubbleX = 910,
+            bubbleY = 1000,
+            bubbleSizePx = bubbleSizePx,
+            cancelSizePx = cancelSizePx,
+            gapPx = gapPx,
+        )
+        assertEquals(1020 - cancelSizePx, rightClamped.x)
+        assertEquals(1000 + bubbleSizePx + gapPx, rightClamped.y)
+    }
+
+    @Test
+    fun belowPlacementFlipsCleanlyAboveBubbleWhenNearBottomEdge() {
+        val bubbleX = 36
+        val bubbleY = 2020 // belowY = 2020 + 174 + 30 = 2224; 2224 + 132 = 2356 > 2260
+        val flipped = BubbleCancelLayout.computeBelowPlacement(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            safeLeftPx = 24,
+            safeTopPx = 100,
+            safeRightPx = 1056,
+            safeBottomPx = 2260,
+            bubbleX = bubbleX,
+            bubbleY = bubbleY,
+            bubbleSizePx = bubbleSizePx,
+            cancelSizePx = cancelSizePx,
+            gapPx = gapPx,
+        )
+
+        assertEquals(bubbleX + (bubbleSizePx - cancelSizePx) / 2, flipped.x)
+        assertEquals(bubbleY - cancelSizePx - gapPx, flipped.y)
+        assertTrue(flipped.y >= 100)
+        assertTrue(flipped.y + cancelSizePx <= bubbleY)
+
+        // Exact boundary fit still stays below
+        val exactFitY = 2260 - cancelSizePx - gapPx - bubbleSizePx
+        val staysBelow = BubbleCancelLayout.computeBelowPlacement(
+            screenWidthPx = 1080,
+            screenHeightPx = 2400,
+            safeLeftPx = 24,
+            safeTopPx = 100,
+            safeRightPx = 1056,
+            safeBottomPx = 2260,
+            bubbleX = bubbleX,
+            bubbleY = exactFitY,
+            bubbleSizePx = bubbleSizePx,
+            cancelSizePx = cancelSizePx,
+            gapPx = gapPx,
+        )
+        assertEquals(2260 - cancelSizePx, staysBelow.y)
+    }
 }

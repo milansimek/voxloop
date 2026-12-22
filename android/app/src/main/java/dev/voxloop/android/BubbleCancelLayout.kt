@@ -62,6 +62,56 @@ object BubbleCancelLayout {
     }
 
     /**
+     * Places the circular 44dp Cancel (`×`) button centered horizontally directly below the
+     * floating bubble (`bubbleY + bubbleSizePx + gapPx`), keeping the horizontal side free for
+     * the reply popover. Only when placing below would exceed [safeBottomPx], flips cleanly above
+     * the bubble (`bubbleY - cancelSizePx - gapPx`), clamped inside safe bounds.
+     */
+    fun computeBelowPlacement(
+        screenWidthPx: Int,
+        screenHeightPx: Int,
+        safeLeftPx: Int,
+        safeTopPx: Int,
+        safeRightPx: Int,
+        safeBottomPx: Int,
+        bubbleX: Int,
+        bubbleY: Int,
+        bubbleSizePx: Int,
+        cancelSizePx: Int,
+        gapPx: Int,
+    ): BubbleCancelPlacement {
+        val effectiveSize = cancelSizePx.coerceAtLeast(1)
+        val effectiveGap = gapPx.coerceAtLeast(0)
+        val bubbleCenterX = bubbleX + bubbleSizePx / 2
+        val side = if (bubbleCenterX < screenWidthPx / 2) {
+            BubblePopoverAnchorSide.RIGHT
+        } else {
+            BubblePopoverAnchorSide.LEFT
+        }
+
+        val minX = safeLeftPx.coerceAtLeast(0)
+        val maxX = (safeRightPx - effectiveSize).coerceAtLeast(minX)
+        val desiredX = bubbleX + (bubbleSizePx - effectiveSize) / 2
+        val clampedX = desiredX.coerceIn(minX, maxX)
+
+        val minY = safeTopPx.coerceAtLeast(0)
+        val maxY = (safeBottomPx - effectiveSize).coerceAtLeast(minY)
+        val belowY = bubbleY + bubbleSizePx + effectiveGap
+        val aboveY = bubbleY - effectiveSize - effectiveGap
+        val chosenY = if (belowY + effectiveSize <= safeBottomPx) {
+            belowY.coerceIn(minY, maxY)
+        } else {
+            aboveY.coerceIn(minY, maxY)
+        }
+
+        return BubbleCancelPlacement(
+            x = clampedX,
+            y = chosenY,
+            side = side,
+        )
+    }
+
+    /**
      * Places the circular 44dp Camera (`📷`) button cleanly beside [cancelPlacement] on the
      * inward side with [gapPx] spacing. If the horizontal safe region is too narrow to fit
      * side-by-side without overlapping the cancel circle, falls back to stacking vertically

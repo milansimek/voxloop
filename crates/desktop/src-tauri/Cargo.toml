@@ -38,3 +38,6 @@ tauri-plugin-global-shortcut = ">=2.4.1, <3.0.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

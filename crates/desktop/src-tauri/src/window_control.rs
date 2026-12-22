@@ -4,7 +4,9 @@
 //! via `zbus` with a pure in-memory `callDBus` callback (zero temp output files, works on both
 //! Wayland and X11). Falls back to X11 `wmctrl`/`xdotool` when KWin D-Bus is unavailable on X11.
 
-use voxloop_desktop_core::{WindowAction, WindowActionEvent, WindowActionResult};
+#[cfg(target_os = "linux")]
+use voxloop_desktop_core::WindowAction;
+use voxloop_desktop_core::{WindowActionEvent, WindowActionResult};
 
 /// Execute a validated remote `WindowActionEvent`, honoring the user's `remote_window_control`
 /// setting and returning a structured `WindowActionResult` ready for

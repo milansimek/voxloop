@@ -2361,8 +2361,7 @@ mod tests {
                 assert!(tv.json);
                 match tv.action {
                     TvCommand::Display(d) => {
-                        assert_eq!(d.mode, TvDisplayMode::Cycle);
-                        assert_eq!(d.mode.as_wire_value(), "cycle");
+                        assert_eq!(d.mode, None);
                     }
                     other => panic!("unexpected tv action: {other:?}"),
                 }
@@ -2384,8 +2383,8 @@ mod tests {
                     action: TvCommand::Display(d),
                     ..
                 }) => {
-                    assert_eq!(d.mode, expected_mode);
-                    assert_eq!(d.mode.as_wire_value(), expected_wire);
+                    assert_eq!(d.mode, Some(expected_mode));
+                    assert_eq!(d.mode.expect("mode").as_wire_value(), expected_wire);
                 }
                 other => panic!("unexpected command: {other:?}"),
             }

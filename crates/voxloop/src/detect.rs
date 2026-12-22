@@ -47,23 +47,60 @@ pub struct ContextOverrides<'a> {
 
 pub fn detect_context(overrides: ContextOverrides<'_>) -> AgentContext {
     let session = detect_session();
-    let harness = session.harness.unwrap_or(HarnessKind::Other);
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let detected_project = detect_project_name(&cwd);
+    build_agent_context(session, detected_project, detect_hostname(), overrides)
+}
+
+fn harness_from_peer_prefix(peer: &str) -> Option<HarnessKind> {
+    let lower = peer.to_ascii_lowercase();
+    if lower == "opencode" || lower.starts_with("opencode-") {
+        Some(HarnessKind::Opencode)
+    } else if lower == "claude" || lower.starts_with("claude-") {
+        Some(HarnessKind::Claude)
+    } else if lower == "hermes" || lower.starts_with("hermes-") {
+        Some(HarnessKind::Hermes)
+    } else if lower == "agy" || lower.starts_with("agy-") {
+        Some(HarnessKind::Agy)
+    } else {
+        None
+    }
+}
+
+fn build_agent_context(
+    session: DetectedSession,
+    detected_project: String,
+    host: String,
+    overrides: ContextOverrides<'_>,
+) -> AgentContext {
+    let detected_harness = session.harness.unwrap_or(HarnessKind::Other);
 
     let project = overrides
         .project
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| detect_project_name(&cwd));
+        .unwrap_or(detected_project);
 
-    let agent_peer = overrides
+    let auto_peer = derive_peer_name(detected_harness, &project, session.session_id.as_deref());
+    let custom_peer = overrides
         .peer
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(sanitize_peer_name)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| derive_peer_name(harness, &project, session.session_id.as_deref()));
+        .filter(|s| !s.is_empty());
+
+    let (agent_peer, harness, session_id, session_title) = match custom_peer {
+        Some(peer) if peer != auto_peer => {
+            // An explicit `--peer` that differs from the auto-detected parent session must
+            // never inherit the parent's conversation ID or title (e.g. a child OpenCode
+            // session spawned from Antigravity must not borrow the parent's Antigravity title).
+            let resolved_harness = harness_from_peer_prefix(&peer).unwrap_or(detected_harness);
+            (peer, resolved_harness, None, None)
+        }
+        Some(peer) => (peer, detected_harness, session.session_id, session.title),
+        None => (auto_peer, detected_harness, session.session_id, session.title),
+    };
 
     let voice_id = overrides
         .voice
@@ -75,38 +112,82 @@ pub fn detect_context(overrides: ContextOverrides<'_>) -> AgentContext {
     AgentContext {
         agent_peer,
         harness,
-        host: detect_hostname(),
+        host,
         project,
-        session_id: session.session_id,
-        session_title: session.title,
+        session_id,
+        session_title,
         voice_id,
     }
 }
 
+#[derive(Debug, Default)]
+struct HarnessEnvSignals {
+    agy_conv_id: Option<String>,
+    agy_addr: Option<String>,
+    agy_csrf: Option<String>,
+    claude_env: bool,
+    opencode_sid: Option<String>,
+    opencode_env: bool,
+    hermes_sid: Option<String>,
+    hermes_env: bool,
+}
+
+impl HarnessEnvSignals {
+    fn from_process_env() -> Self {
+        Self {
+            agy_conv_id: non_empty_env("ANTIGRAVITY_CONVERSATION_ID"),
+            agy_addr: non_empty_env("ANTIGRAVITY_LS_ADDRESS"),
+            agy_csrf: non_empty_env("ANTIGRAVITY_CSRF_TOKEN"),
+            claude_env: non_empty_env("CLAUDECODE").is_some()
+                || non_empty_env("CLAUDE_CODE_ENTRYPOINT").is_some(),
+            opencode_sid: non_empty_env("OPENCODE_SESSION_ID"),
+            opencode_env: non_empty_env("OPENCODE").is_some(),
+            hermes_sid: non_empty_env("HERMES_SESSION_ID"),
+            hermes_env: non_empty_env("HERMES_AGENT").is_some(),
+        }
+    }
+
+    fn has_inner_cli_harness(&self) -> bool {
+        self.opencode_sid.is_some()
+            || self.opencode_env
+            || self.claude_env
+            || self.hermes_sid.is_some()
+            || self.hermes_env
+    }
+}
+
 pub fn detect_session() -> DetectedSession {
-    // 1. Antigravity
-    let agy_conv_id = non_empty_env("ANTIGRAVITY_CONVERSATION_ID");
-    let agy_addr = non_empty_env("ANTIGRAVITY_LS_ADDRESS");
-    if agy_conv_id.is_some() || agy_addr.is_some() {
-        let title = match (&agy_addr, &agy_conv_id) {
-            (Some(addr), Some(conv_id)) => {
-                let csrf = non_empty_env("ANTIGRAVITY_CSRF_TOKEN");
-                fetch_antigravity_title(addr, conv_id, csrf.as_deref())
-            }
-            _ => None,
-        };
+    let env = HarnessEnvSignals::from_process_env();
+
+    // 1. On Linux, walk /proc ancestors closest-parent-first so a nested child harness
+    //    (e.g. OpenCode or Claude Code spawned from an Antigravity shell inheriting
+    //    ANTIGRAVITY_*) always wins over a more distant parent harness.
+    if let Some(proc_detected) = detect_closest_harness_from_proc(&env) {
+        return proc_detected;
+    }
+
+    detect_session_from_env(&env, fetch_antigravity_title)
+}
+
+fn detect_session_from_env<F>(env: &HarnessEnvSignals, fetch_agy_title: F) -> DetectedSession
+where
+    F: FnOnce(&str, &str, Option<&str>) -> Option<String>,
+{
+    // Inner / CLI harnesses take precedence over Antigravity because Antigravity shells
+    // commonly spawn OpenCode, Claude Code, or Hermes child processes that inherit
+    // ANTIGRAVITY_* env vars.
+
+    // 1. OpenCode
+    if env.opencode_sid.is_some() || env.opencode_env {
         return DetectedSession {
-            harness: Some(HarnessKind::Agy),
-            session_id: agy_conv_id,
-            title,
+            harness: Some(HarnessKind::Opencode),
+            session_id: env.opencode_sid.clone(),
+            title: None,
         };
     }
 
-    // 2. Claude Code (Linux /proc ancestor walk -> ~/.claude/sessions/<ppid>.json)
-    if let Some(claude) = detect_claude_from_proc() {
-        return claude;
-    }
-    if non_empty_env("CLAUDECODE").is_some() || non_empty_env("CLAUDE_CODE_ENTRYPOINT").is_some() {
+    // 2. Claude Code
+    if env.claude_env {
         return DetectedSession {
             harness: Some(HarnessKind::Claude),
             session_id: None,
@@ -114,22 +195,25 @@ pub fn detect_session() -> DetectedSession {
         };
     }
 
-    // 3. OpenCode
-    if let Some(sid) = non_empty_env("OPENCODE_SESSION_ID") {
+    // 3. Hermes
+    if env.hermes_sid.is_some() || env.hermes_env {
         return DetectedSession {
-            harness: Some(HarnessKind::Opencode),
-            session_id: Some(sid),
+            harness: Some(HarnessKind::Hermes),
+            session_id: env.hermes_sid.clone(),
             title: None,
         };
     }
 
-    // 4. Hermes
-    let hermes_sid = non_empty_env("HERMES_SESSION_ID");
-    if hermes_sid.is_some() || non_empty_env("HERMES_AGENT").is_some() {
+    // 4. Antigravity
+    if env.agy_conv_id.is_some() || env.agy_addr.is_some() {
+        let title = match (env.agy_addr.as_deref(), env.agy_conv_id.as_deref()) {
+            (Some(addr), Some(conv_id)) => fetch_agy_title(addr, conv_id, env.agy_csrf.as_deref()),
+            _ => None,
+        };
         return DetectedSession {
-            harness: Some(HarnessKind::Hermes),
-            session_id: hermes_sid,
-            title: None,
+            harness: Some(HarnessKind::Agy),
+            session_id: env.agy_conv_id.clone(),
+            title,
         };
     }
 
@@ -438,11 +522,19 @@ fn claude_sessions_dir() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_claude_from_proc() -> Option<DetectedSession> {
-    let sessions_dir = claude_sessions_dir()?;
-    if !sessions_dir.is_dir() {
-        return None;
+fn read_comm_from_proc(pid: u32) -> Option<String> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_closest_harness_from_proc(env: &HarnessEnvSignals) -> Option<DetectedSession> {
+    let claude_dir = claude_sessions_dir().filter(|d| d.is_dir());
 
     let mut pid = std::process::id();
     for _ in 0..MAX_PROC_ANCESTOR_HOPS {
@@ -450,8 +542,42 @@ fn detect_claude_from_proc() -> Option<DetectedSession> {
         if ppid <= 1 || ppid == pid {
             break;
         }
-        if let Some(session) = read_claude_session_file(&sessions_dir, ppid) {
+        if let Some(ref sessions_dir) = claude_dir
+            && let Some(session) = read_claude_session_file(sessions_dir, ppid)
+        {
             return Some(session);
+        }
+        if let Some(comm) = read_comm_from_proc(ppid) {
+            if comm == "opencode" || comm.starts_with("opencode-") {
+                return Some(DetectedSession {
+                    harness: Some(HarnessKind::Opencode),
+                    session_id: env.opencode_sid.clone(),
+                    title: None,
+                });
+            }
+            if comm == "hermes" {
+                return Some(DetectedSession {
+                    harness: Some(HarnessKind::Hermes),
+                    session_id: env.hermes_sid.clone(),
+                    title: None,
+                });
+            }
+            if (comm == "agy" || comm == "antigravity" || comm.starts_with("language_server"))
+                && !env.has_inner_cli_harness()
+                && (env.agy_conv_id.is_some() || env.agy_addr.is_some())
+            {
+                let title = match (env.agy_addr.as_deref(), env.agy_conv_id.as_deref()) {
+                    (Some(addr), Some(conv_id)) => {
+                        fetch_antigravity_title(addr, conv_id, env.agy_csrf.as_deref())
+                    }
+                    _ => None,
+                };
+                return Some(DetectedSession {
+                    harness: Some(HarnessKind::Agy),
+                    session_id: env.agy_conv_id.clone(),
+                    title,
+                });
+            }
         }
         pid = ppid;
     }
@@ -459,7 +585,7 @@ fn detect_claude_from_proc() -> Option<DetectedSession> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_claude_from_proc() -> Option<DetectedSession> {
+fn detect_closest_harness_from_proc(_env: &HarnessEnvSignals) -> Option<DetectedSession> {
     None
 }
 
@@ -636,5 +762,97 @@ mod tests {
         let title = parse_antigravity_http_response(&chunked).expect("parsed summary");
         assert_eq!(title.chars().count(), SUMMARY_MAX_CHARS);
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn inner_cli_harnesses_take_precedence_over_inherited_antigravity_env() {
+        let opencode_in_agy = HarnessEnvSignals {
+            agy_conv_id: Some("55e5-parent".to_string()),
+            agy_addr: Some("http://127.0.0.1:9999".to_string()),
+            opencode_sid: Some("ses_abc123".to_string()),
+            opencode_env: true,
+            ..Default::default()
+        };
+        let detected = detect_session_from_env(&opencode_in_agy, |_, _, _| {
+            panic!("must not query parent Antigravity title when OpenCode env is set");
+        });
+        assert_eq!(detected.harness, Some(HarnessKind::Opencode));
+        assert_eq!(detected.session_id.as_deref(), Some("ses_abc123"));
+        assert!(detected.title.is_none());
+
+        let opencode_flag_only = HarnessEnvSignals {
+            agy_conv_id: Some("55e5-parent".to_string()),
+            opencode_env: true,
+            ..Default::default()
+        };
+        let detected_flag = detect_session_from_env(&opencode_flag_only, |_, _, _| None);
+        assert_eq!(detected_flag.harness, Some(HarnessKind::Opencode));
+
+        let claude_in_agy = HarnessEnvSignals {
+            agy_conv_id: Some("55e5-parent".to_string()),
+            claude_env: true,
+            ..Default::default()
+        };
+        let detected_claude = detect_session_from_env(&claude_in_agy, |_, _, _| None);
+        assert_eq!(detected_claude.harness, Some(HarnessKind::Claude));
+
+        let hermes_in_agy = HarnessEnvSignals {
+            agy_conv_id: Some("55e5-parent".to_string()),
+            hermes_sid: Some("herm-99".to_string()),
+            ..Default::default()
+        };
+        let detected_hermes = detect_session_from_env(&hermes_in_agy, |_, _, _| None);
+        assert_eq!(detected_hermes.harness, Some(HarnessKind::Hermes));
+        assert_eq!(detected_hermes.session_id.as_deref(), Some("herm-99"));
+
+        let pure_agy = HarnessEnvSignals {
+            agy_conv_id: Some("55e5-parent".to_string()),
+            agy_addr: Some("http://127.0.0.1:9999".to_string()),
+            ..Default::default()
+        };
+        let detected_agy =
+            detect_session_from_env(&pure_agy, |_, _, _| Some("Main Session".to_string()));
+        assert_eq!(detected_agy.harness, Some(HarnessKind::Agy));
+        assert_eq!(detected_agy.title.as_deref(), Some("Main Session"));
+    }
+
+    #[test]
+    fn explicit_custom_peer_drops_mismatched_parent_title_and_infers_harness() {
+        let parent_agy = DetectedSession {
+            harness: Some(HarnessKind::Agy),
+            session_id: Some("55e5-parent".to_string()),
+            title: Some("Parent Antigravity Session".to_string()),
+        };
+        let ctx = build_agent_context(
+            parent_agy.clone(),
+            "my-repo".to_string(),
+            "devbox".to_string(),
+            ContextOverrides {
+                peer: Some("opencode-my-repo"),
+                project: None,
+                voice: None,
+            },
+        );
+        assert_eq!(ctx.agent_peer, "opencode-my-repo");
+        assert_eq!(ctx.harness, HarnessKind::Opencode);
+        assert!(ctx.session_id.is_none());
+        assert!(ctx.session_title.is_none());
+
+        // Passing the same peer as auto-detected preserves the session title & harness.
+        let same_ctx = build_agent_context(
+            parent_agy,
+            "my-repo".to_string(),
+            "devbox".to_string(),
+            ContextOverrides {
+                peer: Some("agy-my-repo-55e5"),
+                project: None,
+                voice: None,
+            },
+        );
+        assert_eq!(same_ctx.harness, HarnessKind::Agy);
+        assert_eq!(
+            same_ctx.session_title.as_deref(),
+            Some("Parent Antigravity Session")
+        );
     }
 }

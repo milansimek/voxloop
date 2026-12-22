@@ -67,6 +67,7 @@ class FloatingPttBubble(
     private val hasPendingScreenshotAttachment: () -> Boolean = { false },
     private val onOpenPopoverUrl: (label: String, url: String) -> Unit = { _, _ -> },
     private val onSelectLiveTargetOverride: (peer: String) -> Unit = {},
+    private val onClearPinnedTarget: () -> Unit = {},
 ) {
     private val windowManager: WindowManager? = context.getSystemService(WindowManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -846,11 +847,13 @@ class FloatingPttBubble(
     private fun shouldShowQuickPickStrip(state: VoxLoopServiceState): Boolean {
         if (!isAttached || !Settings.canDrawOverlays(context)) return false
         if (popoverView != null) return false
-        if (!VoxLoopPrefs.isLiveTargetPreviewEnabled(context)) return false
-        if (state.quickPickSessions.isEmpty()) return false
-        return state.manualRecording ||
+        val isLive = state.manualRecording ||
             (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) ||
             state.transcribing
+        if (!isLive) return false
+        if (!state.pinnedPeer.isNullOrBlank()) return true
+        if (!VoxLoopPrefs.isLiveTargetPreviewEnabled(context)) return false
+        return state.quickPickSessions.isNotEmpty()
     }
 
     private fun syncQuickPickStripForState(state: VoxLoopServiceState) {
@@ -863,6 +866,7 @@ class FloatingPttBubble(
         val visualBubbleX = (layoutParams?.x ?: 0) + haloPaddingPx
         val alignRight = (visualBubbleX + buttonDiameterPx / 2) >= bounds.width / 2
         val chips = state.quickPickSessions.take(3)
+        val pinnedLabel = state.activePinnedDisplayLabel()
 
         val existing = quickPickStripView
         if (existing != null) {
@@ -871,6 +875,7 @@ class FloatingPttBubble(
                 activePeer = state.liveTargetPeer,
                 locked = state.liveTargetLocked,
                 alignRight = alignRight,
+                pinnedLabel = pinnedLabel,
             )
             updateQuickPickStripPosition()
             if (changed) {
@@ -882,12 +887,14 @@ class FloatingPttBubble(
         val strip = QuickPickTargetStripView(
             context = context,
             onChipSelected = { peer -> onSelectLiveTargetOverride(peer) },
+            onClearPinnedTarget = { onClearPinnedTarget() },
         )
         strip.bind(
             sessions = chips,
             activePeer = state.liveTargetPeer,
             locked = state.liveTargetLocked,
             alignRight = alignRight,
+            pinnedLabel = pinnedLabel,
         )
 
         val (measuredW, measuredH) = measureQuickPickStrip(strip, bounds)
@@ -1736,8 +1743,19 @@ private class FloatingBubbleButtonView(
     private val barBounds = RectF()
 
     private val brandIcon: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_notification)?.mutate()
+    private val pinBadgeIcon: Drawable? = ContextCompat.getDrawable(context, R.drawable.ic_pin)?.mutate()
+    private val pinBadgeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = colorCarbon
+    }
+    private val pinBadgeRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * density
+        color = colorSignal
+    }
 
     private var mode: BubbleVisualMode = BubbleVisualMode.IDLE
+    private var isPinned: Boolean = false
     private var idleAlpha: Float = VoxLoopPrefs.DEFAULT_FLOATING_BUBBLE_OPACITY / 100f
     private var dragging: Boolean = false
     private var targetMicLevel: Float = 0f
@@ -1792,6 +1810,16 @@ private class FloatingBubbleButtonView(
             if (state.micLevel.isFinite()) state.micLevel.coerceIn(0f, 1f) else 0f
         } else {
             0f
+        }
+
+        val nextPinned = !state.pinnedPeer.isNullOrBlank()
+        if (nextPinned != isPinned) {
+            isPinned = nextPinned
+            contentDescription = if (isPinned) {
+                "VoxLoop Push-to-Talk (Pinned to ${state.activePinnedDisplayLabel()})"
+            } else {
+                "VoxLoop Push-to-Talk"
+            }
         }
 
         if (nextMode != mode) {
@@ -1942,6 +1970,28 @@ private class FloatingBubbleButtonView(
             BubbleVisualMode.RECORDING_MANUAL -> drawManualRecordingCue(canvas, cx, cy, smoothedMicLevel, wave)
             BubbleVisualMode.RECORDING_VAD -> drawVadSpeakingBars(canvas, cx, cy, smoothedMicLevel, wave)
         }
+
+        if (isPinned) {
+            drawPinnedBadge(canvas, cx, cy, radius)
+        }
+    }
+
+    private fun drawPinnedBadge(canvas: Canvas, cx: Float, cy: Float, radius: Float) {
+        val badgeRadius = 7.5f * density
+        val badgeCx = cx + radius * 0.68f
+        val badgeCy = cy - radius * 0.68f
+        canvas.drawCircle(badgeCx, badgeCy, badgeRadius, pinBadgeFillPaint)
+        canvas.drawCircle(badgeCx, badgeCy, badgeRadius - 0.7f * density, pinBadgeRingPaint)
+        val drawable = pinBadgeIcon ?: return
+        val half = (4.6f * density).roundToInt()
+        DrawableCompat.setTint(drawable, colorSignal)
+        drawable.setBounds(
+            badgeCx.roundToInt() - half,
+            badgeCy.roundToInt() - half,
+            badgeCx.roundToInt() + half,
+            badgeCy.roundToInt() + half,
+        )
+        drawable.draw(canvas)
     }
 
     private fun drawBrandIcon(canvas: Canvas, cx: Float, cy: Float, tint: Int) {
@@ -2310,6 +2360,7 @@ private class CameraBubbleButtonView(
 private class QuickPickTargetStripView(
     context: Context,
     private val onChipSelected: (peer: String) -> Unit,
+    private val onClearPinnedTarget: () -> Unit,
 ) : LinearLayout(context) {
 
     private val density = context.resources.displayMetrics.density
@@ -2320,6 +2371,7 @@ private class QuickPickTargetStripView(
     private var boundActivePeer: String? = null
     private var boundLocked: Boolean = false
     private var boundAlignRight: Boolean = true
+    private var boundPinnedLabel: String? = null
 
     init {
         orientation = VERTICAL
@@ -2341,13 +2393,17 @@ private class QuickPickTargetStripView(
         activePeer: String?,
         locked: Boolean,
         alignRight: Boolean,
+        pinnedLabel: String? = null,
     ): Boolean {
-        val limited = sessions.take(3)
+        val normalizedPinned = pinnedLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val limited = if (normalizedPinned != null) emptyList() else sessions.take(3)
+        val expectedCount = if (normalizedPinned != null) 1 else limited.size
         if (limited == boundSessions &&
             activePeer == boundActivePeer &&
             locked == boundLocked &&
             alignRight == boundAlignRight &&
-            childCount == limited.size
+            normalizedPinned == boundPinnedLabel &&
+            childCount == expectedCount
         ) {
             return false
         }
@@ -2355,9 +2411,45 @@ private class QuickPickTargetStripView(
         boundActivePeer = activePeer
         boundLocked = locked
         boundAlignRight = alignRight
+        boundPinnedLabel = normalizedPinned
         gravity = if (alignRight) Gravity.END else Gravity.START
 
         removeAllViews()
+        if (normalizedPinned != null) {
+            val shortLabel = formatQuickPickLabel(normalizedPinned, maxChars = 16)
+            val pinnedPill = TextView(context).apply {
+                layoutParams = LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    LayoutParams.WRAP_CONTENT,
+                )
+                text = "Pinned: $shortLabel  ✕"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = dpToPx(220f)
+                minHeight = dpToPx(32f)
+                gravity = Gravity.CENTER_VERTICAL
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#FFF7ED"))
+                setPadding(dpToPx(12f), dpToPx(5f), dpToPx(12f), dpToPx(5f))
+                elevation = dpToPxFloat(6f)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dpToPxFloat(999f)
+                    setColor(Color.parseColor("#EB3B1C0E"))
+                    setStroke(dpToPx(1.5f), Color.parseColor("#FF6B35"))
+                }
+                isClickable = true
+                isFocusable = false
+                contentDescription = "Pinned to $normalizedPinned. Tap to unpin."
+                setOnClickListener { v ->
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onClearPinnedTarget()
+                }
+            }
+            addView(pinnedPill)
+            return true
+        }
         limited.forEachIndexed { index, session ->
             val isActive = session.peer == activePeer
             val chip = TextView(context).apply {

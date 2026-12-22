@@ -67,6 +67,43 @@ object VoiceCommandParser {
         option = RegexOption.IGNORE_CASE,
     )
 
+    private val UNPIN_LEADING_FILLER_REGEX = Regex(
+        pattern = """^(?:(?:(?:ok|okay|hey)[,\s]+)?vox\s*loop|hey|okay|ok|please|oh|uh|um|well)(?:[\s,.;:!—–-]+|$)""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    private val STANDALONE_UNPIN_REGEX = Regex(
+        pattern = """^(?:unpin(?:\s+(?:the\s+|this\s+|current\s+)?(?:session|chat|target|agent|thread|tab|conversation|it))?|unlock\s+(?:the\s+|this\s+|current\s+)?(?:session|chat|target|agent|thread|tab|conversation)|(?:clear|remove|release|disable|turn\s+off)\s+(?:the\s+|this\s+|current\s+)?(?:pin|pinned\s+(?:session|chat|target|agent)|session\s+pin|chat\s+pin|target\s+pin)|stop\s+pinning)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+
+    /**
+     * Returns `true` when [transcript] is a standalone spoken command to unpin/unlock the
+     * currently pinned session (e.g. `"unpin"`, `"unpin session"`, `"unlock chat"`,
+     * `"clear pin"`, `"remove pin"`, `"stop pinning"`), allowing optional leading fillers
+     * (`"hey"`, `"okay"`, `"please"`, `"VoxLoop"`) and optional trailing `"please"` /
+     * punctuation. Normal sentences mentioning `"unpin"` in context return `false`.
+     */
+    fun isUnpinCommand(transcript: String): Boolean {
+        var cleaned = transcript.trim().trimStart('"', '\'', '“', '‘')
+        if (cleaned.isEmpty()) return false
+
+        cleaned = CANCEL_TRAILING_PUNCT_REGEX.replace(cleaned, "").trim()
+        if (cleaned.isEmpty()) return false
+
+        cleaned = CANCEL_TRAILING_PLEASE_REGEX.replace(cleaned, "").trim()
+        cleaned = CANCEL_TRAILING_PUNCT_REGEX.replace(cleaned, "").trim()
+        if (cleaned.isEmpty()) return false
+
+        var standalone = cleaned
+        for (i in 0 until 6) {
+            val match = UNPIN_LEADING_FILLER_REGEX.find(standalone) ?: break
+            standalone = standalone.substring(match.range.last + 1).trimStart()
+            if (standalone.isEmpty()) break
+        }
+        return standalone.isNotEmpty() && STANDALONE_UNPIN_REGEX.matches(standalone)
+    }
+
     /**
      * Returns `true` when [transcript] is a spoken command to cancel/discard the current
      * voice utterance — either as a standalone cancel phrase (with optional leading fillers

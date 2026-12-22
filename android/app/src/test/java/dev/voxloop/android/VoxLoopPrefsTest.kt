@@ -283,6 +283,53 @@ class VoxLoopPrefsTest {
         assertTrue(VoxLoopPrefs(backing).heardNotifyIds.isEmpty())
     }
 
+    @Test
+    fun pinnedTargetPersistsAcrossRestartsAndClearsWhenServerUrlChangesOrClears() {
+        val backing = InMemorySharedPreferences()
+        val first = VoxLoopPrefs(backing)
+        first.serverUrl = "https://server-a.example.com"
+
+        assertEquals("", first.pinnedPeer)
+        assertEquals("", first.pinnedLabel)
+        assertEquals("", first.pinnedSource)
+
+        first.savePinnedTarget(peer = "  peer-builder  ", label = "  Builder  ", source = "  agent-bus  ")
+
+        val restarted = VoxLoopPrefs(backing)
+        assertEquals("peer-builder", restarted.pinnedPeer)
+        assertEquals("Builder", restarted.pinnedLabel)
+        assertEquals("agent-bus", restarted.pinnedSource)
+
+        // Re-saving same server URL (trailing slash difference) preserves pinned target.
+        restarted.serverUrl = "https://server-a.example.com/"
+        assertEquals("peer-builder", VoxLoopPrefs(backing).pinnedPeer)
+
+        // Switching to a different server URL clears pinned target.
+        restarted.serverUrl = "https://server-b.example.com"
+        assertEquals("", VoxLoopPrefs(backing).pinnedPeer)
+        assertEquals("", VoxLoopPrefs(backing).pinnedLabel)
+        assertEquals("", VoxLoopPrefs(backing).pinnedSource)
+
+        // Saving with blank label falls back to peer; clearing server URL clears pinned target.
+        restarted.savePinnedTarget(peer = "peer-ops", label = "  ", source = null)
+        assertEquals("peer-ops", VoxLoopPrefs(backing).pinnedPeer)
+        assertEquals("peer-ops", VoxLoopPrefs(backing).pinnedLabel)
+        assertEquals("", VoxLoopPrefs(backing).pinnedSource)
+
+        restarted.serverUrl = ""
+        assertEquals("", VoxLoopPrefs(backing).pinnedPeer)
+        assertEquals("", VoxLoopPrefs(backing).pinnedLabel)
+        assertEquals("", VoxLoopPrefs(backing).pinnedSource)
+
+        // Explicit clearPinnedTarget wipes all three fields atomically.
+        restarted.serverUrl = "https://server-c.example.com"
+        restarted.savePinnedTarget(peer = "peer-nova", label = "Nova", source = "voxloop")
+        restarted.clearPinnedTarget()
+        assertEquals("", VoxLoopPrefs(backing).pinnedPeer)
+        assertEquals("", VoxLoopPrefs(backing).pinnedLabel)
+        assertEquals("", VoxLoopPrefs(backing).pinnedSource)
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

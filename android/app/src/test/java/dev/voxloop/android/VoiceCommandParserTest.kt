@@ -384,4 +384,58 @@ class VoiceCommandParserTest {
             assertFalse("Expected non-cancel for: $phrase", VoiceCommandParser.isCancelUtteranceCommand(phrase))
         }
     }
+
+    @Test
+    fun detectsStandaloneUnpinCommandsWithOptionalFillersAndPunctuation() {
+        val positiveCases = listOf(
+            "unpin",
+            "Unpin.",
+            "unpin session",
+            "unpin the session",
+            "unpin chat",
+            "unpin target",
+            "unpin agent",
+            "unlock session",
+            "unlock chat",
+            "unlock target",
+            "clear pin",
+            "clear the pin",
+            "remove pin",
+            "remove the pin",
+            "stop pinning",
+            "please unpin",
+            "Hey, unpin session, please!",
+            "Okay, unlock chat.",
+            "Hey VoxLoop, clear pin please!",
+            "Ok, please remove pin...",
+            "Well, stop pinning!",
+        )
+
+        for (phrase in positiveCases) {
+            assertTrue("Expected unpin match for: $phrase", VoiceCommandParser.isUnpinCommand(phrase))
+        }
+    }
+
+    @Test
+    fun rejectsNormalSentencesMentioningUnpinOrUnlock() {
+        val negativeCases = listOf(
+            "",
+            "   ",
+            "...",
+            "please",
+            "can you add an unpin button to the header",
+            "please don't unpin this session",
+            "why did the chat unpin itself",
+            "unpin the tab in chrome and restart the build",
+            "unlock",
+            "unlock the database migration lock",
+            "clear pin code from the login form",
+            "remove pin icon from the toolbar",
+            "stop pinning dependencies in Cargo.toml",
+        )
+
+        for (phrase in negativeCases) {
+            assertFalse("Expected non-unpin for: $phrase", VoiceCommandParser.isUnpinCommand(phrase))
+        }
+    }
 }

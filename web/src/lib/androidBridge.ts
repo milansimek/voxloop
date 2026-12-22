@@ -47,6 +47,9 @@ export interface NativeAndroidLiveState {
   liveTargetPeer?: string | null;
   liveTargetLabel?: string | null;
   liveTargetLocked?: boolean;
+  pinnedPeer?: string | null;
+  pinnedLabel?: string | null;
+  pinnedSource?: string | null;
 }
 
 export interface VoxLoopAndroidBridgeApi {
@@ -70,6 +73,8 @@ export interface VoxLoopAndroidBridgeApi {
   isLiveTargetPreviewEnabled?: () => boolean;
   setLiveTargetPreviewEnabled?: (enabled: boolean) => void;
   selectLiveTargetOverride?: (peer: string) => boolean;
+  setPinnedTarget?: (peer: string, label: string, source: string) => boolean;
+  clearPinnedTarget?: () => boolean;
 }
 
 declare global {
@@ -216,6 +221,18 @@ export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveSt
       ? parsed.liveTargetLabel.trim()
       : null;
   const liveTargetLocked = asBool(parsed.liveTargetLocked, false);
+  const pinnedPeer =
+    typeof parsed.pinnedPeer === 'string' && parsed.pinnedPeer.trim()
+      ? parsed.pinnedPeer.trim()
+      : null;
+  const pinnedLabel =
+    typeof parsed.pinnedLabel === 'string' && parsed.pinnedLabel.trim()
+      ? parsed.pinnedLabel.trim()
+      : null;
+  const pinnedSource =
+    typeof parsed.pinnedSource === 'string' && parsed.pinnedSource.trim()
+      ? parsed.pinnedSource.trim()
+      : null;
   return {
     isAlwaysListening: asBool(parsed.isAlwaysListening, false),
     vadPhase,
@@ -226,6 +243,9 @@ export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveSt
     liveTargetPeer,
     liveTargetLabel,
     liveTargetLocked,
+    pinnedPeer,
+    pinnedLabel,
+    pinnedSource,
   };
 }
 
@@ -288,6 +308,34 @@ export function cancelAndroidNativeVadUtterance(): boolean {
   if (!bridge || typeof bridge.cancelHandsFreeUtterance !== 'function') return false;
   try {
     return Boolean(bridge.cancelHandsFreeUtterance());
+  } catch {
+    return false;
+  }
+}
+
+export function setAndroidNativePinnedTarget(
+  peer: string,
+  label: string,
+  source: string,
+): boolean {
+  const cleanPeer = peer.trim();
+  if (!cleanPeer) return false;
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.setPinnedTarget !== 'function') return false;
+  try {
+    return Boolean(
+      bridge.setPinnedTarget(cleanPeer, label.trim() || cleanPeer, source.trim() || 'voxloop'),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function clearAndroidNativePinnedTarget(): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.clearPinnedTarget !== 'function') return false;
+  try {
+    return Boolean(bridge.clearPinnedTarget());
   } catch {
     return false;
   }

@@ -66,6 +66,9 @@
     liveTargetPeer: null,
     liveTargetLabel: null,
     liveTargetLocked: false,
+    pinnedPeer: null,
+    pinnedLabel: null,
+    pinnedSource: null,
   };
 
   const store = new VoxLoopStore();
@@ -243,6 +246,10 @@
     snapshot: VoiceCaptureSnapshot,
     allowStaleNotifyReply = false,
   ): string | null {
+    if (snapshot.hardPinnedSession) {
+      return formatSessionShortLabel(snapshot.hardPinnedSession);
+    }
+
     if (snapshot.liveTargetOverrideSession) {
       return formatSessionShortLabel(snapshot.liveTargetOverrideSession);
     }
@@ -311,6 +318,10 @@
 
     if (ptt.lockedCapture) {
       return formatLockedSnapshotTargetLabel(ptt.lockedCapture, true);
+    }
+
+    if (store.hardPinnedSession) {
+      return formatSessionShortLabel(store.hardPinnedSession);
     }
 
     if (store.settings.liveTargetPreview) {
@@ -460,6 +471,10 @@
     },
     onSwitchChat: (session) => {
       store.switchChatToSession(session);
+    },
+    onUnpinSession: () => {
+      store.unpinSession();
+      store.showToast('Session unpinned', 'info');
     },
   });
 
@@ -1063,6 +1078,11 @@
       const initialNative = readAndroidNativeState();
       if (initialNative) {
         nativeState = initialNative;
+        store.syncHardPinFromNative(
+          initialNative.pinnedPeer ?? null,
+          initialNative.pinnedLabel ?? null,
+          initialNative.pinnedSource ?? null,
+        );
       }
     }
 
@@ -1072,6 +1092,11 @@
       const parsed = parseAndroidNativeStateDetail(detail) ?? readAndroidNativeState();
       if (parsed) {
         nativeState = parsed;
+        store.syncHardPinFromNative(
+          parsed.pinnedPeer ?? null,
+          parsed.pinnedLabel ?? null,
+          parsed.pinnedSource ?? null,
+        );
         const nativeActive =
           (parsed.vadPhase ?? '').trim().toUpperCase() === 'SPEAKING' || parsed.transcribing;
         if (!nativeActive && (store.liveTargetPeer || store.liveTargetOverrideSession)) {

@@ -28,6 +28,7 @@ import { encodeMonoWav16k } from './vad.svelte';
 import {
   isBareSessionAddress,
   isPotentialBareSessionAddress,
+  isUnpinVoiceCommand,
   parseSwitchChatCommand,
   resolveMatchedSwitchSession,
 } from './voiceCommands';
@@ -91,6 +92,7 @@ export interface PttControllerHooks {
     opts?: { routingNote?: string },
   ) => Promise<boolean>;
   onSwitchChat?: (session: RoutableSession) => void;
+  onUnpinSession?: () => void;
 }
 
 function pickRecorderMime(): { mimeType: string; ext: string } {
@@ -378,6 +380,9 @@ export class PttController {
   ): Promise<boolean> {
     const trimmed = text.trim();
     if (!trimmed) return false;
+    if (this.hooks.captureVoiceTarget().hardPinnedSession) {
+      return false;
+    }
     if (this.phase === 'recording' || this.phase === 'transcribing' || this.phase === 'matching') {
       return false;
     }
@@ -389,6 +394,7 @@ export class PttController {
     this.lockedCapture = {
       composerMode: 'reply',
       replyMessage: lockedReply,
+      hardPinnedSession: null,
       pinnedDispatchTarget: null,
       stickyTarget: null,
       stickySession: null,
@@ -1135,13 +1141,60 @@ export class PttController {
         return;
       }
 
+      const locked = this.lockedCapture;
+      const hardPin = locked?.hardPinnedSession ?? null;
+
+      if (hardPin && isUnpinVoiceCommand(trimmed)) {
+        this.lockedCapture = null;
+        this.clearDispatchState();
+        this.phase = 'idle';
+        this.hooks.onUnpinSession?.();
+        return;
+      }
+
+      if (hardPin) {
+        const recordingMode = locked?.composerMode ?? this.recordingMode;
+        const lockedReply = locked?.replyMessage ?? null;
+        if (recordingMode === 'reply' && lockedReply && lockedReply.agent_peer === hardPin.peer) {
+          if (!this.hooks.canCommitReply(lockedReply)) {
+            const status = this.hooks.getLockedReplyStatus?.(lockedReply) ?? null;
+            const notice =
+              status === 'replied'
+                ? 'Original card was already answered — ready to send as follow-up.'
+                : 'Original card was already resolved — ready to send as follow-up.';
+            await this.fallbackReplyToDispatchPreview(trimmed, locked, notice);
+            return;
+          }
+
+          this.previewMode = 'reply';
+          this.clearDispatchState();
+
+          const previewSecs = this.hooks.getPreviewSecs();
+          if (previewSecs === 0) {
+            const ok = await this.hooks.onCommitReply(trimmed, 'voice', lockedReply);
+            if (ok) {
+              this.lockedCapture = null;
+              this.phase = 'idle';
+              return;
+            }
+            this.enterPreview(trimmed, -1);
+            return;
+          }
+
+          this.enterPreview(trimmed, previewSecs);
+          return;
+        }
+
+        await this.resolveDispatchPreview(trimmed, true, locked);
+        return;
+      }
+
       const switchQuery = parseSwitchChatCommand(trimmed);
       if (switchQuery) {
         await this.handleSwitchChatCommand(switchQuery);
         return;
       }
 
-      const locked = this.lockedCapture;
       const recordingMode = locked?.composerMode ?? this.recordingMode;
       if (recordingMode === 'dispatch') {
         await this.resolveDispatchPreview(trimmed, true, locked);
@@ -1375,6 +1428,9 @@ export class PttController {
   private resolveFallbackDispatchTarget(
     locked: VoiceCaptureSnapshot | null,
   ): RoutableSession | null {
+    if (locked?.hardPinnedSession) {
+      return locked.hardPinnedSession;
+    }
     const lockedReply = locked?.replyMessage ?? null;
     if (lockedReply) {
       const sessions = this.hooks.getSessions();
@@ -1410,6 +1466,7 @@ export class PttController {
     const dispatchSnapshot: VoiceCaptureSnapshot = {
       composerMode: 'dispatch',
       replyMessage: null,
+      hardPinnedSession: locked?.hardPinnedSession ?? null,
       pinnedDispatchTarget: fallbackTarget,
       stickyTarget: locked?.stickyTarget ?? null,
       stickySession: locked?.stickySession ?? null,
@@ -1449,8 +1506,42 @@ export class PttController {
     this.originalTranscript = '';
 
     const previewSecs = this.hooks.getPreviewSecs();
+    const hardPin = lockedSnapshot?.hardPinnedSession ?? null;
     const pinned = lockedSnapshot?.pinnedDispatchTarget ?? null;
     const hasAttachments = this.hooks.hasPendingAttachments?.() ?? false;
+
+    if (hardPin) {
+      this.dispatchMatch = null;
+      this.dispatchCandidates = [];
+      this.addressPhrase = null;
+      this.selectedTarget = hardPin;
+      this.routedBySticky = false;
+      if (this.hooks.getSessions().length === 0) {
+        void this.hooks.refreshSessions();
+      }
+
+      const canSendBody = Boolean(transcript) || hasAttachments;
+      if (!forcePaused && allowAutoSendZero && previewSecs === 0 && canSendBody) {
+        const ok = await this.hooks.onCommitDispatch(hardPin, transcript);
+        if (ok) {
+          this.lockedCapture = null;
+          this.clearDispatchState();
+          this.phase = 'idle';
+          return;
+        }
+        this.enterPreview(transcript, -1);
+        return;
+      }
+
+      if (!forcePaused && canSendBody) {
+        const durationSecs: PreviewSecs =
+          !allowAutoSendZero && previewSecs === 0 ? DEFAULT_PREVIEW_SECS : previewSecs;
+        this.enterPreview(transcript, durationSecs);
+      } else {
+        this.enterPreview(transcript, -1);
+      }
+      return;
+    }
 
     if (pinned && forcePaused) {
       this.dispatchMatch = null;

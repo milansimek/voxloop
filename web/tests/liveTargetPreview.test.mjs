@@ -94,6 +94,8 @@ let VoxLoopStore;
 let selectRecentQuickPickSessions;
 let ContinuousVadEngine;
 let parseAndroidNativeStateDetail;
+let setAndroidNativePinnedTarget;
+let clearAndroidNativePinnedTarget;
 
 let fetchLog = [];
 let mockHandlers = {};
@@ -283,6 +285,8 @@ before(async () => {
   selectRecentQuickPickSessions = storeMod.selectRecentQuickPickSessions;
   ContinuousVadEngine = vadMod.ContinuousVadEngine;
   parseAndroidNativeStateDetail = androidMod.parseAndroidNativeStateDetail;
+  setAndroidNativePinnedTarget = androidMod.setAndroidNativePinnedTarget;
+  clearAndroidNativePinnedTarget = androidMod.clearAndroidNativePinnedTarget;
 });
 
 after(async () => {
@@ -734,5 +738,107 @@ describe('Live early target detection & manual quick-pick override', () => {
       ['setPreview', false],
       ['selectOverride', 'scotty'],
     ]);
+  });
+
+  it('locks baseline live target to hardPinnedSession, skips early probes, and syncs bidirectionally with Android bridge without feedback loops', async () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+    const beta = makeSession('agent-beta', { title: 'Beta', nickname: 'Beta' });
+    store.sessions = [alpha, beta];
+    store.messages = [
+      makeMessage({
+        id: 'ask-beta',
+        mode: 'ask',
+        status: 'waiting',
+        agent_peer: 'agent-beta',
+        sender_nickname: 'Beta',
+      }),
+    ];
+    store.selectedMessageId = 'ask-beta';
+    store.pinSession(alpha);
+
+    // Baseline live target locks immediately to hardPinnedSession with source 'manual'
+    store.beginHandsFreeSpeech();
+    assert.equal(store.liveTargetPeer, 'agent-alpha');
+    assert.equal(store.liveTargetLabel, 'Alpha');
+    assert.equal(store.liveTargetSource, 'manual');
+
+    // Early probe short-circuits completely (zero STT/match calls)
+    await store.handleHandsFreeEarlySample(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    assert.equal(fetchLog.length, 0);
+    assert.equal(store.liveTargetPeer, 'agent-alpha');
+
+    // Android bridge parsing for pinned fields
+    const parsedPinned = parseAndroidNativeStateDetail({
+      isAlwaysListening: true,
+      vadPhase: 'LISTENING',
+      transcribing: false,
+      manualRecording: false,
+      isTtsPlaying: false,
+      playingMessageId: null,
+      pinnedPeer: 'agent-alpha',
+      pinnedLabel: 'Alpha',
+      pinnedSource: 'agent-bus',
+    });
+    assert.equal(parsedPinned?.pinnedPeer, 'agent-alpha');
+    assert.equal(parsedPinned?.pinnedLabel, 'Alpha');
+    assert.equal(parsedPinned?.pinnedSource, 'agent-bus');
+
+    // Android bridge bidirectional sync & no feedback loop on syncHardPinFromNative
+    const bridgeCalls = [];
+    globalThis.window.VoxLoopAndroid = {
+      getNativeState: () =>
+        JSON.stringify({
+          isAlwaysListening: true,
+          vadPhase: 'LISTENING',
+          transcribing: false,
+          manualRecording: false,
+          isTtsPlaying: false,
+          playingMessageId: null,
+          pinnedPeer: 'agent-beta',
+          pinnedLabel: 'Beta',
+          pinnedSource: 'voxloop',
+        }),
+      setPinnedTarget: (peer, label, source) => {
+        bridgeCalls.push(['setPinnedTarget', peer, label, source]);
+        return true;
+      },
+      clearPinnedTarget: () => {
+        bridgeCalls.push(['clearPinnedTarget']);
+        return true;
+      },
+    };
+
+    // Hydrates from native state on init without echoing back to native
+    const androidStore = new VoxLoopStore();
+    trackCleanup(() => androidStore.destroy());
+    assert.equal(androidStore.hardPinnedSession?.peer, 'agent-beta');
+    assert.equal(androidStore.hardPinnedLabel, 'Beta');
+    assert.equal(bridgeCalls.length, 0);
+
+    // syncHardPinFromNative updates store cleanly without calling native bridge back
+    androidStore.syncHardPinFromNative('agent-alpha', 'Alpha', 'agent-bus');
+    assert.equal(androidStore.hardPinnedSession?.peer, 'agent-alpha');
+    assert.equal(androidStore.hardPinnedSession?.source, 'agent-bus');
+    assert.equal(androidStore.hardPinnedLabel, 'Alpha');
+    assert.equal(bridgeCalls.length, 0);
+
+    androidStore.syncHardPinFromNative(null, null, null);
+    assert.equal(androidStore.hardPinnedSession, null);
+    assert.equal(bridgeCalls.length, 0);
+
+    // User-initiated pinSession / unpinSession calls native bridge
+    androidStore.pinSession(alpha);
+    androidStore.unpinSession();
+    assert.deepEqual(bridgeCalls, [
+      ['setPinnedTarget', 'agent-alpha', 'Alpha', 'voxloop'],
+      ['clearPinnedTarget'],
+    ]);
+
+    // Direct helper smoke check
+    assert.equal(setAndroidNativePinnedTarget('agent-beta', 'Beta', 'voxloop'), true);
+    assert.equal(clearAndroidNativePinnedTarget(), true);
   });
 });

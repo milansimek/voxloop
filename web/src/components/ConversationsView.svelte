@@ -840,6 +840,7 @@
         {:else}
           {#each orderedOptions as opt, idx (opt.peer)}
             {@const isSelected = store.activeThreadPeer === opt.peer}
+            {@const isHardPinned = store.hardPinnedSession?.peer === opt.peer}
             {@const isDragOwner = dragState?.fromIndex === idx}
             {@const isActivelyDragging = isDragOwner && dragState?.phase === 'dragging'}
             {@const isSettling = isDragOwner && dragState?.phase === 'settling'}
@@ -890,6 +891,28 @@
                     aria-hidden="true"
                   ></span>
                   <span class="vi-conv-row-label" title={opt.label}>{opt.label}</span>
+                  {#if isHardPinned}
+                    <span
+                      class="vi-conv-pin-badge"
+                      title="Pinned — all voice & messages go here"
+                      aria-label="Pinned session"
+                    >
+                      <svg
+                        width="10"
+                        height="10"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.3"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M12 17v5" />
+                        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+                      </svg>
+                    </span>
+                  {/if}
                   {#if relTime}
                     <span class="vi-conv-row-time">{relTime}</span>
                   {/if}

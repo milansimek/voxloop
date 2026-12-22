@@ -294,6 +294,10 @@ function wireStoreAndPtt(previewSecs = 0) {
         ? store.replyToLockedMessage(lockedTarget, text, via)
         : store.replyToActive(text, via),
     onCommitDispatch: async (target, text, opts) => store.dispatchToSession(target, text, opts),
+    onUnpinSession: () => {
+      store.unpinSession();
+      store.showToast('Session unpinned', 'info');
+    },
   });
 
   store.setExternalVoiceCaptureProvider(() => ptt.lockedCapture);
@@ -1454,5 +1458,345 @@ describe('Recording-start reply target locking', () => {
 
     ptt.destroy();
     store.destroy();
+  });
+});
+
+describe('Hard Pin Session routing and lifecycle', () => {
+  it('routes Hands-Free directly to hardPinnedSession, beating explicit spoken names, other-peer waiting ask, fresh notify, and sticky', async () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+    const beta = makeSession('agent-beta', { title: 'Beta', nickname: 'Beta' });
+    store.sessions = [alpha, beta];
+    store.pinSession(alpha);
+
+    // Competing state: waiting ask from beta, fresh notify from beta, and sticky on beta
+    const betaAsk = makeMessage({
+      id: 'ask-beta',
+      mode: 'ask',
+      status: 'waiting',
+      agent_peer: 'agent-beta',
+      session_title: 'Beta',
+      created_at: new Date().toISOString(),
+    });
+    store.messages = [betaAsk];
+    store.selectedMessageId = betaAsk.id;
+    store.setStickyTarget('agent-beta', 'voxloop', 'Beta');
+
+    let matchCalled = false;
+    mockHandlers.matchDispatch = () => {
+      matchCalled = true;
+      return {
+        matched: { session: beta, score: 200, reason: 'explicit' },
+        candidates: [],
+        cleaned_body: 'deploy staging',
+        explicit_address: true,
+      };
+    };
+    mockHandlers.transcribe = () => ({
+      text: 'Beta, deploy staging now',
+      inference_ms: 25,
+      duration_ms: 1100,
+    });
+
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(128)], { type: 'audio/wav' }));
+    await waitUntil(() => store.lastHandsFreeSent?.seq === 1);
+
+    assert.equal(matchCalled, false, 'hard pin must bypass /dispatch/match');
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    assert.equal(replyCalls.length, 0, 'must not reply to other peer ask');
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'agent-alpha');
+    assert.equal(dispatchCalls[0].body.text, 'Beta, deploy staging now');
+
+    // Now test against a fresh notify from beta as active card
+    const betaNotify = makeMessage({
+      id: 'notify-beta',
+      mode: 'notify',
+      status: 'waiting',
+      agent_peer: 'agent-beta',
+      session_title: 'Beta',
+      created_at: new Date().toISOString(),
+    });
+    store.messages = [betaNotify];
+    store.selectedMessageId = betaNotify.id;
+
+    mockHandlers.transcribe = () => ({
+      text: 'Keep working on the tests',
+      inference_ms: 20,
+      duration_ms: 900,
+    });
+
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(128)], { type: 'audio/wav' }));
+    await waitUntil(() => store.lastHandsFreeSent?.seq === 2);
+
+    const dispatchCalls2 = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(dispatchCalls2.length, 2);
+    assert.equal(dispatchCalls2[1].body.peer, 'agent-alpha');
+    assert.equal(dispatchCalls2[1].body.text, 'Keep working on the tests');
+  });
+
+  it('replies cleanly to pinned peer own waiting ask and notify in Hands-Free and PTT', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+    const beta = makeSession('agent-beta', { title: 'Beta', nickname: 'Beta' });
+    store.sessions = [alpha, beta];
+    store.pinSession(alpha);
+
+    const alphaAsk = makeMessage({
+      id: 'ask-alpha',
+      mode: 'ask',
+      status: 'waiting',
+      agent_peer: 'agent-alpha',
+      session_title: 'Alpha',
+      created_at: new Date().toISOString(),
+    });
+    store.messages = [alphaAsk];
+    store.selectedMessageId = alphaAsk.id;
+
+    let matchCalled = false;
+    mockHandlers.matchDispatch = () => {
+      matchCalled = true;
+      return {
+        matched: { session: beta, score: 200, reason: 'explicit' },
+        candidates: [],
+        cleaned_body: 'ship it',
+        explicit_address: true,
+      };
+    };
+    mockHandlers.transcribe = () => ({
+      text: 'Beta, ship it',
+      inference_ms: 20,
+      duration_ms: 900,
+    });
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...alphaAsk, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    // Hands-Free replies to pinned peer's ask card
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(128)], { type: 'audio/wav' }));
+    await waitUntil(() => store.lastHandsFreeSent?.seq === 1);
+
+    assert.equal(matchCalled, false);
+    const hfReplies = fetchLog.filter((c) => c.url.endsWith('/messages/ask-alpha/reply'));
+    assert.equal(hfReplies.length, 1);
+    assert.equal(hfReplies[0].body.text, 'Beta, ship it');
+
+    // Pinned peer's waiting notify card via Hands-Free
+    const alphaNotify = makeMessage({
+      id: 'notify-alpha',
+      mode: 'notify',
+      status: 'waiting',
+      agent_peer: 'agent-alpha',
+      session_title: 'Alpha',
+      created_at: new Date(Date.now() - 180_000).toISOString(),
+    });
+    store.messages = [alphaNotify];
+    store.selectedMessageId = alphaNotify.id;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...alphaNotify, id: msgId, status: 'replied', reply_text: body.text },
+    });
+    mockHandlers.transcribe = () => ({
+      text: 'Got it, next step',
+      inference_ms: 18,
+      duration_ms: 800,
+    });
+
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(128)], { type: 'audio/wav' }));
+    await waitUntil(() => store.lastHandsFreeSent?.seq === 2);
+
+    const notifyReplies = fetchLog.filter((c) => c.url.endsWith('/messages/notify-alpha/reply'));
+    assert.equal(notifyReplies.length, 1);
+    assert.equal(notifyReplies[0].body.text, 'Got it, next step');
+
+    // PTT replies directly to pinned peer's waiting ask card, skipping smart override
+    const alphaAsk2 = makeMessage({
+      id: 'ask-alpha-2',
+      mode: 'ask',
+      status: 'waiting',
+      agent_peer: 'agent-alpha',
+      session_title: 'Alpha',
+      created_at: new Date().toISOString(),
+    });
+    store.messages = [alphaAsk2];
+    store.selectedMessageId = alphaAsk2.id;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...alphaAsk2, id: msgId, status: 'replied', reply_text: body.text },
+    });
+    mockHandlers.transcribe = () => ({
+      text: 'Beta, approve deploy',
+      inference_ms: 21,
+      duration_ms: 850,
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    assert.equal(matchCalled, false);
+    const pttReplies = fetchLog.filter((c) => c.url.endsWith('/messages/ask-alpha-2/reply'));
+    assert.equal(pttReplies.length, 1);
+    assert.equal(pttReplies[0].body.text, 'Beta, approve deploy');
+  });
+
+  it('routes PTT directly to hardPinnedSession, supports spoken "unpin", and disables checkNotifyTextOverride', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+    const beta = makeSession('agent-beta', { title: 'Beta', nickname: 'Beta' });
+    store.sessions = [alpha, beta];
+    store.pinSession(alpha);
+
+    const betaAsk = makeMessage({
+      id: 'ask-beta-ptt',
+      mode: 'ask',
+      status: 'waiting',
+      agent_peer: 'agent-beta',
+      session_title: 'Beta',
+      created_at: new Date().toISOString(),
+    });
+    store.messages = [betaAsk];
+    store.selectedMessageId = betaAsk.id;
+
+    let matchCalled = false;
+    mockHandlers.matchDispatch = () => {
+      matchCalled = true;
+      return {
+        matched: { session: beta, score: 200, reason: 'explicit' },
+        candidates: [],
+        cleaned_body: 'check logs',
+        explicit_address: true,
+      };
+    };
+    mockHandlers.transcribe = () => ({
+      text: 'Beta, check logs',
+      inference_ms: 22,
+      duration_ms: 900,
+    });
+
+    // checkNotifyTextOverride returns false immediately while hard-pinned
+    const overrideResult = await ptt.checkNotifyTextOverride('Beta, check logs', {
+      id: 'notify-beta-text',
+      mode: 'notify',
+      agent_peer: 'agent-beta',
+      label: 'Beta',
+      source: 'voxloop',
+      created_at: new Date().toISOString(),
+    });
+    assert.equal(overrideResult, false);
+    assert.equal(matchCalled, false);
+
+    // PTT with other peer waiting ask still dispatches to hardPinnedSession
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    assert.equal(matchCalled, false);
+    const dispatches = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].body.peer, 'agent-alpha');
+    assert.equal(dispatches[0].body.text, 'Beta, check logs');
+
+    // Spoken "unpin session" via PTT unpins cleanly without sending (wait past RESTART_COOLDOWN_MS)
+    await new Promise((r) => setTimeout(r, 200));
+    mockHandlers.transcribe = () => ({
+      text: 'Okay, unpin session please.',
+      inference_ms: 19,
+      duration_ms: 700,
+    });
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle' && store.hardPinnedSession === null);
+
+    assert.equal(store.hardPinnedSession, null);
+    assert.equal(store.toast?.text, 'Session unpinned');
+    assert.equal(fetchLog.filter((c) => c.url.endsWith('/dispatch/send')).length, 1);
+
+    // Re-pin and test spoken "unpin" via Hands-Free
+    store.pinSession(alpha);
+    mockHandlers.transcribe = () => ({
+      text: 'Unpin!',
+      inference_ms: 16,
+      duration_ms: 500,
+    });
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(128)], { type: 'audio/wav' }));
+    await waitUntil(() => store.hardPinnedSession === null);
+
+    assert.equal(store.handsFreeNotice?.text, 'Session unpinned');
+    assert.equal(fetchLog.filter((c) => c.url.endsWith('/dispatch/send')).length, 1);
+  });
+
+  it('persists hardPinnedSession in localStorage, survives thread navigation & reconnects, and clears on serverUrl change', async () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const alpha = makeSession('agent-alpha', {
+      title: 'Alpha Workspace',
+      nickname: 'Alpha',
+      source: 'agent-bus',
+    });
+    const beta = makeSession('agent-beta', { title: 'Beta Workspace' });
+    store.sessions = [alpha, beta];
+
+    store.pinSession(alpha);
+    assert.equal(store.hardPinnedSession?.peer, 'agent-alpha');
+    const persistedRaw = localStorage.getItem('voxloop_hard_pin_target');
+    assert.ok(persistedRaw);
+    assert.deepEqual(JSON.parse(persistedRaw), {
+      peer: 'agent-alpha',
+      source: 'agent-bus',
+      label: 'Alpha',
+    });
+
+    // Survives bindSessionThread & clearThreadViewState
+    store.openSessionThread('agent-beta');
+    assert.equal(store.activeThreadPeer, 'agent-beta');
+    assert.equal(store.hardPinnedSession?.peer, 'agent-alpha');
+
+    store.closeSessionThread();
+    assert.equal(store.activeThreadPeer, null);
+    assert.equal(store.hardPinnedSession?.peer, 'agent-alpha');
+
+    // Survives refreshSessions when momentarily absent, refreshes metadata when present
+    mockHandlers.sessions = () => [beta];
+    await store.refreshSessions();
+    assert.equal(store.hardPinnedSession?.peer, 'agent-alpha');
+
+    mockHandlers.sessions = () => [
+      makeSession('agent-alpha', {
+        title: 'Alpha Renamed',
+        nickname: 'AlphaPrime',
+        source: 'agent-bus',
+      }),
+      beta,
+    ];
+    await store.refreshSessions();
+    assert.equal(store.hardPinnedSession?.nickname, 'AlphaPrime');
+    assert.equal(JSON.parse(localStorage.getItem('voxloop_hard_pin_target')).label, 'AlphaPrime');
+
+    // Hydrates from localStorage on fresh store instance
+    const reloaded = new VoxLoopStore();
+    trackCleanup(() => reloaded.destroy());
+    assert.equal(reloaded.hardPinnedSession?.peer, 'agent-alpha');
+    assert.equal(reloaded.hardPinnedSession?.source, 'agent-bus');
+    assert.equal(reloaded.hardPinnedLabel, 'AlphaPrime');
+
+    // togglePinSession unpins when already pinned to same peer
+    reloaded.togglePinSession(alpha);
+    assert.equal(reloaded.hardPinnedSession, null);
+    assert.equal(localStorage.getItem('voxloop_hard_pin_target'), null);
+
+    // Cleared when serverUrl changes
+    reloaded.pinSession(beta);
+    assert.equal(reloaded.hardPinnedSession?.peer, 'agent-beta');
+    reloaded.updateSettings({ serverUrl: 'http://127.0.0.1:9999' });
+    assert.equal(reloaded.hardPinnedSession, null);
+    assert.equal(localStorage.getItem('voxloop_hard_pin_target'), null);
   });
 });

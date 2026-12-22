@@ -189,6 +189,35 @@
       </button>
     </div>
 
+    {#if store.hardPinnedSession && store.hardPinnedLabel}
+      <button
+        type="button"
+        class="vi-hard-pin-pill"
+        data-no-drag
+        aria-label={`Unpin ${store.hardPinnedLabel}`}
+        title="Pinned — all voice & messages go here. Click to unpin."
+        onclick={() => store.unpinSession()}
+      >
+        <svg
+          class="vi-hard-pin-ico"
+          width="11"
+          height="11"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M12 17v5" />
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+        </svg>
+        <span class="vi-hard-pin-text">Pinned: {store.hardPinnedLabel}</span>
+        <span class="vi-hard-pin-x" aria-hidden="true">✕</span>
+      </button>
+    {/if}
+
     {#if store.viewMode === 'chat' && !store.settingsOpen}
       <div class="vi-follow-group" role="group" aria-label="Auto-follow chat" data-no-drag>
         <span class="vi-follow-caption" aria-hidden="true">Auto-follow</span>
@@ -535,6 +564,49 @@
     flex-shrink: 0;
   }
 
+  .vi-hard-pin-pill {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--vi-amber) 42%, var(--vi-border));
+    background: var(--vi-amber-soft);
+    color: var(--vi-amber);
+    font-size: 11px;
+    font-weight: 620;
+    line-height: 1.2;
+    cursor: pointer;
+    max-width: 170px;
+    min-width: 0;
+    white-space: nowrap;
+    flex-shrink: 1;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .vi-hard-pin-pill:hover {
+    background: color-mix(in srgb, var(--vi-amber) 20%, var(--vi-surface));
+    border-color: color-mix(in srgb, var(--vi-amber) 56%, var(--vi-border));
+  }
+
+  .vi-hard-pin-ico,
+  .vi-hard-pin-x {
+    flex-shrink: 0;
+  }
+
+  .vi-hard-pin-x {
+    font-size: 10px;
+    opacity: 0.85;
+  }
+
+  .vi-hard-pin-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .vi-follow-group {
     display: inline-flex;
     align-items: center;
@@ -739,10 +811,15 @@
     }
 
     .vi-follow-group {
-      order: 3;
+      order: 4;
       flex: 1 0 100%;
       justify-content: space-between;
       padding-top: 2px;
+    }
+
+    .vi-hard-pin-pill {
+      order: 3;
+      max-width: 100%;
     }
 
     .vi-follow-caption {

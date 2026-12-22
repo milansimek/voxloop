@@ -628,6 +628,7 @@
         {@const isRenaming = renamingPeer === session.peer}
         {@const isDefault = isDefaultSession(session)}
         {@const isPinned = isPinnedSession(session)}
+        {@const isHardPinned = store.hardPinnedSession?.peer === session.peer}
         {@const historyCount = countSessionConversationTurns(
           session.peer,
           store.messages,
@@ -654,6 +655,14 @@
               {/if}
             </div>
             <div class="vi-session-badges">
+              {#if isHardPinned}
+                <span
+                  class="vi-hard-pin-badge"
+                  title="Pinned — all voice & messages go here"
+                >
+                  Pinned
+                </span>
+              {/if}
               <span class="vi-harness-tag">{session.harness}</span>
               <span class="vi-source-pill" data-source={session.source}>{session.source}</span>
             </div>
@@ -1068,6 +1077,33 @@
                 <polygon points="22 2 15 22 11 13 2 9 22 2" />
               </svg>
               <span>{isPinned ? 'Pinned in composer' : 'Message'}</span>
+            </button>
+
+            <button
+              type="button"
+              class="vi-session-action-btn vi-session-pin-btn"
+              aria-pressed={isHardPinned}
+              disabled={!store.canCompose}
+              title={isHardPinned
+                ? 'Pinned — all voice & messages go here. Click to unpin.'
+                : `Pin ${title} so all voice & messages go here`}
+              onclick={() => store.togglePinSession(session)}
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.1"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12 17v5" />
+                <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+              </svg>
+              <span>{isHardPinned ? 'Pinned' : 'Pin'}</span>
             </button>
 
             <button

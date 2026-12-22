@@ -123,7 +123,38 @@ internal class StickyConversationRouter(
         atElapsedMs: Long,
         atWallMs: Long,
         freshNotifyWindowMs: Long = FRESH_NOTIFY_WINDOW_MS,
+        hardPinned: StickyTarget? = null,
     ): TranscriptRouteDecision {
+        // 0. Hard-pinned session has highest priority: never auto-switch or strip raw speech.
+        if (hardPinned != null && hardPinned.peer.isNotBlank()) {
+            val pinnedSource = hardPinned.source?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (match?.peer == hardPinned.peer) match.source else null
+            val pinnedLabel = hardPinned.label.trim().ifEmpty { hardPinned.peer }
+            if (latestAsk != null && latestAsk.agentPeer == hardPinned.peer) {
+                return TranscriptRouteDecision.ReplyMessage(
+                    message = latestAsk,
+                    text = transcript,
+                    source = pinnedSource,
+                    label = pinnedLabel,
+                )
+            }
+            if (latestNotify != null && latestNotify.agentPeer == hardPinned.peer) {
+                return TranscriptRouteDecision.ReplyMessage(
+                    message = latestNotify,
+                    text = transcript,
+                    source = pinnedSource,
+                    label = pinnedLabel,
+                )
+            }
+            return TranscriptRouteDecision.SendDispatch(
+                peer = hardPinned.peer,
+                source = pinnedSource,
+                label = pinnedLabel,
+                text = transcript,
+                viaSticky = false,
+            )
+        }
+
         // 1. Explicit agent address always takes immediate priority.
         if (match != null && match.explicitAddress) {
             val cleaned = match.cleanedBody.trim().ifEmpty { transcript }
@@ -348,7 +379,17 @@ internal class StickyConversationRouter(
             atWallMs: Long,
             sessions: List<CachedSessionInfo> = emptyList(),
             freshWindowMs: Long = FRESH_NOTIFY_WINDOW_MS,
+            hardPinned: StickyTarget? = null,
         ): QuickPickSession? {
+            if (hardPinned != null && hardPinned.peer.isNotBlank()) {
+                return QuickPickSession(
+                    peer = hardPinned.peer,
+                    label = formatQuickPickLabel(hardPinned.label.ifBlank { hardPinned.peer }),
+                    source = hardPinned.source?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: sessions.firstOrNull { it.peer == hardPinned.peer }?.source?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+
             if (latestAsk != null && latestAsk.agentPeer.isNotBlank()) {
                 return QuickPickSession(
                     peer = latestAsk.agentPeer,

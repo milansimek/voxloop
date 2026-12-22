@@ -604,4 +604,150 @@ class StickyConversationRouterTest {
         val unlocked = locked.copy(stickyTargetLabel = null)
         assertEquals("Listening continuously · Tap to open", unlocked.statusSummary())
     }
+
+    @Test
+    fun hardPinBeatsExplicitAddressOtherAskFreshNotifyStickyAndDefaultTarget() {
+        val router = StickyConversationRouter()
+        router.recordRoutedTarget(peer = "sticky-peer", source = "voxloop", label = "Sticky", nowMs = 10_000L)
+
+        val hardPinned = StickyTarget(
+            peer = "pinned-peer",
+            source = "agent-bus",
+            label = "Builder",
+            addressedAtMs = 0L,
+        )
+        val otherAsk = waiting(
+            id = "ask-other",
+            mode = "ask",
+            peer = "other-ask-peer",
+            label = "Reviewer",
+            createdAtMs = WALL_BASE_MS + 19_000L,
+            receivedAtElapsedMs = 19_000L,
+        )
+        val otherFreshNotify = waiting(
+            id = "notify-other",
+            mode = "notify",
+            peer = "other-notify-peer",
+            label = "Deploy",
+            createdAtMs = WALL_BASE_MS + 19_500L,
+            receivedAtElapsedMs = 19_500L,
+        )
+        val explicitOtherMatch = match(
+            peer = "other-explicit-peer",
+            displayName = "Nova",
+            source = "voxloop",
+            cleanedBody = "check the logs",
+            explicitAddress = true,
+        )
+
+        val decision = router.resolve(
+            transcript = "Nova, check the logs",
+            match = explicitOtherMatch,
+            latestAsk = otherAsk,
+            latestNotify = otherFreshNotify,
+            atElapsedMs = 20_000L,
+            atWallMs = WALL_BASE_MS + 20_000L,
+            hardPinned = hardPinned,
+        ) as TranscriptRouteDecision.SendDispatch
+
+        assertEquals("pinned-peer", decision.peer)
+        assertEquals("agent-bus", decision.source)
+        assertEquals("Builder", decision.label)
+        // Must preserve full raw transcript without stripping an accidentally matched prefix.
+        assertEquals("Nova, check the logs", decision.text)
+        assertFalse(decision.viaSticky)
+    }
+
+    @Test
+    fun hardPinRepliesCleanlyToPinnedPeersOwnAskAndNotify() {
+        val router = StickyConversationRouter()
+        val hardPinned = StickyTarget(
+            peer = "pinned-peer",
+            source = "agent-bus",
+            label = "Builder",
+            addressedAtMs = 0L,
+        )
+
+        val ownAsk = waiting(
+            id = "ask-pinned",
+            mode = "ask",
+            peer = "pinned-peer",
+            label = "Builder",
+            createdAtMs = WALL_BASE_MS + 10_000L,
+            receivedAtElapsedMs = 10_000L,
+        )
+        val ownNotify = waiting(
+            id = "notify-pinned",
+            mode = "notify",
+            peer = "pinned-peer",
+            label = "Builder",
+            createdAtMs = WALL_BASE_MS + 12_000L,
+            receivedAtElapsedMs = 12_000L,
+        )
+
+        // When pinned peer has an active ask, reply to it with the full raw transcript.
+        val askReply = router.resolve(
+            transcript = "Nova, yes proceed with the release",
+            match = match(peer = "nova-peer", displayName = "Nova", cleanedBody = "yes proceed with the release", explicitAddress = true),
+            latestAsk = ownAsk,
+            latestNotify = ownNotify,
+            atElapsedMs = 20_000L,
+            atWallMs = WALL_BASE_MS + 20_000L,
+            hardPinned = hardPinned,
+        ) as TranscriptRouteDecision.ReplyMessage
+        assertEquals("ask-pinned", askReply.message.id)
+        assertEquals("Builder", askReply.label)
+        assertEquals("agent-bus", askReply.source)
+        assertEquals("Nova, yes proceed with the release", askReply.text)
+
+        // When no ask for pinned peer, replies to pinned peer's own notify cleanly.
+        val notifyReply = router.resolve(
+            transcript = "Looks good, ship it",
+            match = null,
+            latestAsk = waiting(id = "ask-other", mode = "ask", peer = "other-peer", label = "Other"),
+            latestNotify = ownNotify,
+            atElapsedMs = 95_000L,
+            atWallMs = WALL_BASE_MS + 95_000L,
+            hardPinned = hardPinned,
+        ) as TranscriptRouteDecision.ReplyMessage
+        assertEquals("notify-pinned", notifyReply.message.id)
+        assertEquals("Builder", notifyReply.label)
+        assertEquals("Looks good, ship it", notifyReply.text)
+    }
+
+    @Test
+    fun resolveBaselineTargetReturnsHardPinImmediately() {
+        val mainSession = session(peer = "main-peer", nickname = "Atlas", source = "voxloop")
+        val pinnedSession = session(peer = "pinned-peer", nickname = "Builder", source = "agent-bus")
+        val sticky = StickyTarget(peer = "main-peer", source = "voxloop", label = "Atlas", addressedAtMs = 40_000L)
+        val otherAsk = waiting(
+            id = "ask-other",
+            mode = "ask",
+            peer = "other-peer",
+            label = "Other",
+            createdAtMs = WALL_BASE_MS + 95_000L,
+            receivedAtElapsedMs = 95_000L,
+        )
+        val hardPinned = StickyTarget(
+            peer = "pinned-peer",
+            source = null,
+            label = "Builder",
+            addressedAtMs = 0L,
+        )
+
+        val baseline = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = otherAsk,
+            latestNotify = null,
+            sticky = sticky,
+            defaultTargetSession = mainSession,
+            atElapsedMs = 100_000L,
+            atWallMs = WALL_BASE_MS + 100_000L,
+            sessions = listOf(mainSession, pinnedSession),
+            hardPinned = hardPinned,
+        )
+        assertNotNull(baseline)
+        assertEquals("pinned-peer", baseline!!.peer)
+        assertEquals("Builder", baseline.label)
+        assertEquals("agent-bus", baseline.source)
+    }
 }

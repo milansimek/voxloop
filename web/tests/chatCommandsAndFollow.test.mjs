@@ -1482,4 +1482,78 @@ describe('Bare-session-name chat switching', () => {
       store.destroy();
     }
   });
+
+  it('suspends chatFollowOutgoing, chatFollowIncoming, and spoken switch-chat while hardPinnedSession is active', async () => {
+    const alpha = makeSession('agent-alpha', { nickname: 'Alpha', title: 'Alpha Worker' });
+    const beta = makeSession('agent-beta', { nickname: 'Beta', title: 'Beta Worker' });
+    mockHandlers.sessions = async () => [alpha, beta];
+
+    const store = new VoxLoopStore();
+    try {
+      store.sessions = [alpha, beta];
+      store.updateSettings({ chatFollowOutgoing: true, chatFollowIncoming: true });
+      store.openChatView('agent-alpha');
+      store.pinSession(alpha);
+      fetchLog = [];
+
+      // 1. Incoming message_created for another peer must NOT auto-switch activeThreadPeer
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({
+          id: 'msg-beta-incoming',
+          agent_peer: 'agent-beta',
+          session_title: 'Beta Worker',
+        }),
+        unread_count: 1,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-alpha');
+
+      // 2. Outgoing dispatch_sent from this device for another peer must NOT auto-switch activeThreadPeer
+      store.applyStreamEvent({
+        type: 'dispatch_sent',
+        dispatch: {
+          id: 'disp-beta-out',
+          peer: 'agent-beta',
+          source: 'voxloop',
+          text: 'Manual check',
+          from_device: store.deviceId,
+          delivered: true,
+          created_at: new Date().toISOString(),
+        },
+      });
+      assert.equal(store.activeThreadPeer, 'agent-alpha');
+
+      // 3. Spoken "Switch chat Beta." in Hands-Free does NOT switch away; routes to pinned alpha
+      mockHandlers.transcribe = async () => ({
+        text: 'Switch chat Beta.',
+        inference_ms: 19,
+        duration_ms: 600,
+        language: 'en',
+      });
+      let matchCalled = false;
+      mockHandlers.matchDispatch = async () => {
+        matchCalled = true;
+        return {
+          matched: { session: beta, score: 150, reason: 'nickname' },
+          candidates: [],
+          address_phrase: 'Beta',
+          cleaned_body: '',
+          explicit_address: true,
+          routed_by: 'rules',
+        };
+      };
+
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await flushMicrotasks(15);
+
+      assert.equal(matchCalled, false);
+      assert.equal(store.activeThreadPeer, 'agent-alpha');
+      const dispatches = fetchLog.filter((req) => req.url.endsWith('/dispatch/send'));
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0].body.peer, 'agent-alpha');
+      assert.equal(dispatches[0].body.text, 'Switch chat Beta.');
+    } finally {
+      store.destroy();
+    }
+  });
 });

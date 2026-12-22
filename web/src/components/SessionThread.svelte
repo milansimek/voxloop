@@ -64,6 +64,11 @@
   );
 
   const turns = $derived(buildSessionConversation(peer, store.messages, store.dispatches));
+  const isHardPinned = $derived(store.hardPinnedSession?.peer === peer);
+
+  function handleToggleHardPin(): void {
+    store.togglePinSession(store.getRoutableSessionForPeer(peer));
+  }
 
   const subtitle = $derived.by(() => {
     const parts: string[] = [];
@@ -302,6 +307,32 @@
         <div class="vi-thread-sub" title={subtitle}>{subtitle}</div>
       {/if}
     </div>
+
+    <button
+      type="button"
+      class="vi-thread-pin-btn"
+      aria-pressed={isHardPinned}
+      title={isHardPinned
+        ? 'Pinned — all voice & messages go here. Click to unpin.'
+        : `Pin ${meta.nickname || meta.title} so all voice & messages go here`}
+      onclick={handleToggleHardPin}
+    >
+      <svg
+        width="11"
+        height="11"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <path d="M12 17v5" />
+        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+      </svg>
+      <span>{isHardPinned ? 'Pinned' : 'Pin'}</span>
+    </button>
 
     <span class="vi-thread-count" title={`${turns.length} ${turns.length === 1 ? 'message' : 'messages'} in this conversation`}>
       {turns.length}

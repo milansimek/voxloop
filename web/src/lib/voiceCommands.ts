@@ -18,6 +18,12 @@ const BARE_LEADING_FILLER_RE =
 const CANCEL_LEADING_FILLER_RE =
   /^(?:(?:(?:ok|okay|alright|all\s+right|hey)[\s,:;!—–-]+)?vox\s*loop[\s,:;!—–-]+|(?:all\s+right|actually|alright|please|sorry|okay|wait|well|nope|umm|hey|ok|oh|uh|um|no)[\s,:;.!?—–-]+)/i;
 
+const UNPIN_LEADING_FILLER_RE =
+  /^(?:(?:(?:ok|okay|alright|all\s+right|hey)[\s,:;!—–-]+)?vox\s*loop[\s,:;!—–-]+|(?:all\s+right|actually|alright|please|okay|well|umm|hey|ok|oh|uh|um)[\s,:;.!?—–-]+)/i;
+
+const STANDALONE_UNPIN_RE =
+  /^(?:unpin(?:\s+(?:(?:the|this|my)\s+)?(?:session|chat|target))?|unlock\s+(?:(?:the|this|my)\s+)?(?:session|chat|target)|(?:clear|remove)\s+(?:(?:the|my)\s+)?pin|stop\s+pinning)$/i;
+
 const STANDALONE_CANCEL_RE =
   /^(?:cancel(?:\s+(?:that|this|it|(?:the\s+)?message))?|scratch\s+that|never[\s-]?mind|forget\s+(?:it|that)|discard(?:\s+(?:that|message))?|abort(?:\s+(?:that|message))?|disregard(?:\s+that)?|ignore\s+that)$/i;
 
@@ -288,4 +294,30 @@ export function isCancelVoiceCommand(transcript: string): boolean {
   }
 
   return true;
+}
+
+/**
+ * Return `true` when the user spoke a standalone unpin voice command (e.g. "unpin",
+ * "unpin session", "unlock chat", "clear pin", "stop pinning", with optional leading
+ * fillers like "hey"/"okay"/"please" and optional trailing "please"/punctuation).
+ *
+ * Returns `false` for normal sentences that mention "unpin" in the middle.
+ */
+export function isUnpinVoiceCommand(transcript: string): boolean {
+  const trimmed = transcript.trim();
+  if (!trimmed) return false;
+
+  let cleaned = trimmed.replace(/[\p{P}\p{S}\s]+$/gu, '').trim();
+  cleaned = cleaned.replace(/(?:,\s*|\s+)please$/iu, '').trim();
+  cleaned = cleaned.replace(/[\p{P}\p{S}\s]+$/gu, '').trim();
+  if (!cleaned) return false;
+
+  let standalone = cleaned.replace(/^[\p{P}\p{S}\s]+/gu, '').trim();
+  for (let i = 0; i < 6; i += 1) {
+    const next = standalone.replace(UNPIN_LEADING_FILLER_RE, '').trim();
+    if (next === standalone) break;
+    standalone = next;
+  }
+  const normalizedStandalone = standalone.replace(/\s+/g, ' ').trim();
+  return Boolean(normalizedStandalone && STANDALONE_UNPIN_RE.test(normalizedStandalone));
 }

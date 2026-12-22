@@ -260,11 +260,27 @@
   });
 
   const showModeSeg = $derived(
-    store.canReplyToActive && (!compactChat || store.activeMessage?.mode === 'ask'),
+    store.canReplyToActive &&
+      (!store.hardPinnedSession ||
+        store.activeMessage?.agent_peer === store.hardPinnedSession.peer) &&
+      (!compactChat || store.activeMessage?.mode === 'ask'),
   );
-  const showDispatchBanner = $derived(!store.canReplyToActive && !compactChat);
+  const showDispatchBanner = $derived(
+    (!store.canReplyToActive ||
+      (Boolean(store.hardPinnedSession) &&
+        store.activeMessage?.agent_peer !== store.hardPinnedSession?.peer)) &&
+      !compactChat,
+  );
   const showStickyBar = $derived(
-    Boolean(store.stickyTarget) && !(compactChat && store.activeThreadPeer),
+    !store.hardPinnedSession &&
+      Boolean(store.stickyTarget) &&
+      !(compactChat && store.activeThreadPeer),
+  );
+  const hardPinLabel = $derived(
+    store.hardPinnedSession ? sessionLabel(store.hardPinnedSession) : null,
+  );
+  const hardPinShortLabel = $derived(
+    store.hardPinnedSession ? quickPickLabel(store.hardPinnedSession) : null,
   );
 
   const pttLabel = $derived.by(() => {
@@ -304,6 +320,9 @@
   });
 
   const dispatchHintText = $derived.by(() => {
+    if (hardPinLabel) {
+      return `Pinned → ${hardPinLabel}`;
+    }
     if (store.pinnedDispatchTarget) {
       return `→ ${sessionLabel(store.pinnedDispatchTarget)}`;
     }
@@ -346,6 +365,9 @@
   const textPlaceholder = $derived.by(() => {
     if (!store.canCompose) {
       return 'Configure server URL to send';
+    }
+    if (hardPinLabel) {
+      return `Message ${hardPinLabel} (pinned)…`;
     }
     if (store.composerMode === 'reply') {
       return 'Type a silent reply…';
@@ -409,7 +431,8 @@
     ),
   );
   const showLiveTargets = $derived(
-    store.settings.liveTargetPreview &&
+    !store.hardPinnedSession &&
+      store.settings.liveTargetPreview &&
       (webHandsFreeActive || nativeVadActive) &&
       liveQuickPickSessions.length > 0,
   );
@@ -528,6 +551,23 @@
     const text = draftText.trim();
     const hasAttachments = store.pendingAttachments.length > 0;
     if (!text && !hasAttachments) return;
+
+    const hardPin = store.hardPinnedSession;
+    if (hardPin) {
+      const lockedReply = store.captureVoiceTarget().replyMessage;
+      if (lockedReply && lockedReply.agent_peer === hardPin.peer) {
+        const ok = await store.replyToLockedMessage(lockedReply, text, 'text');
+        if (ok) {
+          draftText = '';
+        }
+        return;
+      }
+      const ok = await store.dispatchToSession(hardPin, text);
+      if (ok) {
+        draftText = '';
+      }
+      return;
+    }
 
     if (store.composerMode === 'reply') {
       const lockedReply = store.captureVoiceTarget().replyMessage;
@@ -845,31 +885,44 @@
             <span>Cancel</span>
           </button>
         {/if}
-        {#if store.settings.liveTargetPreview && (webHandsFreeActive || nativeVadActive) && !showLiveTargets && activeLiveTargetLabel}
-          <span
-            class="vi-hf-target-pill"
-            data-locked={isLiveTargetLocked ? 'true' : undefined}
-            title={`Target: ${activeLiveTargetLabel}`}
+        {#if store.hardPinnedSession && hardPinShortLabel}
+          <button
+            type="button"
+            class="vi-hf-hard-pin-pill"
+            aria-label={`Unpin ${hardPinShortLabel}`}
+            title="Pinned — all voice & messages go here. Click to unpin."
+            onclick={() => store.unpinSession()}
           >
-            → {activeLiveTargetLabel}
-          </span>
-        {/if}
-        {#if store.stickyTarget}
-          <span
-            class="vi-sticky-pill"
-            title={`5m conversation lock: follow-ups go to ${store.stickyTarget.label}`}
-          >
-            <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
-            <button
-              type="button"
-              class="vi-sticky-clear"
-              aria-label={`Clear 5m conversation lock for ${store.stickyTarget.label}`}
-              title="Clear 5m conversation lock"
-              onclick={() => store.clearStickyTarget()}
+            <span class="vi-hf-hard-pin-text">Pinned: {hardPinShortLabel}</span>
+            <span aria-hidden="true">✕</span>
+          </button>
+        {:else}
+          {#if store.settings.liveTargetPreview && (webHandsFreeActive || nativeVadActive) && !showLiveTargets && activeLiveTargetLabel}
+            <span
+              class="vi-hf-target-pill"
+              data-locked={isLiveTargetLocked ? 'true' : undefined}
+              title={`Target: ${activeLiveTargetLabel}`}
             >
-              ×
-            </button>
-          </span>
+              → {activeLiveTargetLabel}
+            </span>
+          {/if}
+          {#if store.stickyTarget}
+            <span
+              class="vi-sticky-pill"
+              title={`5m conversation lock: follow-ups go to ${store.stickyTarget.label}`}
+            >
+              <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
+              <button
+                type="button"
+                class="vi-sticky-clear"
+                aria-label={`Clear 5m conversation lock for ${store.stickyTarget.label}`}
+                title="Clear 5m conversation lock"
+                onclick={() => store.clearStickyTarget()}
+              >
+                ×
+              </button>
+            </span>
+          {/if}
         {/if}
         {#if audio.waitingForUserSpeech}
           <span
@@ -1242,7 +1295,7 @@
     </div>
   {/if}
 
-  {#if store.composerMode === 'dispatch' && ptt.phase === 'idle' && !(store.viewMode === 'chat' && store.activeThreadPeer)}
+  {#if !store.hardPinnedSession && store.composerMode === 'dispatch' && ptt.phase === 'idle' && !(store.viewMode === 'chat' && store.activeThreadPeer)}
     {#if store.sessions.length > 0}
       <div class="vi-dispatch-strip" role="group" aria-label="Optional target agent">
         <button

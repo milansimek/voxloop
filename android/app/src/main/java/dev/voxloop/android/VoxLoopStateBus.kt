@@ -126,6 +126,9 @@ data class NativeBridgeStateSnapshot(
     val liveTargetPeer: String? = null,
     val liveTargetLabel: String? = null,
     val liveTargetLocked: Boolean = false,
+    val pinnedPeer: String? = null,
+    val pinnedLabel: String? = null,
+    val pinnedSource: String? = null,
 ) {
     fun toJsonString(): String {
         return JSONObject()
@@ -138,6 +141,9 @@ data class NativeBridgeStateSnapshot(
             .put("liveTargetPeer", liveTargetPeer ?: JSONObject.NULL)
             .put("liveTargetLabel", liveTargetLabel ?: JSONObject.NULL)
             .put("liveTargetLocked", liveTargetLocked)
+            .put("pinnedPeer", pinnedPeer ?: JSONObject.NULL)
+            .put("pinnedLabel", pinnedLabel ?: JSONObject.NULL)
+            .put("pinnedSource", pinnedSource ?: JSONObject.NULL)
             .toString()
     }
 }
@@ -167,12 +173,20 @@ data class VoxLoopServiceState(
     val lastTranscript: String = "",
     val lastRouteLabel: String = "",
     val stickyTargetLabel: String? = null,
+    val pinnedPeer: String? = null,
+    val pinnedLabel: String? = null,
+    val pinnedSource: String? = null,
     val liveTargetPeer: String? = null,
     val liveTargetLabel: String? = null,
     val liveTargetLocked: Boolean = false,
     val quickPickSessions: List<QuickPickSession> = emptyList(),
     val error: String? = null,
 ) {
+    fun activePinnedDisplayLabel(): String? {
+        val peer = pinnedPeer?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return pinnedLabel?.trim()?.takeIf { it.isNotEmpty() } ?: peer
+    }
+
     fun toNativeBridgeSnapshot(): NativeBridgeStateSnapshot {
         val wireVadPhase = if (alwaysListening && webMicActive) {
             "PAUSED"
@@ -181,6 +195,17 @@ data class VoxLoopServiceState(
         }
         val normalizedLivePeer = liveTargetPeer?.takeIf { it.isNotBlank() }
         val normalizedLiveLabel = liveTargetLabel?.takeIf { it.isNotBlank() }
+        val normalizedPinnedPeer = pinnedPeer?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedPinnedLabel = if (normalizedPinnedPeer != null) {
+            pinnedLabel?.trim()?.takeIf { it.isNotEmpty() } ?: normalizedPinnedPeer
+        } else {
+            null
+        }
+        val normalizedPinnedSource = if (normalizedPinnedPeer != null) {
+            pinnedSource?.trim()?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
         return NativeBridgeStateSnapshot(
             isAlwaysListening = alwaysListening,
             vadPhase = wireVadPhase,
@@ -191,6 +216,9 @@ data class VoxLoopServiceState(
             liveTargetPeer = normalizedLivePeer,
             liveTargetLabel = normalizedLiveLabel,
             liveTargetLocked = liveTargetLocked && normalizedLivePeer != null,
+            pinnedPeer = normalizedPinnedPeer,
+            pinnedLabel = normalizedPinnedLabel,
+            pinnedSource = normalizedPinnedSource,
         )
     }
 
@@ -204,16 +232,35 @@ data class VoxLoopServiceState(
         alwaysListening && vadPhase == VadPhase.SPEAKING -> "Recording speech…"
         alwaysListening && vadPhase == VadPhase.IDLE -> "Reconnecting microphone…"
         alwaysListening && connected -> {
-            val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
-            if (target != null) {
-                "Listening · Talking to $target"
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Listening · Pinned to $pinned"
             } else {
-                "Listening continuously · Tap to open"
+                val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
+                if (target != null) {
+                    "Listening · Talking to $target"
+                } else {
+                    "Listening continuously · Tap to open"
+                }
             }
         }
         alwaysListening -> "Listening · Reconnecting…"
-        connected && floatingBubbleVisible -> "Connected · Floating PTT ready"
-        connected -> "Connected · Mic paused"
+        connected && floatingBubbleVisible -> {
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Connected · Pinned to $pinned"
+            } else {
+                "Connected · Floating PTT ready"
+            }
+        }
+        connected -> {
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Connected · Pinned to $pinned"
+            } else {
+                "Connected · Mic paused"
+            }
+        }
         else -> "Connecting to server…"
     }
 
@@ -235,18 +282,28 @@ data class VoxLoopServiceState(
         micForegroundBlocked -> error?.takeIf { it.isNotBlank() } ?: MIC_FOREGROUND_BLOCKED_ERROR
         !error.isNullOrBlank() -> error
         manualRecording -> {
-            val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
-            if (target != null) {
-                "Talking to $target · Tap bar or bubble to send · Tap × to cancel"
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Pinned to $pinned · Tap bar or bubble to send · Tap × to cancel"
             } else {
-                "Tap bar or bubble to send · Tap × to cancel"
+                val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
+                if (target != null) {
+                    "Talking to $target · Tap bar or bubble to send · Tap × to cancel"
+                } else {
+                    "Tap bar or bubble to send · Tap × to cancel"
+                }
             }
         }
         webMicActive -> "Hands-free paused while web microphone is active"
         alwaysListening && connected &&
-            !stickyTargetLabel.isNullOrBlank() &&
-            vadPhase == VadPhase.SPEAKING -> {
-            "Talking to $stickyTargetLabel…"
+            vadPhase == VadPhase.SPEAKING &&
+            (activePinnedDisplayLabel() != null || !stickyTargetLabel.isNullOrBlank()) -> {
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Pinned to $pinned…"
+            } else {
+                "Talking to $stickyTargetLabel…"
+            }
         }
         !transcribing && vadPhase != VadPhase.SPEAKING &&
             (lastTranscript.isNotBlank() || lastRouteLabel.isNotBlank()) -> {
@@ -263,17 +320,34 @@ data class VoxLoopServiceState(
             "Reconnecting hands-free microphone…"
         }
         alwaysListening && connected -> {
-            val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
-            if (target != null) {
-                "Talking to $target · ${silenceTimeoutMs / 1000.0}s silence"
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Pinned to $pinned · ${silenceTimeoutMs / 1000.0}s silence"
             } else {
-                "Hands-free VAD active (${silenceTimeoutMs / 1000.0}s silence)"
+                val target = stickyTargetLabel?.takeIf { it.isNotBlank() }
+                if (target != null) {
+                    "Talking to $target · ${silenceTimeoutMs / 1000.0}s silence"
+                } else {
+                    "Hands-free VAD active (${silenceTimeoutMs / 1000.0}s silence)"
+                }
             }
         }
         connected && floatingBubbleVisible -> {
-            "Always Listening off · Tap floating bubble to talk · Drag to move"
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Pinned to $pinned · Tap floating bubble to talk"
+            } else {
+                "Always Listening off · Tap floating bubble to talk · Drag to move"
+            }
         }
-        connected -> "Connected · Tap to start hands-free mic"
+        connected -> {
+            val pinned = activePinnedDisplayLabel()
+            if (pinned != null) {
+                "Pinned to $pinned · Tap to start hands-free mic"
+            } else {
+                "Connected · Tap to start hands-free mic"
+            }
+        }
         else -> "Connecting to server…"
     }
 

@@ -121,6 +121,9 @@ class VoxLoopPrefs internal constructor(
             val editor = prefs.edit().putString(KEY_SERVER_URL, normalized)
             if (normalized.isEmpty() || (previous.isNotEmpty() && normalized != previous)) {
                 editor.remove(KEY_HEARD_NOTIFY_IDS)
+                    .remove(KEY_PINNED_PEER)
+                    .remove(KEY_PINNED_LABEL)
+                    .remove(KEY_PINNED_SOURCE)
             }
             editor.apply()
         }
@@ -271,6 +274,42 @@ class VoxLoopPrefs internal constructor(
             prefs.edit().putString(KEY_HEARD_NOTIFY_IDS, encoded).apply()
         }
 
+    val pinnedPeer: String
+        get() = prefs.getString(KEY_PINNED_PEER, "")?.trim().orEmpty()
+
+    val pinnedLabel: String
+        get() = prefs.getString(KEY_PINNED_LABEL, "")?.trim().orEmpty()
+
+    val pinnedSource: String
+        get() = prefs.getString(KEY_PINNED_SOURCE, "")?.trim().orEmpty()
+
+    fun savePinnedTarget(peer: String, label: String, source: String?) {
+        val trimmedPeer = peer.trim()
+        if (trimmedPeer.isEmpty()) {
+            clearPinnedTarget()
+            return
+        }
+        val resolvedLabel = label.trim().ifEmpty { trimmedPeer }
+        val resolvedSource = source?.trim().orEmpty()
+        val editor = prefs.edit()
+            .putString(KEY_PINNED_PEER, trimmedPeer)
+            .putString(KEY_PINNED_LABEL, resolvedLabel)
+        if (resolvedSource.isEmpty()) {
+            editor.remove(KEY_PINNED_SOURCE)
+        } else {
+            editor.putString(KEY_PINNED_SOURCE, resolvedSource)
+        }
+        editor.apply()
+    }
+
+    fun clearPinnedTarget() {
+        prefs.edit()
+            .remove(KEY_PINNED_PEER)
+            .remove(KEY_PINNED_LABEL)
+            .remove(KEY_PINNED_SOURCE)
+            .apply()
+    }
+
     fun hasSavedBubblePosition(): Boolean =
         bubbleX != BUBBLE_POS_UNSET && bubbleY != BUBBLE_POS_UNSET
 
@@ -307,6 +346,9 @@ class VoxLoopPrefs internal constructor(
         private const val KEY_BUBBLE_Y = "bubble_y"
         private const val KEY_BUBBLE_SNAP_RIGHT = "bubble_snap_right"
         private const val KEY_HEARD_NOTIFY_IDS = "heard_notify_ids"
+        private const val KEY_PINNED_PEER = "pinned_peer"
+        private const val KEY_PINNED_LABEL = "pinned_label"
+        private const val KEY_PINNED_SOURCE = "pinned_source"
 
         const val MAX_PERSISTED_HEARD_NOTIFY_IDS = 128
 

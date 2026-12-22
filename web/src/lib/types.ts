@@ -227,6 +227,7 @@ export interface LockedReplyMessageSnapshot {
 export interface VoiceCaptureSnapshot {
   composerMode: ComposerMode;
   replyMessage: LockedReplyMessageSnapshot | null;
+  hardPinnedSession: RoutableSession | null;
   pinnedDispatchTarget: RoutableSession | null;
   stickyTarget: StickyTarget | null;
   stickySession: RoutableSession | null;

@@ -480,4 +480,54 @@ class VoxLoopStateBusTest {
         assertEquals("FreshMeta", picks[0].label)
         assertEquals("agent-bus", picks[0].source)
     }
+
+    @Test
+    fun nativeBridgeSnapshotAndSummariesReflectPinnedSession() {
+        val unpinnedJson = org.json.JSONObject(
+            VoxLoopServiceState().toNativeBridgeSnapshot().toJsonString(),
+        )
+        assertTrue(unpinnedJson.has("pinnedPeer"))
+        assertTrue(unpinnedJson.isNull("pinnedPeer"))
+        assertTrue(unpinnedJson.has("pinnedLabel"))
+        assertTrue(unpinnedJson.isNull("pinnedLabel"))
+        assertTrue(unpinnedJson.has("pinnedSource"))
+        assertTrue(unpinnedJson.isNull("pinnedSource"))
+
+        val pinnedListening = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            vadPhase = VadPhase.LISTENING,
+            stickyTargetLabel = "Other Agent",
+            pinnedPeer = "peer-builder",
+            pinnedLabel = "Builder",
+            pinnedSource = "agent-bus",
+        )
+        val pinnedJson = org.json.JSONObject(
+            pinnedListening.toNativeBridgeSnapshot().toJsonString(),
+        )
+        assertEquals("peer-builder", pinnedJson.getString("pinnedPeer"))
+        assertEquals("Builder", pinnedJson.getString("pinnedLabel"))
+        assertEquals("agent-bus", pinnedJson.getString("pinnedSource"))
+
+        assertEquals("Listening · Pinned to Builder", pinnedListening.statusSummary())
+        assertEquals(
+            "Pinned to Builder · 3.0s silence",
+            pinnedListening.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+        assertEquals(
+            "Pinned to Builder…",
+            pinnedListening.copy(vadPhase = VadPhase.SPEAKING)
+                .compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+        assertEquals(
+            "Pinned to Builder · Tap bar or bubble to send · Tap × to cancel",
+            pinnedListening.copy(manualRecording = true)
+                .compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+        assertEquals(
+            "Connected · Pinned to peer-builder",
+            pinnedListening.copy(alwaysListening = false, pinnedLabel = null).statusSummary(),
+        )
+    }
 }

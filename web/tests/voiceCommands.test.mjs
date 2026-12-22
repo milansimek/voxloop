@@ -5,6 +5,7 @@ import { createServer } from 'vite';
 let viteServer;
 let parseSwitchChatCommand;
 let isCancelVoiceCommand;
+let isUnpinVoiceCommand;
 
 before(async () => {
   viteServer = await createServer({
@@ -16,6 +17,7 @@ before(async () => {
   const mod = await viteServer.ssrLoadModule('/src/lib/voiceCommands.ts');
   parseSwitchChatCommand = mod.parseSwitchChatCommand;
   isCancelVoiceCommand = mod.isCancelVoiceCommand;
+  isUnpinVoiceCommand = mod.isUnpinVoiceCommand;
 });
 
 after(async () => {
@@ -127,6 +129,58 @@ describe('isCancelVoiceCommand', () => {
     ];
     for (const phrase of negatives) {
       assert.equal(isCancelVoiceCommand(phrase), false, `expected non-cancel for "${phrase}"`);
+    }
+  });
+});
+
+describe('isUnpinVoiceCommand', () => {
+  it('matches standalone unpin commands with optional leading fillers and trailing please/punctuation', () => {
+    const positives = [
+      'unpin',
+      'Unpin.',
+      'unpin!',
+      'unpin session',
+      'unpin chat',
+      'unpin target',
+      'unpin the session',
+      'unpin this chat',
+      'unlock session',
+      'unlock chat',
+      'unlock target',
+      'clear pin',
+      'clear the pin',
+      'remove pin',
+      'remove my pin',
+      'stop pinning',
+      'hey, unpin please.',
+      'Okay, unpin session!',
+      'Please unlock chat.',
+      'Hey VoxLoop, clear pin please',
+      'Uh, okay, stop pinning.',
+    ];
+    for (const phrase of positives) {
+      assert.equal(isUnpinVoiceCommand(phrase), true, `expected unpin match for "${phrase}"`);
+    }
+  });
+
+  it('rejects normal sentences mentioning unpin or unlock in context', () => {
+    const negatives = [
+      '',
+      '   ',
+      'add an unpin button',
+      'please add an unpin button to the header',
+      'unpin the sidebar card and refresh',
+      "don't unpin this session",
+      'do not unpin',
+      'unlock',
+      'unlock the door',
+      'clear pin code from settings',
+      'remove pin icon from the footer',
+      'can we stop pinning tabs automatically',
+      'tell Alpha to unpin',
+    ];
+    for (const phrase of negatives) {
+      assert.equal(isUnpinVoiceCommand(phrase), false, `expected non-unpin for "${phrase}"`);
     }
   });
 });

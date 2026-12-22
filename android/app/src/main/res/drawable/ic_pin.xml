@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Clean hardware-synth push-pin glyph -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M16,3v2l-1.5,1.5v4.5l2.5,2.5V15h-4.25v6l-0.75,1 -0.75,-1v-6H7v-1.5L9.5,11V6.5L8,5V3h8z" />
+</vector>

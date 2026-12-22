@@ -64,6 +64,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ivBubbleToggle: ImageView
     private lateinit var btnSettings: View
     private lateinit var viewSettingsBadge: View
+    private lateinit var pinnedSessionBar: View
+    private lateinit var tvPinnedSessionLabel: TextView
+    private lateinit var btnUnpinSession: TextView
     private lateinit var webView: WebView
     private lateinit var setupContainer: View
     private lateinit var etSetupServerUrl: EditText
@@ -177,6 +180,18 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         prefs = VoxLoopPrefs(this)
+        if (VoxLoopStateBus.state.value.pinnedPeer == null && prefs.pinnedPeer.isNotBlank()) {
+            val peer = prefs.pinnedPeer
+            val label = prefs.pinnedLabel.ifBlank { peer }
+            val source = prefs.pinnedSource.takeIf { it.isNotBlank() }
+            VoxLoopStateBus.update { st ->
+                if (st.pinnedPeer == null) {
+                    st.copy(pinnedPeer = peer, pinnedLabel = label, pinnedSource = source)
+                } else {
+                    st
+                }
+            }
+        }
         applyKeepScreenOn(prefs.keepScreenOn)
         bindViews()
         applyWindowInsets()
@@ -252,6 +267,9 @@ class MainActivity : AppCompatActivity() {
         ivBubbleToggle = findViewById(R.id.ivBubbleToggle)
         btnSettings = findViewById(R.id.btnSettings)
         viewSettingsBadge = findViewById(R.id.viewSettingsBadge)
+        pinnedSessionBar = findViewById(R.id.pinnedSessionBar)
+        tvPinnedSessionLabel = findViewById(R.id.tvPinnedSessionLabel)
+        btnUnpinSession = findViewById(R.id.btnUnpinSession)
         webView = findViewById(R.id.webView)
         setupContainer = findViewById(R.id.setupContainer)
         etSetupServerUrl = findViewById(R.id.etSetupServerUrl)
@@ -493,6 +511,10 @@ class MainActivity : AppCompatActivity() {
             openSettingsSheet()
         }
 
+        btnUnpinSession.setOnClickListener {
+            VoxLoopForegroundService.clearPinnedTarget(this)
+        }
+
         btnSetupConnect.setOnClickListener {
             val normalized = UrlValidator.normalizeServerUrl(etSetupServerUrl.text?.toString())
             if (normalized.isEmpty()) {
@@ -613,6 +635,14 @@ class MainActivity : AppCompatActivity() {
             else -> {
                 btnQuickStopCancel.visibility = View.GONE
             }
+        }
+
+        val pinnedLabel = state.activePinnedDisplayLabel()
+        if (pinnedLabel != null) {
+            tvPinnedSessionLabel.text = getString(R.string.pinned_session_format, pinnedLabel)
+            pinnedSessionBar.visibility = View.VISIBLE
+        } else {
+            pinnedSessionBar.visibility = View.GONE
         }
     }
 
@@ -1369,6 +1399,28 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun selectLiveTargetOverride(peer: String): Boolean {
             return VoxLoopForegroundService.selectLiveTargetOverride(this@MainActivity, peer)
+        }
+
+        @JavascriptInterface
+        fun setPinnedTarget(peer: String?, label: String?, source: String?): Boolean {
+            val trimmedPeer = peer?.trim().orEmpty()
+            if (trimmedPeer.isEmpty()) return false
+            val resolvedLabel = label?.trim()
+                ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) && !it.equals("undefined", ignoreCase = true) }
+                ?: trimmedPeer
+            val resolvedSource = source?.trim()
+                ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) && !it.equals("undefined", ignoreCase = true) }
+            return VoxLoopForegroundService.setPinnedTarget(
+                context = this@MainActivity,
+                peer = trimmedPeer,
+                label = resolvedLabel,
+                source = resolvedSource,
+            )
+        }
+
+        @JavascriptInterface
+        fun clearPinnedTarget(): Boolean {
+            return VoxLoopForegroundService.clearPinnedTarget(this@MainActivity)
         }
 
         @JavascriptInterface

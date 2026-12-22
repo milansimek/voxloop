@@ -1,7 +1,10 @@
 import webPkg from '../../package.json';
 import {
+  clearAndroidNativePinnedTarget,
   readAndroidNativeLiveTargetPreview,
+  readAndroidNativeState,
   selectAndroidNativeLiveTargetOverride,
+  setAndroidNativePinnedTarget,
   writeAndroidNativeLiveTargetPreview,
 } from './androidBridge';
 import {
@@ -48,6 +51,7 @@ import {
 import {
   isBareSessionAddress,
   isCancelVoiceCommand,
+  isUnpinVoiceCommand,
   parseSwitchChatCommand,
   resolveMatchedSwitchSession,
 } from './voiceCommands';
@@ -159,6 +163,7 @@ const STORAGE_VIEW_MODE = 'voxloop.viewMode';
 const STORAGE_SESSION_ORDER = 'voxloop.sessionOrder';
 const STORAGE_KEEP_SCREEN_ON = 'voxloop.keepScreenOn';
 const STORAGE_SELECTED_TV_DEVICE_ID = 'voxloop.selectedTvDeviceId';
+const STORAGE_HARD_PIN_TARGET = 'voxloop_hard_pin_target';
 const DEFAULT_INTRO_VOICE = 'us_warm_female';
 const SPLIT_VIEW_MIN_WIDTH = 580;
 
@@ -318,6 +323,44 @@ function saveSelectedTvDeviceId(deviceId: string): void {
   if (!clean) return;
   try {
     localStorage.setItem(STORAGE_SELECTED_TV_DEVICE_ID, clean);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+interface PersistedHardPin {
+  peer: string;
+  source: SessionSource;
+  label: string;
+}
+
+function normalizeSessionSource(raw: unknown): SessionSource {
+  return raw === 'agent-bus' ? 'agent-bus' : 'voxloop';
+}
+
+function loadHardPinnedTarget(): PersistedHardPin | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_HARD_PIN_TARGET);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedHardPin>;
+    const peer = typeof parsed.peer === 'string' ? parsed.peer.trim() : '';
+    if (!peer) return null;
+    const source = normalizeSessionSource(parsed.source);
+    const label =
+      typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label.trim() : peer;
+    return { peer, source, label };
+  } catch {
+    return null;
+  }
+}
+
+function saveHardPinnedTarget(pin: PersistedHardPin | null): void {
+  try {
+    if (!pin) {
+      localStorage.removeItem(STORAGE_HARD_PIN_TARGET);
+      return;
+    }
+    localStorage.setItem(STORAGE_HARD_PIN_TARGET, JSON.stringify(pin));
   } catch {
     // Ignore storage write errors
   }
@@ -706,6 +749,7 @@ export class VoxLoopStore {
   sessions = $state<RoutableSession[]>([]);
   sessionsLoading = $state(false);
   composerModePreference = $state<ComposerMode>('reply');
+  hardPinnedSession = $state<RoutableSession | null>(null);
   pinnedDispatchTarget = $state<RoutableSession | null>(null);
   stickyTarget = $state<StickyTarget | null>(null);
   defaultDispatchTarget = $state<string | null>(null);
@@ -954,6 +998,23 @@ export class VoxLoopStore {
     this.sessionOrder = loadSessionOrder();
     this.keepScreenOn = loadKeepScreenOn();
     this.preferredTvDeviceId = loadSelectedTvDeviceId();
+    const initialNativeState = this.nativeAndroidRuntime ? readAndroidNativeState() : null;
+    if (initialNativeState) {
+      this.syncHardPinFromNative(
+        initialNativeState.pinnedPeer ?? null,
+        initialNativeState.pinnedLabel ?? null,
+        initialNativeState.pinnedSource ?? null,
+      );
+    } else {
+      const savedHardPin = loadHardPinnedTarget();
+      if (savedHardPin) {
+        this.hardPinnedSession = this.resolveSessionForPeer(
+          savedHardPin.peer,
+          savedHardPin.source,
+          savedHardPin.label,
+        );
+      }
+    }
     applyTheme(this.settings.theme);
 
     if (this.keepScreenOn) {
@@ -1104,6 +1165,11 @@ export class VoxLoopStore {
     return this.sessions.filter((s) => s.listening).length;
   }
 
+  get hardPinnedLabel(): string | null {
+    if (!this.hardPinnedSession) return null;
+    return this.formatHandsFreeSessionLabel(this.hardPinnedSession);
+  }
+
   get isIntroMuted(): boolean {
     return this.activeIntroVoice === null;
   }
@@ -1192,6 +1258,7 @@ export class VoxLoopStore {
     return {
       composerMode,
       replyMessage,
+      hardPinnedSession: this.hardPinnedSession ? { ...this.hardPinnedSession } : null,
       pinnedDispatchTarget: this.pinnedDispatchTarget ? { ...this.pinnedDispatchTarget } : null,
       stickyTarget: stickyTarget ? { ...stickyTarget } : null,
       stickySession: stickySession ? { ...stickySession } : null,
@@ -1538,6 +1605,7 @@ export class VoxLoopStore {
     peer: string | null | undefined,
     fromVoiceCommit = false,
   ): void {
+    if (this.hardPinnedSession) return;
     const cleanPeer = peer?.trim();
     if (!cleanPeer) return;
     if (!this.settings.chatFollowOutgoing) return;
@@ -1606,6 +1674,93 @@ export class VoxLoopStore {
   setPinnedDispatchTarget(session: RoutableSession | null): void {
     this.pinnedDispatchTarget = session;
     this.threadAutoPinnedPeer = null;
+  }
+
+  pinSession(session: RoutableSession): void {
+    const cleanPeer = session.peer.trim();
+    if (!cleanPeer) return;
+    this.abortLiveTargetProbe();
+    const live =
+      this.sessions.find((s) => s.peer === cleanPeer && s.source === session.source) ??
+      this.sessions.find((s) => s.peer === cleanPeer);
+    const resolved: RoutableSession = live ? { ...live } : { ...session, peer: cleanPeer };
+    const label = this.formatHandsFreeSessionLabel(resolved);
+    this.hardPinnedSession = resolved;
+    saveHardPinnedTarget({
+      peer: resolved.peer,
+      source: resolved.source,
+      label,
+    });
+    if (this.nativeAndroidRuntime) {
+      setAndroidNativePinnedTarget(resolved.peer, label, resolved.source);
+    }
+  }
+
+  unpinSession(): void {
+    this.hardPinnedSession = null;
+    saveHardPinnedTarget(null);
+    if (this.nativeAndroidRuntime) {
+      clearAndroidNativePinnedTarget();
+    }
+  }
+
+  togglePinSession(session: RoutableSession): void {
+    const cleanPeer = session.peer.trim();
+    if (!cleanPeer) return;
+    if (this.hardPinnedSession?.peer === cleanPeer) {
+      this.unpinSession();
+    } else {
+      this.pinSession(session);
+    }
+  }
+
+  getRoutableSessionForPeer(peer: string): RoutableSession {
+    const cleanPeer = peer.trim();
+    const peerMessages = this.messages.filter((m) => m.agent_peer === cleanPeer);
+    const latestMsg = peerMessages[0];
+    const latestDisp = this.dispatches.find((d) => d.peer === cleanPeer);
+    const preferredSource =
+      latestDisp?.source ?? this.resolveSessionSourceForPeer(cleanPeer);
+    const preferredLabel =
+      this.getSessionNickname(cleanPeer) ??
+      latestMsg?.session_title ??
+      latestDisp?.title ??
+      undefined;
+    const baseSession = this.resolveSessionForPeer(cleanPeer, preferredSource, preferredLabel);
+    return {
+      ...baseSession,
+      project: baseSession.project || latestMsg?.project || latestDisp?.project || '',
+      host: baseSession.host || latestMsg?.host || '',
+      harness:
+        baseSession.harness !== 'other' ? baseSession.harness : (latestMsg?.harness ?? 'other'),
+    };
+  }
+
+  syncHardPinFromNative(
+    peer: string | null,
+    label: string | null,
+    source: string | null,
+  ): void {
+    const cleanPeer = peer?.trim() || null;
+    if (!cleanPeer) {
+      if (this.hardPinnedSession !== null) {
+        this.hardPinnedSession = null;
+      }
+      saveHardPinnedTarget(null);
+      return;
+    }
+
+    const cleanSource = normalizeSessionSource(source);
+    const cleanLabel = label?.trim() || undefined;
+    const resolved = this.resolveSessionForPeer(cleanPeer, cleanSource, cleanLabel);
+    const session: RoutableSession = { ...resolved };
+    const persistedLabel = cleanLabel ?? this.formatHandsFreeSessionLabel(session);
+    this.hardPinnedSession = session;
+    saveHardPinnedTarget({
+      peer: session.peer,
+      source: session.source,
+      label: persistedLabel,
+    });
   }
 
   setStickyTarget(
@@ -1739,6 +1894,27 @@ export class VoxLoopStore {
       this.sessions = list;
       if (dispatchCfg) {
         this.applyDispatchConfig(dispatchCfg);
+      }
+      if (this.hardPinnedSession) {
+        const prev = this.hardPinnedSession;
+        const prevLabel = this.formatHandsFreeSessionLabel(prev);
+        const refreshed =
+          list.find((s) => s.peer === prev.peer && s.source === prev.source) ??
+          list.find((s) => s.peer === prev.peer);
+        if (refreshed) {
+          this.hardPinnedSession = { ...refreshed };
+          const nextLabel = this.formatHandsFreeSessionLabel(refreshed);
+          if (nextLabel !== prevLabel || refreshed.source !== prev.source) {
+            saveHardPinnedTarget({
+              peer: refreshed.peer,
+              source: refreshed.source,
+              label: nextLabel,
+            });
+            if (this.nativeAndroidRuntime) {
+              setAndroidNativePinnedTarget(refreshed.peer, nextLabel, refreshed.source);
+            }
+          }
+        }
       }
       if (this.pinnedDispatchTarget) {
         const refreshed =
@@ -1892,6 +2068,7 @@ export class VoxLoopStore {
     if (this.baseUrl !== prevBase) {
       this.reconnectAttempt = 0;
       this.clearStickyTarget();
+      this.unpinSession();
       if (this.desktopRuntime && !this.baseUrl) {
         this.closeStream();
         this.serverConfig = null;
@@ -2616,7 +2793,15 @@ export class VoxLoopStore {
 
   private resolveBaselineLiveTarget(
     snapshot: VoiceCaptureSnapshot,
-  ): { peer: string; label: string } | null {
+  ): { peer: string; label: string; source: 'baseline' | 'manual' } | null {
+    if (snapshot.hardPinnedSession) {
+      return {
+        peer: snapshot.hardPinnedSession.peer,
+        label: this.formatHandsFreeSessionLabel(snapshot.hardPinnedSession),
+        source: 'manual',
+      };
+    }
+
     const captureNow = snapshot.capturedAt;
     const lockedReply = snapshot.replyMessage;
     const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
@@ -2630,6 +2815,7 @@ export class VoxLoopStore {
       return {
         peer: snapshot.pinnedDispatchTarget.peer,
         label: this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget),
+        source: 'baseline',
       };
     }
 
@@ -2637,6 +2823,7 @@ export class VoxLoopStore {
       return {
         peer: lockedReply.agent_peer,
         label: lockedReply.label,
+        source: 'baseline',
       };
     }
 
@@ -2652,6 +2839,7 @@ export class VoxLoopStore {
       return {
         peer: sticky.peer,
         label: sticky.label,
+        source: 'baseline',
       };
     }
 
@@ -2659,6 +2847,7 @@ export class VoxLoopStore {
       return {
         peer: lockedReply.agent_peer,
         label: lockedReply.label,
+        source: 'baseline',
       };
     }
 
@@ -2666,6 +2855,7 @@ export class VoxLoopStore {
       return {
         peer: snapshot.pinnedDispatchTarget.peer,
         label: this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget),
+        source: 'baseline',
       };
     }
 
@@ -2677,6 +2867,7 @@ export class VoxLoopStore {
         label: matchedSession
           ? this.formatHandsFreeSessionLabel(matchedSession)
           : this.getSessionNickname(defaultTarget) || defaultTarget,
+        source: 'baseline',
       };
     }
 
@@ -2698,7 +2889,7 @@ export class VoxLoopStore {
     if (baseline) {
       this.liveTargetPeer = baseline.peer;
       this.liveTargetLabel = baseline.label;
-      this.liveTargetSource = 'baseline';
+      this.liveTargetSource = baseline.source;
     } else {
       this.liveTargetPeer = null;
       this.liveTargetLabel = null;
@@ -2712,6 +2903,7 @@ export class VoxLoopStore {
       this.disposed ||
       !this.canCompose ||
       !this.settings.liveTargetPreview ||
+      this.hardPinnedSession ||
       this.liveTargetOverrideSession
     ) {
       return;
@@ -2727,6 +2919,7 @@ export class VoxLoopStore {
       probeGen !== this.handsFreeSpeechGen ||
       probeSignal.aborted ||
       !this.settings.liveTargetPreview ||
+      Boolean(this.hardPinnedSession) ||
       Boolean(this.liveTargetOverrideSession);
 
     try {
@@ -2902,10 +3095,20 @@ export class VoxLoopStore {
         return;
       }
 
-      const switchQuery = parseSwitchChatCommand(trimmed);
-      if (switchQuery) {
-        await this.handleVoiceSwitchChatCommand(switchQuery, abortController.signal, gen);
+      const hasHardPin = Boolean(snapshot.hardPinnedSession || this.hardPinnedSession);
+      if (hasHardPin && isUnpinVoiceCommand(trimmed)) {
+        this.unpinSession();
+        this.setHandsFreeNotice('Session unpinned', 'info', 2200);
+        this.showToast('Session unpinned', 'info');
         return;
+      }
+
+      if (!hasHardPin) {
+        const switchQuery = parseSwitchChatCommand(trimmed);
+        if (switchQuery) {
+          await this.handleVoiceSwitchChatCommand(switchQuery, abortController.signal, gen);
+          return;
+        }
       }
 
       if (isCancelled()) return;
@@ -3021,6 +3224,42 @@ export class VoxLoopStore {
     );
     const passActiveNotifyToMatcher = isFreshNotify && !stickyOverridesNotify;
     const hasPendingAttachments = this.pendingAttachments.length > 0;
+
+    const hardPin = snapshot.hardPinnedSession;
+    if (hardPin) {
+      if (isCancelled()) return null;
+      if (isWaitingAsk && lockedReply && lockedReply.agent_peer === hardPin.peer) {
+        if (!this.canCommitLockedReply(lockedReply)) {
+          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
+          return null;
+        }
+        const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
+          silentToast: true,
+          fromVoiceCommit: true,
+        });
+        if (isCancelled()) return null;
+        return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
+      }
+      if (isWaitingNotify && lockedReply && lockedReply.agent_peer === hardPin.peer) {
+        if (!this.canCommitLockedReply(lockedReply)) {
+          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
+          return null;
+        }
+        const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
+          silentToast: true,
+          fromVoiceCommit: true,
+        });
+        if (isCancelled()) return null;
+        return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
+      }
+      const targetLabel = this.formatHandsFreeSessionLabel(hardPin);
+      const ok = await this.dispatchToSession(hardPin, trimmed, {
+        silentToast: true,
+        fromVoiceCommit: true,
+      });
+      if (isCancelled()) return null;
+      return ok ? { text: trimmed, targetLabel } : null;
+    }
 
     const overrideSession =
       snapshot.liveTargetOverrideSession ??
@@ -4266,6 +4505,7 @@ export class VoxLoopStore {
         } else if (
           this.viewMode === 'chat' &&
           !this.settingsOpen &&
+          !this.hardPinnedSession &&
           this.settings.chatFollowIncoming &&
           !alreadyKnown &&
           event.message.agent_peer &&

@@ -14,6 +14,9 @@
     <string name="action_stop_short">Stop</string>
     <string name="action_cancel_short">Cancel</string>
     <string name="action_stop_service">Stop</string>
+    <string name="action_unpin_short">Unpin ✕</string>
+    <string name="action_unpin_session">Unpin session</string>
+    <string name="pinned_session_format">Pinned: %1$s</string>
     <string name="settings_title">VoxLoop Settings</string>
     <string name="setup_title">Connect to VoxLoop</string>
     <string name="setup_subtitle">Enter your VoxLoop server URL to start persistent hands-free listening and background agent playback.</string>

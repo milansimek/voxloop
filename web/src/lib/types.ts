@@ -509,6 +509,7 @@ export interface RoutableSession {
   listening: boolean;
   last_seen_at: string;
   last_voice_id?: string | null;
+  last_interaction_at?: string | null;
 }
 
 export interface DispatchMatchRequest {

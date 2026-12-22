@@ -109,6 +109,31 @@ export function buildSessionLastActivityMap(
 }
 
 /**
+ * Resolves the newest communication timestamp (ISO string) for `session` by taking
+ * the maximum of `session.last_interaction_at` (full server history) and any
+ * live in-memory activity in `activityByPeer`.
+ */
+export function resolveSessionLastActivity(
+  session: Pick<RoutableSession, 'peer' | 'last_interaction_at'>,
+  activityByPeer?: ReadonlyMap<string, string>,
+): string | null {
+  const fromMap = activityByPeer?.get(session.peer.trim()) ?? null;
+  const fromSession = session.last_interaction_at ?? null;
+  const mapTs = parseTimestampMs(fromMap);
+  const sessionTs = parseTimestampMs(fromSession);
+
+  if (mapTs === null && sessionTs === null) return null;
+  if (mapTs !== null && sessionTs === null) return fromMap!.trim();
+  if (mapTs === null && sessionTs !== null) return fromSession!.trim();
+  if (mapTs! !== sessionTs!) {
+    return mapTs! > sessionTs! ? fromMap!.trim() : fromSession!.trim();
+  }
+  const mapIso = fromMap!.trim();
+  const sessionIso = fromSession!.trim();
+  return mapIso >= sessionIso ? mapIso : sessionIso;
+}
+
+/**
  * Returns a new array of sessions sorted according to `mode`:
  * - `'recent'`: sessions with communication history first (newest activity first),
  *   followed by sessions without history (listening first, then `last_seen_at` desc, then name A-Z).
@@ -144,8 +169,8 @@ export function sortSessions(
     context.lastActivityByPeer ?? buildSessionLastActivityMap(messages, dispatches);
 
   return [...sessions].sort((a, b) => {
-    const aAct = activityMap.get(a.peer.trim()) ?? null;
-    const bAct = activityMap.get(b.peer.trim()) ?? null;
+    const aAct = resolveSessionLastActivity(a, activityMap);
+    const bAct = resolveSessionLastActivity(b, activityMap);
 
     if (aAct && bAct) {
       const actCmp = compareIsoDesc(aAct, bAct);

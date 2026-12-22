@@ -401,6 +401,8 @@ pub struct RoutableSession {
     pub listening: bool,
     pub last_seen_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_interaction_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_voice_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assigned_voice: Option<String>,
@@ -1930,6 +1932,7 @@ mod tests {
             source: SessionSource::Voxloop,
             listening: true,
             last_seen_at: Utc::now(),
+            last_interaction_at: None,
             last_voice_id: None,
             assigned_voice: None,
             voice_label: None,
@@ -1937,8 +1940,16 @@ mod tests {
         };
         let json = serde_json::to_string(&session).unwrap();
         assert!(json.contains("\"source\":\"voxloop\""));
+        assert!(!json.contains("last_interaction_at"));
         let decoded: RoutableSession = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, session);
+
+        let mut interacted = session.clone();
+        interacted.last_interaction_at = Some(Utc::now());
+        let interacted_json = serde_json::to_string(&interacted).unwrap();
+        assert!(interacted_json.contains("\"last_interaction_at\":"));
+        let decoded_interacted: RoutableSession = serde_json::from_str(&interacted_json).unwrap();
+        assert_eq!(decoded_interacted, interacted);
 
         let bus_send = DispatchSendRequest {
             peer: "claude-web-abcd".to_string(),

@@ -236,6 +236,7 @@ pub fn parse_agent_bus_list_json(
             source: SessionSource::AgentBus,
             listening,
             last_seen_at,
+            last_interaction_at: None,
             last_voice_id: None,
             assigned_voice: None,
             voice_label: None,
@@ -337,6 +338,13 @@ fn merge_duplicate_sessions(a: RoutableSession, b: RoutableSession) -> RoutableS
     if secondary.last_seen_at > primary.last_seen_at {
         primary.last_seen_at = secondary.last_seen_at;
     }
+    primary.last_interaction_at = match (primary.last_interaction_at, secondary.last_interaction_at)
+    {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let primary_project = primary.project.trim();
     let secondary_project = secondary.project.trim();
     if (primary_project.is_empty() || primary_project == primary.peer)
@@ -375,7 +383,7 @@ fn merge_duplicate_sessions(a: RoutableSession, b: RoutableSession) -> RoutableS
 /// Deduplicates entries representing the same live session (exact peer, or same harness with
 /// matching normalized non-empty title or trailing 4-hex suffix). Live `voxloop` listeners win
 /// over `agent-bus`, while a live `agent-bus` listener wins over an idle/stale `voxloop` row;
-/// metadata (`title`, `nickname`, `project`, `last_voice_id`, freshest `last_seen_at`) is preserved.
+/// metadata (`title`, `nickname`, `project`, `last_voice_id`, freshest `last_seen_at`, freshest `last_interaction_at`) is preserved.
 pub fn merge_sessions(
     standalone: Vec<RoutableSession>,
     agent_bus: Vec<RoutableSession>,
@@ -476,6 +484,7 @@ mod tests {
             source: SessionSource::Voxloop,
             listening: true,
             last_seen_at: now,
+            last_interaction_at: None,
             last_voice_id: None,
             assigned_voice: None,
             voice_label: None,
@@ -493,6 +502,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: false,
                 last_seen_at: now,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -509,6 +519,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: true,
                 last_seen_at: now,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -547,6 +558,7 @@ mod tests {
                 source: SessionSource::Voxloop,
                 listening: false,
                 last_seen_at: older,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -563,6 +575,7 @@ mod tests {
                 source: SessionSource::Voxloop,
                 listening: true,
                 last_seen_at: older,
+                last_interaction_at: Some(newer),
                 last_voice_id: Some("bm_george".to_string()),
                 assigned_voice: None,
                 voice_label: None,
@@ -583,6 +596,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: true,
                 last_seen_at: newer,
+                last_interaction_at: Some(older),
                 last_voice_id: Some("af_heart".to_string()),
                 assigned_voice: None,
                 voice_label: None,
@@ -600,6 +614,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: false,
                 last_seen_at: newer,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -617,6 +632,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: false,
                 last_seen_at: older,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -635,6 +651,7 @@ mod tests {
         );
         assert!(vi.listening);
         assert_eq!(vi.last_seen_at, newer, "freshest last_seen_at must win");
+        assert_eq!(vi.last_interaction_at, Some(older));
         assert_eq!(vi.title.as_deref(), Some("VoxLoop"));
         assert_eq!(vi.nickname.as_deref(), Some("Nora"));
         assert_eq!(vi.last_voice_id.as_deref(), Some("af_heart"));
@@ -643,6 +660,7 @@ mod tests {
         assert_eq!(mc.source, SessionSource::Voxloop);
         assert!(mc.listening);
         assert_eq!(mc.last_seen_at, newer);
+        assert_eq!(mc.last_interaction_at, Some(newer));
         assert_eq!(mc.nickname.as_deref(), Some("Alex"));
         assert_eq!(mc.last_voice_id.as_deref(), Some("bm_george"));
 
@@ -666,6 +684,7 @@ mod tests {
                 source: SessionSource::Voxloop,
                 listening: false,
                 last_seen_at: older,
+                last_interaction_at: Some(newer),
                 last_voice_id: Some("bm_george".to_string()),
                 assigned_voice: None,
                 voice_label: None,
@@ -682,6 +701,7 @@ mod tests {
                 source: SessionSource::Voxloop,
                 listening: true,
                 last_seen_at: older,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -701,6 +721,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: true,
                 last_seen_at: newer,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,
@@ -717,6 +738,7 @@ mod tests {
                 source: SessionSource::AgentBus,
                 listening: true,
                 last_seen_at: newer,
+                last_interaction_at: None,
                 last_voice_id: None,
                 assigned_voice: None,
                 voice_label: None,

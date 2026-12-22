@@ -137,6 +137,7 @@ class VoxLoopForegroundService : Service() {
     @Volatile private var cachedSessions: List<CachedSessionInfo> = emptyList()
     @Volatile private var cachedDefaultTarget: String? = null
     @Volatile private var lastSessionsFetchElapsedMs: Long = 0L
+    private val recentInteractionAtMs = ConcurrentHashMap<String, Long>()
     private val sessionsFetchInFlight = AtomicBoolean(false)
 
     private val liveTargetLock = Any()
@@ -452,6 +453,7 @@ class VoxLoopForegroundService : Service() {
                 }
                 lastConfiguredServerUrl = currentServerUrl
                 cachedDefaultTarget = null
+                recentInteractionAtMs.clear()
                 clearStickyTarget()
                 ttsPlayer.setPlaybackRate(prefs.playbackRate)
             }
@@ -2068,6 +2070,9 @@ class VoxLoopForegroundService : Service() {
         val peer = tracked?.agentPeer?.takeIf { it.isNotBlank() }
             ?: msgObj?.let { optNonNullString(it, "agent_peer") }.orEmpty()
         if (peer.isNotEmpty()) {
+            val repliedAtMs = msgObj?.let { parseIsoMillis(optNonNullString(it, "replied_at")) }
+                ?: System.currentTimeMillis()
+            recordSessionInteraction(peer, repliedAtMs)
             val nowMs = SystemClock.elapsedRealtime()
             val session = cachedSessions.firstOrNull { it.peer == peer }
             val source = msgObj?.let { optNonNullString(it, "source").ifEmpty { null } }
@@ -2095,6 +2100,7 @@ class VoxLoopForegroundService : Service() {
         val dispatch = json.optJSONObject("dispatch") ?: return
         val peer = optNonNullString(dispatch, "peer")
         if (peer.isEmpty()) return
+        recordSessionInteraction(peer, parseIsoMillis(optNonNullString(dispatch, "created_at")))
         val nowMs = SystemClock.elapsedRealtime()
         val session = cachedSessions.firstOrNull { it.peer == peer }
         val source = optNonNullString(dispatch, "source").ifEmpty { null } ?: session?.source
@@ -2130,12 +2136,28 @@ class VoxLoopForegroundService : Service() {
         val messages = json.optJSONArray("messages") ?: JSONArray()
         for (i in 0 until messages.length()) {
             val msg = messages.optJSONObject(i) ?: continue
+            val msgPeer = optNonNullString(msg, "agent_peer")
+            if (msgPeer.isNotEmpty()) {
+                recordSessionInteraction(msgPeer, parseOptionalIsoMillis(optNonNullString(msg, "created_at")))
+                recordSessionInteraction(msgPeer, parseOptionalIsoMillis(optNonNullString(msg, "replied_at")))
+            }
             if (optNonNullString(msg, "status") == "waiting") {
                 val id = optNonNullString(msg, "id")
                 trackWaitingMessage(
                     msg = msg,
                     receivedAtElapsedMs = previousReceivedAt[id] ?: snapshotElapsedMs,
                 )
+            }
+        }
+        val dispatches = json.optJSONArray("dispatches")
+        if (dispatches != null) {
+            for (i in 0 until dispatches.length()) {
+                val dispatch = dispatches.optJSONObject(i) ?: continue
+                val dispatchPeer = optNonNullString(dispatch, "peer")
+                if (dispatchPeer.isNotEmpty()) {
+                    recordSessionInteraction(dispatchPeer, parseOptionalIsoMillis(optNonNullString(dispatch, "created_at")))
+                    recordSessionInteraction(dispatchPeer, parseOptionalIsoMillis(optNonNullString(dispatch, "delivered_at")))
+                }
             }
         }
         val activeSpeakerId = optNonNullString(json, "active_speaker_device_id")
@@ -2195,6 +2217,10 @@ class VoxLoopForegroundService : Service() {
         val msg = json.optJSONObject("message") ?: return
         val id = optNonNullString(msg, "id")
         if (id.isEmpty()) return
+        val agentPeer = optNonNullString(msg, "agent_peer")
+        if (agentPeer.isNotEmpty()) {
+            recordSessionInteraction(agentPeer, parseIsoMillis(optNonNullString(msg, "created_at")))
+        }
 
         val status = optNonNullString(msg, "status")
         val tracked = if (status == "waiting") {
@@ -2908,6 +2934,7 @@ class VoxLoopForegroundService : Service() {
     ) {
         val sessionLabel = session.displayName
         val nowElapsedMs = SystemClock.elapsedRealtime()
+        recordSessionInteraction(session.peer, System.currentTimeMillis())
         updateStickyTarget(
             peer = session.peer,
             source = session.source,
@@ -2989,6 +3016,7 @@ class VoxLoopForegroundService : Service() {
                 removePendingPopover(targetAsk.id)
                 ttsPlayer.cancelMessage(targetAsk.id)
                 mainHandler.post { floatingBubble?.dismissReplyPopover(targetAsk.id) }
+                recordSessionInteraction(targetAsk.agentPeer, System.currentTimeMillis())
                 updateStickyTarget(
                     peer = targetAsk.agentPeer,
                     source = manualOverride.source,
@@ -3012,6 +3040,7 @@ class VoxLoopForegroundService : Service() {
                 deviceId = deviceId,
                 attachmentIds = attachmentIds,
             )
+            recordSessionInteraction(manualOverride.peer, System.currentTimeMillis())
             updateStickyTarget(
                 peer = manualOverride.peer,
                 source = resolvedSource,
@@ -3094,6 +3123,7 @@ class VoxLoopForegroundService : Service() {
                 removePendingPopover(decision.message.id)
                 ttsPlayer.cancelMessage(decision.message.id)
                 mainHandler.post { floatingBubble?.dismissReplyPopover(decision.message.id) }
+                recordSessionInteraction(decision.message.agentPeer, System.currentTimeMillis())
                 updateStickyTarget(
                     peer = decision.message.agentPeer,
                     source = decision.source,
@@ -3118,6 +3148,7 @@ class VoxLoopForegroundService : Service() {
                     deviceId = deviceId,
                     attachmentIds = attachmentIds,
                 )
+                recordSessionInteraction(decision.peer, System.currentTimeMillis())
                 updateStickyTarget(
                     peer = decision.peer,
                     source = resolvedSource,
@@ -3193,7 +3224,7 @@ class VoxLoopForegroundService : Service() {
                     lastSessionsFetchElapsedMs = SystemClock.elapsedRealtime()
                 }
                 if (fetched != null || config != null) {
-                    val sessionsSnapshot = cachedSessions
+                    val sessionsSnapshot = enrichedCachedSessions()
                     val st = VoxLoopStateBus.state.value
                     val isLive = st.manualRecording ||
                         (st.alwaysListening && st.vadPhase == VadPhase.SPEAKING) ||
@@ -3281,7 +3312,7 @@ class VoxLoopForegroundService : Service() {
             recordingStartedElapsedMs = recordingStartedElapsedMs,
         )
         val activeSticky = stickyRouter.activeTarget(evalElapsedMs)
-        val sessions = cachedSessions
+        val sessions = enrichedCachedSessions()
         val defaultTargetSession = StickyConversationRouter.resolveDefaultTargetSession(
             defaultTarget = cachedDefaultTarget,
             sessions = sessions,
@@ -3360,7 +3391,7 @@ class VoxLoopForegroundService : Service() {
                 if (match != null && match.explicitAddress && match.peer.isNotBlank()) {
                     val formattedLabel = formatQuickPickLabel(match.displayName.ifBlank { match.peer })
                     val quickPicks = computeQuickPickSessions(
-                        sessions = cachedSessions,
+                        sessions = enrichedCachedSessions(),
                         activePeer = match.peer,
                         limit = QUICK_PICK_LIMIT,
                         activeLabel = formattedLabel,
@@ -3431,7 +3462,7 @@ class VoxLoopForegroundService : Service() {
         }
 
         val updatedQuickPicks = computeQuickPickSessions(
-            sessions = cachedSessions,
+            sessions = enrichedCachedSessions(),
             activePeer = selected.peer,
             limit = QUICK_PICK_LIMIT,
             activeLabel = selected.label,
@@ -3806,6 +3837,36 @@ class VoxLoopForegroundService : Service() {
     private fun roundMetric(value: Float): Double {
         if (!value.isFinite()) return 0.0
         return Math.round(value * 100_000.0) / 100_000.0
+    }
+
+    private fun recordSessionInteraction(peer: String?, timestampMs: Long) {
+        val trimmedPeer = peer?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (timestampMs <= 0L) return
+        recentInteractionAtMs.merge(trimmedPeer, timestampMs, ::maxOf)
+    }
+
+    private fun enrichedCachedSessions(
+        sessions: List<CachedSessionInfo> = cachedSessions,
+    ): List<CachedSessionInfo> {
+        if (recentInteractionAtMs.isEmpty()) return sessions
+        return sessions.map { session ->
+            val localInteractionAtMs = recentInteractionAtMs[session.peer.trim()] ?: 0L
+            val merged = maxOf(session.lastInteractionAtMs, localInteractionAtMs)
+            if (merged == session.lastInteractionAtMs) {
+                session
+            } else {
+                session.copy(lastInteractionAtMs = merged)
+            }
+        }
+    }
+
+    private fun parseOptionalIsoMillis(iso: String): Long {
+        if (iso.isBlank()) return 0L
+        return try {
+            Instant.parse(iso).toEpochMilli()
+        } catch (_: Exception) {
+            0L
+        }
     }
 
     private fun parseIsoMillis(iso: String): Long {

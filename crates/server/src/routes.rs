@@ -3552,6 +3552,15 @@ async fn load_merged_sessions_with_bus(
             }
         }
     }
+    if let Ok(latest_interactions) = state.store.latest_interactions_by_peer()
+        && !latest_interactions.is_empty()
+    {
+        for session in standalone.iter_mut().chain(bus_sessions.iter_mut()) {
+            if let Some(&ts) = latest_interactions.get(session.peer.trim()) {
+                session.last_interaction_at = Some(ts);
+            }
+        }
+    }
     let bus_snapshot = bus_sessions.clone();
     let mut merged = merge_sessions(standalone, bus_sessions);
     let overrides = effective_session_nicknames(state);

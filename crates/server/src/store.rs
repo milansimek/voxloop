@@ -416,6 +416,83 @@ impl Store {
         Ok(out)
     }
 
+    pub fn latest_interactions_by_peer(&self) -> Result<HashMap<String, DateTime<Utc>>, StoreError> {
+        let conn = self.lock();
+        let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
+
+        let record_max = |map: &mut HashMap<String, DateTime<Utc>>, peer: &str, ts: DateTime<Utc>| {
+            let peer = peer.trim();
+            if peer.is_empty() {
+                return;
+            }
+            match map.get_mut(peer) {
+                Some(existing) => {
+                    if ts > *existing {
+                        *existing = ts;
+                    }
+                }
+                None => {
+                    map.insert(peer.to_string(), ts);
+                }
+            }
+        };
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT agent_peer, MAX(created_at), MAX(replied_at)
+                 FROM messages
+                 WHERE TRIM(agent_peer) != ''
+                 GROUP BY agent_peer",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (peer, created_at, replied_at) = row?;
+                for raw in [created_at, replied_at].into_iter().flatten() {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && let Some(dt) = DateTime::parse_from_rfc3339(trimmed)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&Utc))
+                    {
+                        record_max(&mut out, &peer, dt);
+                    }
+                }
+            }
+        }
+
+        {
+            let mut stmt = conn.prepare(
+                "SELECT peer, MAX(created_at), MAX(delivered_at)
+                 FROM dispatches
+                 WHERE TRIM(peer) != ''
+                 GROUP BY peer",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (peer, created_ms, delivered_ms) = row?;
+                for ms in [created_ms, delivered_ms].into_iter().flatten() {
+                    if let Some(dt) = DateTime::from_timestamp_millis(ms) {
+                        record_max(&mut out, &peer, dt);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
     pub fn register_device(
         &self,
         device_id: &str,
@@ -1649,6 +1726,7 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<RoutableSe
         source: SessionSource::Voxloop,
         listening: listening != 0,
         last_seen_at,
+        last_interaction_at: None,
         last_voice_id: None,
         assigned_voice: None,
         voice_label: None,
@@ -1832,5 +1910,169 @@ mod tests {
         assert!(remaining.contains("web-online-old"));
         assert!(remaining.contains("desktop-recent"));
         assert!(remaining.contains("phone-online-old"));
+    }
+
+    fn make_message(
+        id: &str,
+        peer: &str,
+        created_at: DateTime<Utc>,
+        replied_at: Option<DateTime<Utc>>,
+    ) -> VoiceMessage {
+        VoiceMessage {
+            id: id.to_string(),
+            mode: MessageMode::Ask,
+            status: if replied_at.is_some() {
+                MessageStatus::Replied
+            } else {
+                MessageStatus::Waiting
+            },
+            agent_peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: "demo".to_string(),
+            session_title: Some("Demo".to_string()),
+            sender_nickname: None,
+            spoken_text: "hello".to_string(),
+            lang: "en".to_string(),
+            voice_id: "af_heart".to_string(),
+            choices: Vec::new(),
+            links: Vec::new(),
+            audio_hash: None,
+            audio_url: None,
+            duration_ms: None,
+            intro_audio_url: None,
+            intro_duration_ms: None,
+            reply_text: None,
+            reply_via: None,
+            reply_attachments: Vec::new(),
+            created_at,
+            replied_at,
+        }
+    }
+
+    #[test]
+    fn latest_interactions_by_peer_aggregates_messages_and_dispatches() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(&tmp.path().join("test.db"), &tmp.path().join("audio")).unwrap();
+
+        let t1 = DateTime::parse_from_rfc3339("2026-06-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t2 = DateTime::parse_from_rfc3339("2026-06-15T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t3 = DateTime::parse_from_rfc3339("2026-06-15T10:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t4 = DateTime::parse_from_rfc3339("2026-06-15T10:15:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let t5 = DateTime::parse_from_rfc3339("2026-06-15T10:20:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // peer-msg-created: only messages.created_at
+        store
+            .insert_message(&make_message("m1", "peer-msg-created", t2, None))
+            .unwrap();
+
+        // peer-msg-replied: messages.replied_at beats messages.created_at and older dispatch
+        store
+            .insert_message(&make_message("m2", "peer-msg-replied", t1, Some(t4)))
+            .unwrap();
+        store
+            .insert_dispatch(
+                Some("d1"),
+                "peer-msg-replied",
+                SessionSource::Voxloop,
+                None,
+                None,
+                "hi",
+                None,
+                false,
+                &[],
+            )
+            .unwrap();
+
+        // peer-dispatch-created: undelivered dispatch beats older message
+        store
+            .insert_message(&make_message("m3", "peer-dispatch-created", t1, Some(t2)))
+            .unwrap();
+        store
+            .insert_dispatch(
+                Some("d2"),
+                "peer-dispatch-created",
+                SessionSource::Voxloop,
+                None,
+                None,
+                "ping",
+                None,
+                false,
+                &[],
+            )
+            .unwrap();
+
+        // peer-dispatch-delivered: delivered_at beats created_at and messages
+        store
+            .insert_message(&make_message("m4", "peer-dispatch-delivered", t1, Some(t2)))
+            .unwrap();
+        store
+            .insert_dispatch(
+                Some("d3"),
+                "peer-dispatch-delivered",
+                SessionSource::AgentBus,
+                None,
+                None,
+                "deliver me",
+                None,
+                true,
+                &[],
+            )
+            .unwrap();
+
+        // Blank peer rows must be ignored.
+        store
+            .insert_message(&make_message("m-empty", "   ", t5, None))
+            .unwrap();
+        store
+            .insert_dispatch(
+                Some("d-empty"),
+                "",
+                SessionSource::Voxloop,
+                None,
+                None,
+                "ignored",
+                None,
+                false,
+                &[],
+            )
+            .unwrap();
+
+        // Pin exact dispatch timestamps for deterministic assertions across all four columns.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE dispatches SET created_at = ?1, delivered_at = NULL WHERE id = 'd1'",
+                params![t2.timestamp_millis()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE dispatches SET created_at = ?1, delivered_at = NULL WHERE id = 'd2'",
+                params![t3.timestamp_millis()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE dispatches SET created_at = ?1, delivered_at = ?2 WHERE id = 'd3'",
+                params![t3.timestamp_millis(), t5.timestamp_millis()],
+            )
+            .unwrap();
+        }
+
+        let latest = store.latest_interactions_by_peer().unwrap();
+        assert_eq!(latest.len(), 4);
+        assert_eq!(latest.get("peer-msg-created"), Some(&t2));
+        assert_eq!(latest.get("peer-msg-replied"), Some(&t4));
+        assert_eq!(latest.get("peer-dispatch-created"), Some(&t3));
+        assert_eq!(latest.get("peer-dispatch-delivered"), Some(&t5));
     }
 }

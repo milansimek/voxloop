@@ -18,6 +18,7 @@ globalThis.localStorage = {
 
 let viteServer;
 let buildSessionLastActivityMap;
+let resolveSessionLastActivity;
 let sortSessions;
 let loadSessionsSortMode;
 let saveSessionsSortMode;
@@ -83,6 +84,7 @@ describe('Sessions panel sorting and persistence', () => {
     });
     const mod = await viteServer.ssrLoadModule('/src/lib/sessionSort.ts');
     buildSessionLastActivityMap = mod.buildSessionLastActivityMap;
+    resolveSessionLastActivity = mod.resolveSessionLastActivity;
     sortSessions = mod.sortSessions;
     loadSessionsSortMode = mod.loadSessionsSortMode;
     saveSessionsSortMode = mod.saveSessionsSortMode;
@@ -378,5 +380,61 @@ describe('Sessions panel sorting and persistence', () => {
     assert.equal(formatLastMessageAge('2026-12-18T12:00:00.000Z', now), 'Last msg 2d ago');
     assert.equal(formatLastMessageAge(null, now), '');
     assert.equal(formatLastMessageAge('bad-iso', now), '');
+  });
+
+  it('incorporates session.last_interaction_at in recent mode and merges with newer live activity', () => {
+    const sessions = [
+      makeSession({
+        peer: 'quiet-listening',
+        title: 'Quiet Listening',
+        listening: true,
+        last_seen_at: '2026-12-20T12:55:00.000Z',
+        last_interaction_at: null,
+      }),
+      makeSession({
+        peer: 'history-only',
+        title: 'History Only',
+        listening: false,
+        last_seen_at: '2026-12-20T09:00:00.000Z',
+        last_interaction_at: '2026-12-20T11:45:00.000Z',
+      }),
+      makeSession({
+        peer: 'live-updated',
+        title: 'Live Updated',
+        listening: true,
+        last_seen_at: '2026-12-20T11:00:00.000Z',
+        last_interaction_at: '2026-12-20T11:00:00.000Z',
+      }),
+      makeSession({
+        peer: 'invalid-history',
+        title: 'Invalid History',
+        listening: true,
+        last_seen_at: '2026-12-20T12:50:00.000Z',
+        last_interaction_at: 'not-a-timestamp',
+      }),
+    ];
+
+    const dispatches = [
+      makeDispatch({
+        id: 'd-live',
+        peer: 'live-updated',
+        created_at: '2026-12-20T12:15:00.000Z',
+      }),
+    ];
+
+    const activityMap = buildSessionLastActivityMap([], dispatches);
+    assert.equal(resolveSessionLastActivity(sessions[1], activityMap), '2026-12-20T11:45:00.000Z');
+    assert.equal(resolveSessionLastActivity(sessions[2], activityMap), '2026-12-20T12:15:00.000Z');
+    assert.equal(resolveSessionLastActivity(sessions[3], activityMap), null);
+
+    const ordered = sortSessions(sessions, 'recent', {
+      messages: [],
+      dispatches,
+      lastActivityByPeer: activityMap,
+    });
+    assert.deepEqual(
+      ordered.map((s) => s.peer),
+      ['live-updated', 'history-only', 'quiet-listening', 'invalid-history'],
+    );
   });
 });

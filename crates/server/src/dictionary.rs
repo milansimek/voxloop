@@ -13,6 +13,8 @@ pub const BUILTIN_DEV_DICTIONARY: &[(&str, &str)] = &[
     ("vox loop", "VoxLoop"),
     ("box loop", "VoxLoop"),
     ("fox loop", "VoxLoop"),
+    ("boxloop", "VoxLoop"),
+    ("foxloop", "VoxLoop"),
     ("open code", "OpenCode"),
     ("claude code", "Claude Code"),
     ("tail scale", "Tailscale"),
@@ -382,6 +384,14 @@ mod tests {
         assert_eq!(
             apply_dictionary("Push type script to git hub via agent bus.", &cfg),
             "Push TypeScript to GitHub via agent-bus."
+        );
+        assert_eq!(
+            apply_dictionary("BoxLoop. There is an issue", &cfg),
+            "VoxLoop. There is an issue"
+        );
+        assert_eq!(
+            apply_dictionary("FoxLoop, check status", &cfg),
+            "VoxLoop, check status"
         );
     }
 

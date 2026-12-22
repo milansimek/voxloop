@@ -343,4 +343,141 @@ class VoxLoopStateBusTest {
         assertEquals(listOf("peer-1", "peer-2", "peer-3"), noActive.map { it.peer })
         assertEquals("voxloop-cli", noActive[2].label)
     }
+
+    @Test
+    fun computeQuickPickSessionsPrioritizesRecentInteractionsOverFreshHeartbeatsAndMidTurnStatus() {
+        val sessions = listOf(
+            // Idle listening sessions with very fresh heartbeat polls but no communication
+            CachedSessionInfo(
+                peer = "peer-idle-1",
+                source = "agent-bus",
+                nickname = "IdleOne",
+                listening = true,
+                lastSeenAtMs = 99_000L,
+                lastInteractionAtMs = 0L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-idle-2",
+                source = "agent-bus",
+                nickname = "IdleTwo",
+                listening = true,
+                lastSeenAtMs = 98_000L,
+                lastInteractionAtMs = 0L,
+            ),
+            // Recently communicated session currently mid-turn (listening = false)
+            CachedSessionInfo(
+                peer = "peer-busy",
+                source = "agent-bus",
+                nickname = "Builder",
+                listening = false,
+                lastSeenAtMs = 10_000L,
+                lastInteractionAtMs = 50_000L,
+            ),
+            // Most recently communicated session
+            CachedSessionInfo(
+                peer = "peer-recent",
+                source = "voxloop",
+                nickname = "Planner",
+                listening = true,
+                lastSeenAtMs = 20_000L,
+                lastInteractionAtMs = 60_000L,
+            ),
+            // Older communicated session
+            CachedSessionInfo(
+                peer = "peer-older",
+                source = "agent-bus",
+                nickname = "Reviewer",
+                listening = true,
+                lastSeenAtMs = 30_000L,
+                lastInteractionAtMs = 40_000L,
+            ),
+        )
+
+        val picks = computeQuickPickSessions(sessions, activePeer = null, limit = 3)
+        assertEquals(listOf("peer-recent", "peer-busy", "peer-older"), picks.map { it.peer })
+        assertEquals(listOf("Planner", "Builder", "Reviewer"), picks.map { it.label })
+    }
+
+    @Test
+    fun computeQuickPickSessionsPreservesOrderWhenActivePeerInTopThreeAndPromotesWhenOutside() {
+        val sessions = listOf(
+            CachedSessionInfo(
+                peer = "peer-a",
+                source = "agent-bus",
+                nickname = "Alpha",
+                listening = true,
+                lastSeenAtMs = 10_000L,
+                lastInteractionAtMs = 30_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-b",
+                source = "agent-bus",
+                nickname = "Beta",
+                listening = true,
+                lastSeenAtMs = 10_000L,
+                lastInteractionAtMs = 20_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-c",
+                source = "agent-bus",
+                nickname = "Gamma",
+                listening = true,
+                lastSeenAtMs = 10_000L,
+                lastInteractionAtMs = 10_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-d",
+                source = "voxloop",
+                nickname = "Delta",
+                listening = true,
+                lastSeenAtMs = 50_000L,
+                lastInteractionAtMs = 0L,
+            ),
+        )
+
+        // Active peer already in top 3 (index 1) must keep its exact position so chips don't jump.
+        val activeInTop = computeQuickPickSessions(sessions, activePeer = "peer-b", limit = 3)
+        assertEquals(listOf("peer-a", "peer-b", "peer-c"), activeInTop.map { it.peer })
+
+        // Active peer outside top 3 is promoted to index 0 while trimming list to limit 3.
+        val activeOutside = computeQuickPickSessions(sessions, activePeer = "peer-d", limit = 3)
+        assertEquals(3, activeOutside.size)
+        assertEquals(listOf("peer-d", "peer-a", "peer-b"), activeOutside.map { it.peer })
+        assertEquals("Delta", activeOutside[0].label)
+    }
+
+    @Test
+    fun computeQuickPickSessionsDeduplicatesPreservingHighestInteractionAndBestMetadata() {
+        val sessions = listOf(
+            CachedSessionInfo(
+                peer = "peer-dup",
+                source = "voxloop",
+                nickname = "StaleMeta",
+                listening = false,
+                lastSeenAtMs = 1_000L,
+                lastInteractionAtMs = 70_000L,
+            ),
+            CachedSessionInfo(
+                peer = " peer-dup ",
+                source = "agent-bus",
+                nickname = "FreshMeta",
+                listening = true,
+                lastSeenAtMs = 5_000L,
+                lastInteractionAtMs = 10_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-other",
+                source = "agent-bus",
+                nickname = "Other",
+                listening = true,
+                lastSeenAtMs = 9_000L,
+                lastInteractionAtMs = 50_000L,
+            ),
+        )
+
+        val picks = computeQuickPickSessions(sessions, activePeer = null, limit = 3)
+        assertEquals(listOf("peer-dup", "peer-other"), picks.map { it.peer })
+        assertEquals("FreshMeta", picks[0].label)
+        assertEquals("agent-bus", picks[0].source)
+    }
 }

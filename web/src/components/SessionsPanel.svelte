@@ -6,6 +6,7 @@
     buildSessionLastActivityMap,
     formatLastMessageAge,
     loadSessionsSortMode,
+    resolveSessionLastActivity,
     saveSessionsSortMode,
     sortSessions,
     type SessionSortMode,
@@ -632,7 +633,7 @@
           store.messages,
           store.dispatches,
         )}
-        {@const lastActivityAt = lastActivityByPeer.get(session.peer.trim()) ?? null}
+        {@const lastActivityAt = resolveSessionLastActivity(session, lastActivityByPeer)}
         {@const lastActivityLabel = formatLastMessageAge(lastActivityAt, nowMs)}
         {@const hostProject = [session.host, session.project].filter(Boolean).join(' · ')}
 

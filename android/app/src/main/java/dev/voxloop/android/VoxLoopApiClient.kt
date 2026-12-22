@@ -530,12 +530,8 @@ class VoxLoopApiClient internal constructor(
                 val obj = sessions.optJSONObject(i) ?: continue
                 val peer = optNonNullString(obj, "peer")
                 if (peer.isEmpty()) continue
-                val lastSeenRaw = optNonNullString(obj, "last_seen_at")
-                val lastSeenAtMs = if (lastSeenRaw.isNotEmpty()) {
-                    runCatching { Instant.parse(lastSeenRaw).toEpochMilli() }.getOrDefault(0L)
-                } else {
-                    0L
-                }
+                val lastSeenAtMs = parseOptionalIsoMillis(optNonNullString(obj, "last_seen_at"))
+                val lastInteractionAtMs = parseOptionalIsoMillis(optNonNullString(obj, "last_interaction_at"))
                 result.add(
                     CachedSessionInfo(
                         peer = peer,
@@ -545,10 +541,16 @@ class VoxLoopApiClient internal constructor(
                         project = optNonNullString(obj, "project").ifEmpty { null },
                         listening = obj.optBoolean("listening", true),
                         lastSeenAtMs = lastSeenAtMs,
+                        lastInteractionAtMs = lastInteractionAtMs,
                     ),
                 )
             }
             return result
+        }
+
+        private fun parseOptionalIsoMillis(raw: String): Long {
+            if (raw.isEmpty()) return 0L
+            return runCatching { Instant.parse(raw).toEpochMilli() }.getOrDefault(0L)
         }
 
         internal fun parseDispatchConfigResponse(raw: String): DispatchConfigInfo {

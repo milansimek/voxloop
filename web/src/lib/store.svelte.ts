@@ -579,6 +579,18 @@ export function selectRecentQuickPickSessions(
 ): RoutableSession[] {
   if (limit <= 0 || sessions.length === 0) return [];
 
+  const mergeLastInteractionAt = (
+    winner: RoutableSession,
+    other: RoutableSession,
+  ): RoutableSession => {
+    const winTs = parseTimestampMs(winner.last_interaction_at);
+    const otherTs = parseTimestampMs(other.last_interaction_at);
+    if (!Number.isNaN(otherTs) && (Number.isNaN(winTs) || otherTs > winTs)) {
+      return { ...winner, last_interaction_at: other.last_interaction_at };
+    }
+    return winner;
+  };
+
   const deduped = new Map<string, RoutableSession>();
   for (const session of sessions) {
     const peer = session.peer.trim();
@@ -588,13 +600,18 @@ export function selectRecentQuickPickSessions(
       deduped.set(peer, session);
       continue;
     }
+    let winner = prev;
+    let other = session;
     if (session.listening !== prev.listening) {
-      if (session.listening) deduped.set(peer, session);
-      continue;
+      if (session.listening) {
+        winner = session;
+        other = prev;
+      }
+    } else if (compareCreatedDesc(session.last_seen_at, prev.last_seen_at) < 0) {
+      winner = session;
+      other = prev;
     }
-    if (compareCreatedDesc(session.last_seen_at, prev.last_seen_at) < 0) {
-      deduped.set(peer, session);
-    }
+    deduped.set(peer, mergeLastInteractionAt(winner, other));
   }
 
   const withNickname = (session: RoutableSession): RoutableSession => {
@@ -616,6 +633,9 @@ export function selectRecentQuickPickSessions(
     }
   };
 
+  for (const session of deduped.values()) {
+    bumpInteraction(session.peer, session.last_interaction_at);
+  }
   for (const msg of messages) {
     bumpInteraction(msg.agent_peer, msg.replied_at);
     bumpInteraction(msg.agent_peer, msg.created_at);
@@ -626,8 +646,8 @@ export function selectRecentQuickPickSessions(
   }
 
   const sorted = Array.from(deduped.values()).sort((a, b) => {
-    const aInt = interactionTs.get(a.peer) ?? -1;
-    const bInt = interactionTs.get(b.peer) ?? -1;
+    const aInt = interactionTs.get(a.peer.trim()) ?? -1;
+    const bInt = interactionTs.get(b.peer.trim()) ?? -1;
     if (aInt !== bInt) return bInt - aInt;
     if (a.listening !== b.listening) return a.listening ? -1 : 1;
     const seenCmp = compareCreatedDesc(a.last_seen_at, b.last_seen_at);
@@ -639,7 +659,7 @@ export function selectRecentQuickPickSessions(
   const cleanActivePeer = activePeer?.trim() || null;
   if (cleanActivePeer) {
     const activeSession = deduped.get(cleanActivePeer);
-    if (activeSession && !result.some((s) => s.peer === cleanActivePeer)) {
+    if (activeSession && !result.some((s) => s.peer.trim() === cleanActivePeer)) {
       if (result.length >= limit) {
         result.pop();
       }

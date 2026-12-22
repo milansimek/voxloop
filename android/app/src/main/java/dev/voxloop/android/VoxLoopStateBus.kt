@@ -25,6 +25,7 @@ data class CachedSessionInfo(
     val project: String? = null,
     val listening: Boolean = true,
     val lastSeenAtMs: Long = 0L,
+    val lastInteractionAtMs: Long = 0L,
 )
 
 private val QUICK_PICK_WHITESPACE_REGEX = Regex("""\s+""")
@@ -44,9 +45,10 @@ fun resolveQuickPickLabel(session: CachedSessionInfo): String {
 }
 
 /**
- * Selects up to [limit] quick-pick target sessions deduplicated by peer, ensuring [activePeer]
- * (predicted or locked target) is always included when known, followed by the most recent
- * listening sessions.
+ * Selects up to [limit] quick-pick target sessions deduplicated by peer, ordered by most recent
+ * communication ([CachedSessionInfo.lastInteractionAtMs] DESC, then listening DESC, lastSeenAtMs
+ * DESC, peer ASC). If [activePeer] is already in the top [limit], its position is preserved so
+ * chips stay stable; otherwise it is inserted at index 0 and the list is trimmed to [limit].
  */
 fun computeQuickPickSessions(
     sessions: List<CachedSessionInfo>,
@@ -61,24 +63,37 @@ fun computeQuickPickSessions(
         val peer = session.peer.trim()
         if (peer.isEmpty()) continue
         val prev = byPeer[peer]
-        if (prev == null ||
-            (session.listening && !prev.listening) ||
-            (session.listening == prev.listening && session.lastSeenAtMs > prev.lastSeenAtMs)
-        ) {
+        if (prev == null) {
             byPeer[peer] = session.copy(peer = peer)
+        } else {
+            val mergedInteractionAtMs = maxOf(prev.lastInteractionAtMs, session.lastInteractionAtMs)
+            val useIncomingMeta = (session.listening && !prev.listening) ||
+                (session.listening == prev.listening && session.lastSeenAtMs > prev.lastSeenAtMs)
+            val base = if (useIncomingMeta) session else prev
+            byPeer[peer] = base.copy(
+                peer = peer,
+                lastInteractionAtMs = mergedInteractionAtMs,
+            )
         }
     }
 
     val sorted = byPeer.values.sortedWith(
-        compareByDescending<CachedSessionInfo> { it.listening }
-            .thenByDescending { it.lastSeenAtMs },
+        compareByDescending<CachedSessionInfo> { it.lastInteractionAtMs }
+            .thenByDescending { it.listening }
+            .thenByDescending { it.lastSeenAtMs }
+            .thenBy { it.peer },
     )
 
-    val result = ArrayList<QuickPickSession>(limit)
-    val seenPeers = HashSet<String>(limit)
+    val result = sorted.take(limit).mapTo(ArrayList(limit + 1)) { session ->
+        QuickPickSession(
+            peer = session.peer,
+            label = resolveQuickPickLabel(session),
+            source = session.source?.trim()?.takeIf { it.isNotEmpty() },
+        )
+    }
 
     val trimmedActivePeer = activePeer?.trim()?.takeIf { it.isNotEmpty() }
-    if (trimmedActivePeer != null) {
+    if (trimmedActivePeer != null && result.none { it.peer == trimmedActivePeer }) {
         val activeInfo = byPeer[trimmedActivePeer]
         val resolvedLabel = activeInfo?.let(::resolveQuickPickLabel)
             ?: activeLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { formatQuickPickLabel(it) }
@@ -86,25 +101,16 @@ fun computeQuickPickSessions(
         val resolvedSource = activeInfo?.source?.trim()?.takeIf { it.isNotEmpty() }
             ?: activeSource?.trim()?.takeIf { it.isNotEmpty() }
         result.add(
+            0,
             QuickPickSession(
                 peer = trimmedActivePeer,
                 label = resolvedLabel,
                 source = resolvedSource,
             ),
         )
-        seenPeers.add(trimmedActivePeer)
-    }
-
-    for (session in sorted) {
-        if (result.size >= limit) break
-        if (!seenPeers.add(session.peer)) continue
-        result.add(
-            QuickPickSession(
-                peer = session.peer,
-                label = resolveQuickPickLabel(session),
-                source = session.source?.trim()?.takeIf { it.isNotEmpty() },
-            ),
-        )
+        if (result.size > limit) {
+            return result.subList(0, limit).toList()
+        }
     }
 
     return result

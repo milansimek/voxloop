@@ -380,6 +380,93 @@ describe('selectRecentQuickPickSessions', () => {
     assert.ok(picked.some((s) => s.peer === 'delta'));
     assert.equal(picked[0].peer, 'delta');
   });
+
+  it('seeds interaction order from server last_interaction_at when messages/dispatches omit older history and merges with newer live events', () => {
+    const sessions = [
+      makeSession('never-chatted', {
+        listening: true,
+        last_seen_at: '2026-12-20T12:55:00.000Z',
+        last_interaction_at: null,
+      }),
+      makeSession('invalid-ts', {
+        listening: true,
+        last_seen_at: '2026-12-20T12:50:00.000Z',
+        last_interaction_at: 'not-a-timestamp',
+      }),
+      makeSession('server-history-newest', {
+        listening: false,
+        last_seen_at: '2026-12-20T09:00:00.000Z',
+        last_interaction_at: '2026-12-20T11:30:00.000Z',
+      }),
+      makeSession('server-history-older', {
+        listening: true,
+        last_seen_at: '2026-12-20T10:00:00.000Z',
+        last_interaction_at: '2026-12-20T11:00:00.000Z',
+      }),
+      makeSession('live-sse-bumped', {
+        listening: true,
+        last_seen_at: '2026-12-20T10:05:00.000Z',
+        last_interaction_at: '2026-12-20T10:30:00.000Z',
+      }),
+    ];
+
+    // Live SSE snapshot has a brand-new message for live-sse-bumped and an older message for server-history-newest
+    const messages = [
+      makeMessage({
+        id: 'm-live',
+        agent_peer: 'live-sse-bumped',
+        created_at: '2026-12-20T12:40:00.000Z',
+      }),
+      makeMessage({
+        id: 'm-stale',
+        agent_peer: 'server-history-newest',
+        created_at: '2026-12-20T10:00:00.000Z',
+      }),
+    ];
+
+    const picked = selectRecentQuickPickSessions(sessions, messages, [], null, {}, 3);
+    assert.deepEqual(
+      picked.map((s) => s.peer),
+      ['live-sse-bumped', 'server-history-newest', 'server-history-older'],
+    );
+  });
+
+  it('preserves the newest last_interaction_at when deduplicating duplicate peer entries', () => {
+    const sessions = [
+      makeSession('quiet-listener', {
+        listening: true,
+        last_seen_at: '2026-12-20T12:55:00.000Z',
+      }),
+      makeSession('mid-history', {
+        listening: true,
+        last_seen_at: '2026-12-20T12:00:00.000Z',
+        last_interaction_at: '2026-12-20T11:30:00.000Z',
+      }),
+      // Duplicate peer: offline copy carries newer last_interaction_at than the listening copy
+      makeSession('dup-peer', {
+        id: 'agent-bus:dup-peer',
+        source: 'agent-bus',
+        listening: false,
+        last_seen_at: '2026-12-20T11:00:00.000Z',
+        last_interaction_at: '2026-12-20T12:20:00.000Z',
+      }),
+      makeSession('dup-peer', {
+        id: 'voxloop:dup-peer',
+        source: 'voxloop',
+        listening: true,
+        last_seen_at: '2026-12-20T12:10:00.000Z',
+        last_interaction_at: '2026-12-20T10:00:00.000Z',
+      }),
+    ];
+
+    const picked = selectRecentQuickPickSessions(sessions, [], [], null, {}, 3);
+    assert.deepEqual(
+      picked.map((s) => s.peer),
+      ['dup-peer', 'mid-history', 'quiet-listener'],
+    );
+    assert.equal(picked[0].listening, true);
+    assert.equal(picked[0].last_interaction_at, '2026-12-20T12:20:00.000Z');
+  });
 });
 
 describe('ContinuousVadEngine early speech probe', () => {

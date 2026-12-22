@@ -239,4 +239,65 @@ class VoxLoopApiClientTest {
         )
         assertNull(blankTarget.defaultTarget)
     }
+
+    @Test
+    fun parseSessionsResponseParsesLastInteractionAtAndHandlesMissingOrNull() {
+        val raw = """
+            [
+              {
+                "peer": "peer-active",
+                "source": "agent-bus",
+                "nickname": "Planner",
+                "listening": true,
+                "last_seen_at": "2026-04-01T12:00:00Z",
+                "last_interaction_at": "2026-04-01T11:55:30.250Z"
+              },
+              {
+                "peer": "peer-null-interaction",
+                "source": "voxloop",
+                "title": "Idle Worker",
+                "listening": true,
+                "last_seen_at": "2026-04-01T12:01:00Z",
+                "last_interaction_at": null
+              },
+              {
+                "peer": "peer-missing-interaction",
+                "source": "agent-bus",
+                "listening": false,
+                "last_seen_at": "2026-04-01T12:02:00Z"
+              },
+              {
+                "peer": "peer-invalid-interaction",
+                "source": "agent-bus",
+                "listening": true,
+                "last_seen_at": "not-a-timestamp",
+                "last_interaction_at": "also-invalid"
+              }
+            ]
+        """.trimIndent()
+
+        val sessions = VoxLoopApiClient.parseSessionsResponse(raw)
+        assertEquals(4, sessions.size)
+
+        assertEquals("peer-active", sessions[0].peer)
+        assertEquals(
+            java.time.Instant.parse("2026-04-01T12:00:00Z").toEpochMilli(),
+            sessions[0].lastSeenAtMs,
+        )
+        assertEquals(
+            java.time.Instant.parse("2026-04-01T11:55:30.250Z").toEpochMilli(),
+            sessions[0].lastInteractionAtMs,
+        )
+
+        assertEquals("peer-null-interaction", sessions[1].peer)
+        assertEquals(0L, sessions[1].lastInteractionAtMs)
+
+        assertEquals("peer-missing-interaction", sessions[2].peer)
+        assertEquals(false, sessions[2].listening)
+        assertEquals(0L, sessions[2].lastInteractionAtMs)
+
+        assertEquals("peer-invalid-interaction", sessions[3].peer)
+        assertEquals(0L, sessions[3].lastSeenAtMs)
+        assertEquals(0L, sessions[3].lastInteractionAtMs)
+    }
 }

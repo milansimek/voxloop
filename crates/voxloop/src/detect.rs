@@ -1,6 +1,7 @@
 use crate::config::non_empty_env;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ pub struct DetectedSession {
     pub harness: Option<HarnessKind>,
     pub session_id: Option<String>,
     pub title: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -48,8 +50,80 @@ pub struct ContextOverrides<'a> {
 pub fn detect_context(overrides: ContextOverrides<'_>) -> AgentContext {
     let session = detect_session();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let detected_project = detect_project_name(&cwd);
+    let cache_path = session_projects_cache_path();
+    let detected_project = resolve_stable_project(&session, &cwd, cache_path.as_deref());
     build_agent_context(session, detected_project, detect_hostname(), overrides)
+}
+
+const MAX_CACHED_SESSION_PROJECTS: usize = 256;
+
+fn session_projects_cache_path() -> Option<PathBuf> {
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("voxloop/session-projects.json"));
+    }
+    non_empty_env("HOME").map(|home| PathBuf::from(home).join(".cache/voxloop/session-projects.json"))
+}
+
+/// Resolve a stable project name for this session so changing working directories inside
+/// a tool call (`cd some-subrepo && voxloop notify ...`) never splits one coding session
+/// into multiple VoxLoop peers:
+/// 1. Prefer the harness's canonical session `cwd` when reported (e.g. Claude Code's
+///    `~/.claude/sessions/<pid>.json` `cwd` field).
+/// 2. Otherwise, cache `(harness, session_id) -> initial_project` locally so repeated calls
+///    from the same session reuse the first-observed project name.
+fn resolve_stable_project(
+    session: &DetectedSession,
+    process_cwd: &Path,
+    cache_path: Option<&Path>,
+) -> String {
+    if let Some(ref canonical_cwd) = session.cwd
+        && canonical_cwd.is_dir()
+    {
+        return detect_project_name(canonical_cwd);
+    }
+
+    let Some(sid) = session
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return detect_project_name(process_cwd);
+    };
+
+    let harness = session.harness.unwrap_or(HarnessKind::Other).as_str();
+    let key = format!("{harness}:{sid}");
+
+    if let Some(path) = cache_path {
+        let mut cache: BTreeMap<String, String> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if let Some(existing) = cache.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return existing.to_string();
+        }
+        let project = detect_project_name(process_cwd);
+        cache.insert(key, project.clone());
+        while cache.len() > MAX_CACHED_SESSION_PROJECTS {
+            if let Some(first_key) = cache.keys().next().cloned() {
+                cache.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(serialized) = serde_json::to_string(&cache) {
+            let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+            if std::fs::write(&tmp, serialized).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+        return project;
+    }
+
+    detect_project_name(process_cwd)
 }
 
 fn harness_from_peer_prefix(peer: &str) -> Option<HarnessKind> {
@@ -183,6 +257,7 @@ where
             harness: Some(HarnessKind::Opencode),
             session_id: env.opencode_sid.clone(),
             title: None,
+            cwd: None,
         };
     }
 
@@ -192,6 +267,7 @@ where
             harness: Some(HarnessKind::Claude),
             session_id: None,
             title: None,
+            cwd: None,
         };
     }
 
@@ -201,6 +277,7 @@ where
             harness: Some(HarnessKind::Hermes),
             session_id: env.hermes_sid.clone(),
             title: None,
+            cwd: None,
         };
     }
 
@@ -214,6 +291,7 @@ where
             harness: Some(HarnessKind::Agy),
             session_id: env.agy_conv_id.clone(),
             title,
+            cwd: None,
         };
     }
 
@@ -222,6 +300,7 @@ where
         harness: Some(HarnessKind::Other),
         session_id: None,
         title: None,
+        cwd: None,
     }
 }
 
@@ -553,6 +632,7 @@ fn detect_closest_harness_from_proc(env: &HarnessEnvSignals) -> Option<DetectedS
                     harness: Some(HarnessKind::Opencode),
                     session_id: env.opencode_sid.clone(),
                     title: None,
+                    cwd: None,
                 });
             }
             if comm == "hermes" {
@@ -560,6 +640,7 @@ fn detect_closest_harness_from_proc(env: &HarnessEnvSignals) -> Option<DetectedS
                     harness: Some(HarnessKind::Hermes),
                     session_id: env.hermes_sid.clone(),
                     title: None,
+                    cwd: None,
                 });
             }
             if (comm == "agy" || comm == "antigravity" || comm.starts_with("language_server"))
@@ -576,6 +657,7 @@ fn detect_closest_harness_from_proc(env: &HarnessEnvSignals) -> Option<DetectedS
                     harness: Some(HarnessKind::Agy),
                     session_id: env.agy_conv_id.clone(),
                     title,
+                    cwd: None,
                 });
             }
         }
@@ -619,11 +701,18 @@ pub fn read_claude_session_file(sessions_dir: &Path, pid: u32) -> Option<Detecte
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let cwd = json
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     Some(DetectedSession {
         harness: Some(HarnessKind::Claude),
         session_id,
         title,
+        cwd,
     })
 }
 
@@ -822,6 +911,7 @@ mod tests {
             harness: Some(HarnessKind::Agy),
             session_id: Some("55e5-parent".to_string()),
             title: Some("Parent Antigravity Session".to_string()),
+            cwd: None,
         };
         let ctx = build_agent_context(
             parent_agy.clone(),
@@ -854,5 +944,56 @@ mod tests {
             same_ctx.session_title.as_deref(),
             Some("Parent Antigravity Session")
         );
+    }
+
+    #[test]
+    fn stable_project_uses_claude_session_cwd_and_caches_per_session_across_cd() {
+        let base = std::env::temp_dir().join(format!("voxloop-stable-proj-{}", std::process::id()));
+        let root_game = base.join("game");
+        let sub_repo = base.join("cat-ninja");
+        let other_repo = base.join("other-repo");
+        std::fs::create_dir_all(&root_game).unwrap();
+        std::fs::create_dir_all(&sub_repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+
+        // 1. Claude session with canonical `cwd` keeps "game" even when tool cd'd into "cat-ninja".
+        let claude_dir = base.join("claude-sessions");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("7777.json"),
+            serde_json::json!({
+                "sessionId": "2a582b59-abcd",
+                "name": "WebGPU Game",
+                "cwd": root_game.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let claude_session = read_claude_session_file(&claude_dir, 7777).expect("claude session");
+        assert_eq!(claude_session.cwd.as_deref(), Some(root_game.as_path()));
+        assert_eq!(
+            resolve_stable_project(&claude_session, &sub_repo, None),
+            "game"
+        );
+
+        // 2. Non-cwd harness (e.g. Antigravity) pins its first-observed project per session_id.
+        let cache_file = base.join("session-projects.json");
+        let agy_session = DetectedSession {
+            harness: Some(HarnessKind::Agy),
+            session_id: Some("c658f340-test".to_string()),
+            title: Some("My Session".to_string()),
+            cwd: None,
+        };
+        assert_eq!(
+            resolve_stable_project(&agy_session, &root_game, Some(&cache_file)),
+            "game"
+        );
+        // Even after cd'ing into another directory, the same session keeps "game".
+        assert_eq!(
+            resolve_stable_project(&agy_session, &other_repo, Some(&cache_file)),
+            "game"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

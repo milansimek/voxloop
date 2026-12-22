@@ -308,7 +308,7 @@
       return `→ ${sessionLabel(store.pinnedDispatchTarget)}`;
     }
     if (store.stickyTarget) {
-      return `→ ${store.stickyTarget.label} (60s)`;
+      return `→ ${store.stickyTarget.label} (5m)`;
     }
     if (store.defaultDispatchTarget) {
       return `Auto · fallback: ${store.defaultDispatchTarget}`;
@@ -334,7 +334,7 @@
         : nick
       : baseName;
     if (ptt.routedBySticky) {
-      return `Routed → ${targetName} · 60s lock`;
+      return `Routed → ${targetName} · 5m lock`;
     }
     const reason = formatMatchReason(ptt.dispatchMatch, ptt.selectedTarget);
     if (ptt.autoRoutedFromNotify || ptt.dispatchMatch?.matched) {
@@ -857,14 +857,14 @@
         {#if store.stickyTarget}
           <span
             class="vi-sticky-pill"
-            title={`60s conversation lock: follow-ups go to ${store.stickyTarget.label}`}
+            title={`5m conversation lock: follow-ups go to ${store.stickyTarget.label}`}
           >
             <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
             <button
               type="button"
               class="vi-sticky-clear"
-              aria-label={`Clear 60s conversation lock for ${store.stickyTarget.label}`}
-              title="Clear 60s conversation lock"
+              aria-label={`Clear 5m conversation lock for ${store.stickyTarget.label}`}
+              title="Clear 5m conversation lock"
               onclick={() => store.clearStickyTarget()}
             >
               ×
@@ -930,20 +930,20 @@
     <div class="vi-sticky-bar" role="status" aria-live="polite">
       <span
         class="vi-sticky-pill"
-        title={`60s conversation lock: follow-ups go to ${store.stickyTarget.label}`}
+        title={`5m conversation lock: follow-ups go to ${store.stickyTarget.label}`}
       >
         <span class="vi-sticky-label">→ {store.stickyTarget.label}</span>
         <button
           type="button"
           class="vi-sticky-clear"
-          aria-label={`Clear 60s conversation lock for ${store.stickyTarget.label}`}
-          title="Clear 60s conversation lock"
+          aria-label={`Clear 5m conversation lock for ${store.stickyTarget.label}`}
+          title="Clear 5m conversation lock"
           onclick={() => store.clearStickyTarget()}
         >
           ×
         </button>
       </span>
-      <span class="vi-sticky-bar-hint">60s follow-up lock</span>
+      <span class="vi-sticky-bar-hint">5m follow-up lock</span>
     </div>
   {/if}
 

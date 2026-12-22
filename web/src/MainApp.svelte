@@ -41,6 +41,7 @@
     DEFAULT_UI_ZOOM,
     UI_ZOOM_STEP,
     formatAttachmentBytes,
+    isNotifyFreshForAutoReply,
     shouldStickyOverrideNotify,
     type RecordingHudAction,
     type RecordingHudPhase,
@@ -230,20 +231,64 @@
     return session.peer;
   }
 
-  function formatLockedSnapshotTargetLabel(snapshot: VoiceCaptureSnapshot): string | null {
-    if (snapshot.composerMode === 'reply' && snapshot.replyMessage) {
-      if (shouldStickyOverrideNotify(snapshot.stickyTarget, snapshot.replyMessage) && snapshot.stickyTarget) {
-        return snapshot.stickyTarget.label;
-      }
-      return snapshot.replyMessage.label;
+  function formatDefaultDispatchTargetLabel(): string | null {
+    const defaultTarget = store.defaultDispatchTarget?.trim();
+    if (!defaultTarget) return null;
+    const matched = store.sessions.find((s) => s.peer === defaultTarget);
+    if (matched) return formatSessionShortLabel(matched);
+    return store.getSessionNickname(defaultTarget) || defaultTarget;
+  }
+
+  function formatLockedSnapshotTargetLabel(
+    snapshot: VoiceCaptureSnapshot,
+    allowStaleNotifyReply = false,
+  ): string | null {
+    if (snapshot.liveTargetOverrideSession) {
+      return formatSessionShortLabel(snapshot.liveTargetOverrideSession);
     }
+
+    const captureNow = snapshot.capturedAt;
+    const lockedReply = snapshot.replyMessage;
+    const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
+    const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
+    const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
+    const isFreshNotify = Boolean(
+      isWaitingNotify && lockedReply && isNotifyFreshForAutoReply(lockedReply, captureNow),
+    );
+
+    if (!isReplyMode && snapshot.pinnedDispatchTarget) {
+      return formatSessionShortLabel(snapshot.pinnedDispatchTarget);
+    }
+
+    if (isWaitingAsk && lockedReply) {
+      return lockedReply.label;
+    }
+
+    const sticky = snapshot.stickyTarget;
+    const newerNotifyBeatsSticky = Boolean(
+      isWaitingNotify &&
+        lockedReply &&
+        sticky &&
+        lockedReply.agent_peer !== sticky.peer &&
+        !shouldStickyOverrideNotify(sticky, lockedReply, captureNow),
+    );
+    if (sticky && !newerNotifyBeatsSticky) {
+      return sticky.label;
+    }
+
+    if (isFreshNotify && lockedReply) {
+      return lockedReply.label;
+    }
+
+    if (allowStaleNotifyReply && isWaitingNotify && lockedReply) {
+      return lockedReply.label;
+    }
+
     if (snapshot.pinnedDispatchTarget) {
       return formatSessionShortLabel(snapshot.pinnedDispatchTarget);
     }
-    if (snapshot.stickyTarget) {
-      return snapshot.stickyTarget.label;
-    }
-    return 'Auto-route';
+
+    return formatDefaultDispatchTargetLabel() ?? 'Auto-route';
   }
 
   function resolveHudTargetLabel(): string | null {
@@ -265,7 +310,7 @@
     }
 
     if (ptt.lockedCapture) {
-      return formatLockedSnapshotTargetLabel(ptt.lockedCapture);
+      return formatLockedSnapshotTargetLabel(ptt.lockedCapture, true);
     }
 
     if (store.settings.liveTargetPreview) {
@@ -280,10 +325,11 @@
     }
 
     const activeSticky = store.getActiveStickyTarget();
+    const nowMs = Date.now();
 
     if (store.composerMode === 'reply' && store.canReplyToActive && store.activeMessage) {
       const msg = store.activeMessage;
-      if (shouldStickyOverrideNotify(activeSticky, msg) && activeSticky) {
+      if (shouldStickyOverrideNotify(activeSticky, msg, nowMs) && activeSticky) {
         return activeSticky.label;
       }
       return formatMessageSenderLabel(msg);
@@ -295,7 +341,7 @@
     if (activeSticky) {
       return activeSticky.label;
     }
-    return 'Auto-route';
+    return formatDefaultDispatchTargetLabel() ?? 'Auto-route';
   }
 
   function computeMicLevel(bars: number[], isRecording: boolean): number {

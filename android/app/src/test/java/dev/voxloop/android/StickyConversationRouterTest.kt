@@ -2,11 +2,16 @@ package dev.voxloop.android
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StickyConversationRouterTest {
+
+    private companion object {
+        const val WALL_BASE_MS = 1_750_000_000_000L
+    }
 
     private fun match(
         peer: String,
@@ -27,8 +32,8 @@ class StickyConversationRouterTest {
         mode: String,
         peer: String,
         label: String = peer,
-        createdAtMs: Long = 1_000L,
-        receivedAtElapsedMs: Long = createdAtMs,
+        createdAtMs: Long = WALL_BASE_MS + 1_000L,
+        receivedAtElapsedMs: Long = 1_000L,
     ) = TrackedWaitingMessage(
         id = id,
         mode = mode,
@@ -38,9 +43,26 @@ class StickyConversationRouterTest {
         receivedAtElapsedMs = receivedAtElapsedMs,
     )
 
+    private fun session(
+        peer: String,
+        nickname: String? = null,
+        title: String? = null,
+        project: String? = null,
+        source: String = "voxloop",
+        listening: Boolean = true,
+    ) = CachedSessionInfo(
+        peer = peer,
+        source = source,
+        nickname = nickname,
+        title = title,
+        project = project,
+        listening = listening,
+        lastSeenAtMs = WALL_BASE_MS,
+    )
+
     @Test
-    fun keepsRoutingFollowUpToStickyTargetWithin60SecondsInsteadOfDefaultCatchAll() {
-        val router = StickyConversationRouter(ttlMs = 60_000L)
+    fun stickyTtlStaysActiveAtFourMinutesAndExpiresAfterFiveMinutes() {
+        val router = StickyConversationRouter()
 
         // Initial explicit turn locks onto Codex.
         val first = router.resolve(
@@ -48,19 +70,22 @@ class StickyConversationRouterTest {
             match = match(peer = "codex-1", displayName = "Codex", cleanedBody = "run the unit tests", explicitAddress = true),
             latestAsk = null,
             latestNotify = null,
-            nowMs = 10_000L,
+            atElapsedMs = 10_000L,
+            atWallMs = WALL_BASE_MS + 10_000L,
         ) as TranscriptRouteDecision.SendDispatch
         assertEquals("codex-1", first.peer)
         assertFalse(first.viaSticky)
         router.recordRoutedTarget(first.peer, first.source, first.label, nowMs = 10_000L)
 
-        // Follow-up 15s later without repeating the name: server returns default catch-all (explicitAddress=false).
+        // 4 minutes (240s) later: still locked onto Codex instead of default catch-all.
+        val atFourMinutes = 10_000L + 240_000L
         val followUp = router.resolve(
             transcript = "And also check the integration suite",
             match = match(peer = "default-agent", displayName = "Default", cleanedBody = "And also check the integration suite", explicitAddress = false),
             latestAsk = null,
             latestNotify = null,
-            nowMs = 25_000L,
+            atElapsedMs = atFourMinutes,
+            atWallMs = WALL_BASE_MS + atFourMinutes,
         ) as TranscriptRouteDecision.SendDispatch
         assertEquals("codex-1", followUp.peer)
         assertEquals("agent-bus", followUp.source)
@@ -68,15 +93,138 @@ class StickyConversationRouterTest {
         assertEquals("And also check the integration suite", followUp.text)
         assertTrue(followUp.viaSticky)
 
-        // Refreshing sticky extends the 60s window from 25_000L to 85_000L.
-        router.recordRoutedTarget(followUp.peer, followUp.source, followUp.label, nowMs = 25_000L)
-        assertEquals("codex-1", router.activeTarget(nowMs = 84_999L)?.peer)
-        assertNull(router.activeTarget(nowMs = 85_000L))
+        // 5m + 1s after set: expired, falls back to server default match.
+        val atFiveMinOneSec = 10_000L + 301_000L
+        assertNull(router.activeTarget(atFiveMinOneSec))
+        val afterExpiry = router.resolve(
+            transcript = "What is on my schedule?",
+            match = match(peer = "default-agent", displayName = "Default", cleanedBody = "What is on my schedule?", explicitAddress = false),
+            latestAsk = null,
+            latestNotify = null,
+            atElapsedMs = atFiveMinOneSec,
+            atWallMs = WALL_BASE_MS + atFiveMinOneSec,
+        ) as TranscriptRouteDecision.SendDispatch
+        assertEquals("default-agent", afterExpiry.peer)
+        assertFalse(afterExpiry.viaSticky)
+        assertTrue(router.clearIfExpired(atFiveMinOneSec))
+        assertNull(router.lastAddressedPeer)
+    }
+
+    @Test
+    fun activeStickyEvaluatedAtRecordingStartSurvivesLongSpeechUtterance() {
+        val router = StickyConversationRouter()
+        router.recordRoutedTarget(peer = "game-agent", source = "voxloop", label = "Game Agent", nowMs = 10_000L)
+
+        // User starts speaking at 4m45s (285s after last turn) and speaks for 65s + 3s STT (finishes at 353s).
+        val recordingStartedElapsedMs = 10_000L + 285_000L
+        val recordingStartedWallMs = WALL_BASE_MS + recordingStartedElapsedMs
+        val postSttElapsedMs = recordingStartedElapsedMs + 68_000L
+
+        // At post-STT time sticky would have expired, but at recording start it is still active.
+        assertNull(router.activeTarget(postSttElapsedMs))
+        assertEquals("game-agent", router.activeTarget(recordingStartedElapsedMs)?.peer)
+
+        val decision = router.resolve(
+            transcript = "Make the ferns sway gently in the breeze near the forest edge",
+            match = match(peer = "default-agent", displayName = "Default", explicitAddress = false),
+            latestAsk = null,
+            latestNotify = null,
+            atElapsedMs = recordingStartedElapsedMs,
+            atWallMs = recordingStartedWallMs,
+        ) as TranscriptRouteDecision.SendDispatch
+
+        assertEquals("game-agent", decision.peer)
+        assertTrue(decision.viaSticky)
+    }
+
+    @Test
+    fun stale48MinuteNotifyNeverHijacksUnaddressedSpeechWhenStickyIsNull() {
+        val router = StickyConversationRouter()
+        val atElapsedMs = 3_000_000L
+        val atWallMs = WALL_BASE_MS + 3_000_000L
+        val fortyEightMinMs = 48L * 60_000L
+
+        val staleNotify = waiting(
+            id = "n-stale",
+            mode = "notify",
+            peer = "rig-agent",
+            label = "Rig Agent",
+            createdAtMs = atWallMs - fortyEightMinMs,
+            receivedAtElapsedMs = atElapsedMs - fortyEightMinMs,
+        )
+
+        assertFalse(StickyConversationRouter.isNotifyFresh(staleNotify, atElapsedMs, atWallMs))
+        assertNull(
+            StickyConversationRouter.eligibleFreshNotifyForMatcher(
+                latestAsk = null,
+                latestNotify = staleNotify,
+                sticky = null,
+                atElapsedMs = atElapsedMs,
+                atWallMs = atWallMs,
+            ),
+        )
+
+        val decision = router.resolve(
+            transcript = "Check the shader build",
+            match = match(peer = "default-agent", displayName = "Default", cleanedBody = "Check the shader build", explicitAddress = false),
+            latestAsk = null,
+            latestNotify = staleNotify,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+        ) as TranscriptRouteDecision.SendDispatch
+
+        assertEquals("default-agent", decision.peer)
+        assertFalse(decision.viaSticky)
+    }
+
+    @Test
+    fun reconnectedSseSnapshotOldNotifyIsNotFreshAndNeverHijacks() {
+        val router = StickyConversationRouter()
+        val atElapsedMs = 50_000L
+        val atWallMs = WALL_BASE_MS + 3_000_000L
+        val fortyEightMinMs = 48L * 60_000L
+
+        // Arrived locally only 2 seconds ago via SSE reconnect snapshot, but created 48 minutes ago.
+        val reconnectedStaleNotify = waiting(
+            id = "n-reconnected-old",
+            mode = "notify",
+            peer = "rig-agent",
+            label = "Rig Agent",
+            createdAtMs = atWallMs - fortyEightMinMs,
+            receivedAtElapsedMs = atElapsedMs - 2_000L,
+        )
+
+        assertFalse(StickyConversationRouter.isNotifyFresh(reconnectedStaleNotify, atElapsedMs, atWallMs))
+
+        // With sticky == null, falls through to server default match.
+        val noStickyDecision = router.resolve(
+            transcript = "Run the lint check",
+            match = match(peer = "default-agent", displayName = "Default", cleanedBody = "Run the lint check", explicitAddress = false),
+            latestAsk = null,
+            latestNotify = reconnectedStaleNotify,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+        ) as TranscriptRouteDecision.SendDispatch
+        assertEquals("default-agent", noStickyDecision.peer)
+        assertFalse(noStickyDecision.viaSticky)
+
+        // Even with sticky set earlier than the reconnect receipt time, old createdAtMs must NOT hijack.
+        router.recordRoutedTarget(peer = "game-agent", source = "voxloop", label = "Game Agent", nowMs = atElapsedMs - 10_000L)
+        val withStickyDecision = router.resolve(
+            transcript = "Adjust the lighting slightly",
+            match = match(peer = "default-agent", displayName = "Default", explicitAddress = false),
+            latestAsk = null,
+            latestNotify = reconnectedStaleNotify,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+        ) as TranscriptRouteDecision.SendDispatch
+        assertEquals("game-agent", withStickyDecision.peer)
+        assertTrue(withStickyDecision.viaSticky)
     }
 
     @Test
     fun explicitAddressImmediatelySwitchesStickyTargetEvenWithinWindow() {
-        val router = StickyConversationRouter(ttlMs = 60_000L)
+        val router = StickyConversationRouter()
         router.recordRoutedTarget(peer = "codex-1", source = "agent-bus", label = "Codex", nowMs = 10_000L)
 
         val switched = router.resolve(
@@ -84,7 +232,8 @@ class StickyConversationRouterTest {
             match = match(peer = "nova-2", displayName = "Nova", source = "voxloop", cleanedBody = "check staging logs", explicitAddress = true),
             latestAsk = null,
             latestNotify = null,
-            nowMs = 20_000L,
+            atElapsedMs = 20_000L,
+            atWallMs = WALL_BASE_MS + 20_000L,
         ) as TranscriptRouteDecision.SendDispatch
 
         assertEquals("nova-2", switched.peer)
@@ -99,7 +248,7 @@ class StickyConversationRouterTest {
 
     @Test
     fun activeWaitingAskOverridesStickyLockUnlessUserExplicitlyNamesAnotherAgent() {
-        val router = StickyConversationRouter(ttlMs = 60_000L)
+        val router = StickyConversationRouter()
         router.recordRoutedTarget(peer = "codex-1", source = "agent-bus", label = "Codex", nowMs = 10_000L)
 
         val ask = waiting(id = "ask-1", mode = "ask", peer = "claude-3", label = "Claude")
@@ -110,7 +259,8 @@ class StickyConversationRouterTest {
             match = match(peer = "default-agent", displayName = "Default", explicitAddress = false),
             latestAsk = ask,
             latestNotify = null,
-            nowMs = 18_000L,
+            atElapsedMs = 18_000L,
+            atWallMs = WALL_BASE_MS + 18_000L,
         ) as TranscriptRouteDecision.ReplyMessage
         assertEquals("ask-1", reply.message.id)
         assertEquals("Claude", reply.label)
@@ -122,66 +272,246 @@ class StickyConversationRouterTest {
             match = match(peer = "codex-1", displayName = "Codex", cleanedBody = "pause the build first", explicitAddress = true),
             latestAsk = ask,
             latestNotify = null,
-            nowMs = 19_000L,
+            atElapsedMs = 19_000L,
+            atWallMs = WALL_BASE_MS + 19_000L,
         ) as TranscriptRouteDecision.SendDispatch
         assertEquals("codex-1", override.peer)
         assertEquals("pause the build first", override.text)
     }
 
     @Test
-    fun expiredStickyLockFallsBackToMatchDispatchDefaultTarget() {
-        val router = StickyConversationRouter(ttlMs = 60_000L)
+    fun brandNewFreshNotifyAfterStickyTakesPriorityWhileOlderOrStaleNotifyDoesNotHijack() {
+        val router = StickyConversationRouter()
         router.recordRoutedTarget(peer = "codex-1", source = "agent-bus", label = "Codex", nowMs = 10_000L)
 
-        val afterExpiry = router.resolve(
-            transcript = "What is on my schedule?",
-            match = match(peer = "default-agent", displayName = "Default", cleanedBody = "What is on my schedule?", explicitAddress = false),
-            latestAsk = null,
-            latestNotify = null,
-            nowMs = 70_000L,
-        ) as TranscriptRouteDecision.SendDispatch
-
-        assertEquals("default-agent", afterExpiry.peer)
-        assertFalse(afterExpiry.viaSticky)
-        assertTrue(router.clearIfExpired(nowMs = 70_000L))
-        assertNull(router.lastAddressedPeer)
-    }
-
-    @Test
-    fun unrelatedWaitingNotifyDoesNotHijackActiveStickyConversation() {
-        val router = StickyConversationRouter(ttlMs = 60_000L)
-        router.recordRoutedTarget(peer = "codex-1", source = "agent-bus", label = "Codex", nowMs = 10_000L)
-
-        val otherNotify = waiting(id = "n-1", mode = "notify", peer = "deploy-bot", label = "Deploy Bot")
-        val keptSticky = router.resolve(
+        // Notify from another peer that arrived BEFORE sticky was set: stays on sticky.
+        val olderOtherNotify = waiting(
+            id = "n-older",
+            mode = "notify",
+            peer = "deploy-bot",
+            label = "Deploy Bot",
+            createdAtMs = WALL_BASE_MS + 5_000L,
+            receivedAtElapsedMs = 5_000L,
+        )
+        val keptStickyOverOlder = router.resolve(
             transcript = "Add a regression test for that too",
             match = null,
             latestAsk = null,
-            latestNotify = otherNotify,
-            nowMs = 20_000L,
+            latestNotify = olderOtherNotify,
+            atElapsedMs = 20_000L,
+            atWallMs = WALL_BASE_MS + 20_000L,
         ) as TranscriptRouteDecision.SendDispatch
-        assertEquals("codex-1", keptSticky.peer)
-        assertTrue(keptSticky.viaSticky)
+        assertEquals("codex-1", keptStickyOverOlder.peer)
+        assertTrue(keptStickyOverOlder.viaSticky)
+        assertNull(
+            StickyConversationRouter.eligibleFreshNotifyForMatcher(
+                latestAsk = null,
+                latestNotify = olderOtherNotify,
+                sticky = router.activeTarget(20_000L),
+                atElapsedMs = 20_000L,
+                atWallMs = WALL_BASE_MS + 20_000L,
+            ),
+        )
 
-        val samePeerNotify = waiting(id = "n-2", mode = "notify", peer = "codex-1", label = "Codex")
-        val repliedNotify = router.resolve(
+        // Brand-new fresh notify from another peer AFTER sticky was set (within 60s): takes priority.
+        val freshNewOtherNotify = waiting(
+            id = "n-brand-new",
+            mode = "notify",
+            peer = "deploy-bot",
+            label = "Deploy Bot",
+            createdAtMs = WALL_BASE_MS + 25_000L,
+            receivedAtElapsedMs = 25_000L,
+        )
+        val repliedToFresh = router.resolve(
+            transcript = "Go ahead and roll it out",
+            match = null,
+            latestAsk = null,
+            latestNotify = freshNewOtherNotify,
+            atElapsedMs = 40_000L,
+            atWallMs = WALL_BASE_MS + 40_000L,
+        ) as TranscriptRouteDecision.ReplyMessage
+        assertEquals("n-brand-new", repliedToFresh.message.id)
+        assertEquals("Deploy Bot", repliedToFresh.label)
+        assertEquals(
+            "n-brand-new",
+            StickyConversationRouter.eligibleFreshNotifyForMatcher(
+                latestAsk = null,
+                latestNotify = freshNewOtherNotify,
+                sticky = router.activeTarget(40_000L),
+                atElapsedMs = 40_000L,
+                atWallMs = WALL_BASE_MS + 40_000L,
+            )?.id,
+        )
+
+        // Same notify 75s later (stale > 60s), while sticky (5m TTL) is still active: stays on sticky.
+        val keptStickyOverStale = router.resolve(
+            transcript = "Back to our refactor",
+            match = null,
+            latestAsk = null,
+            latestNotify = freshNewOtherNotify,
+            atElapsedMs = 100_000L,
+            atWallMs = WALL_BASE_MS + 100_000L,
+        ) as TranscriptRouteDecision.SendDispatch
+        assertEquals("codex-1", keptStickyOverStale.peer)
+        assertTrue(keptStickyOverStale.viaSticky)
+
+        // Notify belonging to the active sticky peer itself replies cleanly even if >60s old.
+        val samePeerOlderNotify = waiting(
+            id = "n-same-peer",
+            mode = "notify",
+            peer = "codex-1",
+            label = "Codex",
+            createdAtMs = WALL_BASE_MS + 12_000L,
+            receivedAtElapsedMs = 12_000L,
+        )
+        val repliedSamePeer = router.resolve(
             transcript = "Great, now push it",
             match = null,
             latestAsk = null,
-            latestNotify = samePeerNotify,
-            nowMs = 21_000L,
+            latestNotify = samePeerOlderNotify,
+            atElapsedMs = 120_000L,
+            atWallMs = WALL_BASE_MS + 120_000L,
         ) as TranscriptRouteDecision.ReplyMessage
-        assertEquals("n-2", repliedNotify.message.id)
-        assertEquals("Codex", repliedNotify.label)
+        assertEquals("n-same-peer", repliedSamePeer.message.id)
+        assertEquals("Codex", repliedSamePeer.label)
+    }
+
+    @Test
+    fun resolveDefaultTargetSessionAndBaselineTargetMatchResolvePrecedence() {
+        val mainSession = session(peer = "main-peer", nickname = "Atlas", title = "Main Workspace")
+        val gameSession = session(peer = "game-peer", nickname = "Nova", title = "WebGPU Game")
+        val rigSession = session(peer = "rig-peer", nickname = "Bolt", title = "Animation Tool")
+        val sessions = listOf(gameSession, mainSession, rigSession)
+
+        // Default target resolution by peer, exact label, and full tokens (rejecting ambiguity).
+        assertEquals(
+            "main-peer",
+            StickyConversationRouter.resolveDefaultTargetSession("main-peer", sessions)?.peer,
+        )
+        assertEquals(
+            "main-peer",
+            StickyConversationRouter.resolveDefaultTargetSession("Main Workspace", sessions)?.peer,
+        )
+        assertEquals(
+            "game-peer",
+            StickyConversationRouter.resolveDefaultTargetSession("webgpu game", sessions)?.peer,
+        )
+        assertNull(
+            StickyConversationRouter.resolveDefaultTargetSession("nonexistent workspace", sessions),
+        )
+
+        val atElapsedMs = 100_000L
+        val atWallMs = WALL_BASE_MS + 3_000_000L
+        val sticky = StickyTarget(peer = "game-peer", source = "voxloop", label = "Nova", addressedAtMs = 40_000L)
+        val ask = waiting(id = "ask-1", mode = "ask", peer = "rig-peer", label = "Bolt", createdAtMs = atWallMs - 10_000L, receivedAtElapsedMs = 90_000L)
+        val staleNotify = waiting(id = "n-stale", mode = "notify", peer = "rig-peer", label = "Bolt", createdAtMs = atWallMs - 48L * 60_000L, receivedAtElapsedMs = 98_000L)
+        val freshNewNotify = waiting(id = "n-fresh", mode = "notify", peer = "rig-peer", label = "Bolt", createdAtMs = atWallMs - 15_000L, receivedAtElapsedMs = 85_000L)
+        val freshPreStickyNotify = waiting(id = "n-pre", mode = "notify", peer = "rig-peer", label = "Bolt", createdAtMs = atWallMs - 15_000L, receivedAtElapsedMs = 35_000L)
+
+        // 1. Active ask beats sticky, notify, and default target.
+        val askTarget = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = ask,
+            latestNotify = freshNewNotify,
+            sticky = sticky,
+            defaultTargetSession = mainSession,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertEquals("rig-peer", askTarget?.peer)
+
+        // 2. Brand-new fresh notify after sticky beats sticky.
+        val freshBeatsSticky = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = freshNewNotify,
+            sticky = sticky,
+            defaultTargetSession = mainSession,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertEquals("rig-peer", freshBeatsSticky?.peer)
+
+        // 3. Active sticky beats pre-sticky notify and stale reconnected notify.
+        val stickyBeatsPreSticky = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = freshPreStickyNotify,
+            sticky = sticky,
+            defaultTargetSession = mainSession,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertEquals("game-peer", stickyBeatsPreSticky?.peer)
+
+        val stickyBeatsStale = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = staleNotify,
+            sticky = sticky,
+            defaultTargetSession = mainSession,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertEquals("game-peer", stickyBeatsStale?.peer)
+
+        // 4. Without sticky: fresh notify wins; stale notify falls through to defaultTargetSession!
+        val freshWithoutSticky = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = freshNewNotify,
+            sticky = null,
+            defaultTargetSession = mainSession,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertEquals("rig-peer", freshWithoutSticky?.peer)
+
+        val staleFallsToDefault = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = staleNotify,
+            sticky = null,
+            defaultTargetSession = mainSession,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertNotNull(staleFallsToDefault)
+        assertEquals("main-peer", staleFallsToDefault?.peer)
+        assertEquals("Atlas", staleFallsToDefault?.label)
+
+        // 5. No default target + multiple sessions => null (never arbitrary first session).
+        val ambiguousNoDefault = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = staleNotify,
+            sticky = null,
+            defaultTargetSession = null,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = sessions,
+        )
+        assertNull(ambiguousNoDefault)
+
+        // 6. Sole listening session wins when no default target is configured.
+        val soleTarget = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = null,
+            latestNotify = null,
+            sticky = null,
+            defaultTargetSession = null,
+            atElapsedMs = atElapsedMs,
+            atWallMs = atWallMs,
+            sessions = listOf(gameSession),
+        )
+        assertEquals("game-peer", soleTarget?.peer)
     }
 
     @Test
     fun excludesMessagesCreatedAtOrAfterRecordingStartedFromAutoReply() {
         val recordingStartedElapsedMs = 50_000L
-        val olderNotify = waiting(id = "n-old", mode = "notify", peer = "codex-1", createdAtMs = 40_000L)
-        val newNotifyDuringRecording = waiting(id = "n-new", mode = "notify", peer = "nova-2", createdAtMs = 50_500L)
-        val exactBoundaryAsk = waiting(id = "a-eq", mode = "ask", peer = "claude-3", createdAtMs = 50_000L)
-        val newAskDuringRecording = waiting(id = "a-new", mode = "ask", peer = "claude-3", createdAtMs = 51_200L)
+        val olderNotify = waiting(id = "n-old", mode = "notify", peer = "codex-1", createdAtMs = WALL_BASE_MS + 40_000L, receivedAtElapsedMs = 40_000L)
+        val newNotifyDuringRecording = waiting(id = "n-new", mode = "notify", peer = "nova-2", createdAtMs = WALL_BASE_MS + 50_500L, receivedAtElapsedMs = 50_500L)
+        val exactBoundaryAsk = waiting(id = "a-eq", mode = "ask", peer = "claude-3", createdAtMs = WALL_BASE_MS + 50_000L, receivedAtElapsedMs = 50_000L)
+        val newAskDuringRecording = waiting(id = "a-new", mode = "ask", peer = "claude-3", createdAtMs = WALL_BASE_MS + 51_200L, receivedAtElapsedMs = 51_200L)
 
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = listOf(olderNotify, newNotifyDuringRecording, exactBoundaryAsk, newAskDuringRecording),
@@ -192,7 +522,7 @@ class StickyConversationRouterTest {
 
         // When only a brand-new message arrived during recording, routing keeps sticky target
         // instead of replying to (and cancelling TTS for) the unheard message.
-        val router = StickyConversationRouter(ttlMs = 60_000L)
+        val router = StickyConversationRouter()
         router.recordRoutedTarget(peer = "codex-1", source = "agent-bus", label = "Codex", nowMs = 10_000L)
         val (filteredAsk, filteredNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = listOf(newNotifyDuringRecording, newAskDuringRecording),
@@ -206,7 +536,8 @@ class StickyConversationRouterTest {
             match = null,
             latestAsk = filteredAsk,
             latestNotify = filteredNotify,
-            nowMs = 20_000L,
+            atElapsedMs = 20_000L,
+            atWallMs = WALL_BASE_MS + 20_000L,
         ) as TranscriptRouteDecision.SendDispatch
         assertEquals("codex-1", decision.peer)
         assertTrue(decision.viaSticky)

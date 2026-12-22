@@ -135,6 +135,7 @@ class VoxLoopForegroundService : Service() {
     private val alertNotificationId = AtomicInteger(2000)
 
     @Volatile private var cachedSessions: List<CachedSessionInfo> = emptyList()
+    @Volatile private var cachedDefaultTarget: String? = null
     @Volatile private var lastSessionsFetchElapsedMs: Long = 0L
     private val sessionsFetchInFlight = AtomicBoolean(false)
 
@@ -450,6 +451,7 @@ class VoxLoopForegroundService : Service() {
                     notifyAutoAckTracker.clear()
                 }
                 lastConfiguredServerUrl = currentServerUrl
+                cachedDefaultTarget = null
                 clearStickyTarget()
                 ttsPlayer.setPlaybackRate(prefs.playbackRate)
             }
@@ -2014,19 +2016,7 @@ class VoxLoopForegroundService : Service() {
             "queue_snapshot" -> handleQueueSnapshot(json)
             "message_created" -> handleMessageCreated(json)
             "message_audio_ready" -> handleMessageAudioReady(json)
-            "message_replied" -> {
-                val msgObj = json.optJSONObject("message")
-                val msgId = if (msgObj != null) optNonNullString(msgObj, "id") else ""
-                if (msgId.isNotEmpty()) {
-                    waitingMessages.remove(msgId)
-                    notifyAutoAckTracker.forget(msgId)
-                    removePendingPopover(msgId)
-                    ttsPlayer.cancelMessage(msgId)
-                    mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
-                }
-                val unread = json.optInt("unread_count", waitingMessages.size)
-                VoxLoopStateBus.update { it.copy(unreadCount = unread) }
-            }
+            "message_replied" -> handleMessageReplied(json)
             "message_dismissed" -> {
                 val msgId = optNonNullString(json, "id")
                 if (msgId.isNotEmpty()) {
@@ -2065,21 +2055,58 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
+    private fun handleMessageReplied(json: JSONObject) {
+        val msgObj = json.optJSONObject("message")
+        val msgId = if (msgObj != null) optNonNullString(msgObj, "id") else ""
+        val tracked = if (msgId.isNotEmpty()) waitingMessages.remove(msgId) else null
+        if (msgId.isNotEmpty()) {
+            notifyAutoAckTracker.forget(msgId)
+            removePendingPopover(msgId)
+            ttsPlayer.cancelMessage(msgId)
+            mainHandler.post { floatingBubble?.dismissReplyPopover(msgId) }
+        }
+        val peer = tracked?.agentPeer?.takeIf { it.isNotBlank() }
+            ?: msgObj?.let { optNonNullString(it, "agent_peer") }.orEmpty()
+        if (peer.isNotEmpty()) {
+            val nowMs = SystemClock.elapsedRealtime()
+            val session = cachedSessions.firstOrNull { it.peer == peer }
+            val source = msgObj?.let { optNonNullString(it, "source").ifEmpty { null } }
+                ?: session?.source
+            val sessionLabel = session?.let(::resolveSessionDisplayLabel)
+            val label = msgObj?.let {
+                optNonNullString(it, "sender_nickname")
+                    .ifEmpty { optNonNullString(it, "session_title") }
+            }?.takeIf { it.isNotEmpty() }
+                ?: tracked?.displayLabel?.takeIf { it.isNotBlank() }
+                ?: sessionLabel
+                ?: peer
+            updateStickyTarget(
+                peer = peer,
+                source = source,
+                label = label,
+                nowMs = nowMs,
+            )
+        }
+        val unread = json.optInt("unread_count", waitingMessages.size)
+        VoxLoopStateBus.update { it.copy(unreadCount = unread) }
+    }
+
     private fun handleDispatchSent(json: JSONObject) {
         val dispatch = json.optJSONObject("dispatch") ?: return
-        val fromDevice = optNonNullString(dispatch, "from_device")
-        if (fromDevice.isEmpty() || fromDevice != prefs.deviceId) return
         val peer = optNonNullString(dispatch, "peer")
         if (peer.isEmpty()) return
         val nowMs = SystemClock.elapsedRealtime()
-        val source = optNonNullString(dispatch, "source").ifEmpty { null }
+        val session = cachedSessions.firstOrNull { it.peer == peer }
+        val source = optNonNullString(dispatch, "source").ifEmpty { null } ?: session?.source
         val existingLabel = stickyRouter.activeTarget(nowMs)
             ?.takeIf { it.peer == peer }
             ?.label
-        val label = optNonNullString(dispatch, "title")
-            .ifEmpty { existingLabel.orEmpty() }
-            .ifEmpty { optNonNullString(dispatch, "project") }
-            .ifEmpty { peer }
+        val sessionLabel = session?.let(::resolveSessionDisplayLabel)
+        val label = sessionLabel
+            ?: optNonNullString(dispatch, "title")
+                .ifEmpty { existingLabel.orEmpty() }
+                .ifEmpty { optNonNullString(dispatch, "project") }
+                .ifEmpty { peer }
         updateStickyTarget(
             peer = peer,
             source = source,
@@ -2087,6 +2114,12 @@ class VoxLoopForegroundService : Service() {
             nowMs = nowMs,
         )
         refreshCachedSessionsAsync(force = false)
+    }
+
+    private fun resolveSessionDisplayLabel(session: CachedSessionInfo): String? {
+        return session.nickname?.trim()?.takeIf { it.isNotEmpty() }
+            ?: session.title?.trim()?.takeIf { it.isNotEmpty() }
+            ?: session.project?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     private fun handleQueueSnapshot(json: JSONObject) {
@@ -2923,7 +2956,10 @@ class VoxLoopForegroundService : Service() {
         speakerScore: Double? = null,
         manualOverride: QuickPickSession? = null,
     ): String? {
-        val nowMs = SystemClock.elapsedRealtime()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val evalElapsedMs = if (recordingStartedElapsedMs > 0L) recordingStartedElapsedMs else nowElapsed
+        val evalWallMs = nowWall - (nowElapsed - evalElapsedMs).coerceAtLeast(0L)
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = waitingMessages.values,
             recordingStartedElapsedMs = recordingStartedElapsedMs,
@@ -2957,7 +2993,7 @@ class VoxLoopForegroundService : Service() {
                     peer = targetAsk.agentPeer,
                     source = manualOverride.source,
                     label = manualOverride.label,
-                    nowMs = nowMs,
+                    nowMs = SystemClock.elapsedRealtime(),
                 )
                 return "Replied to ${manualOverride.label}$attachmentSuffix"
             }
@@ -2980,27 +3016,24 @@ class VoxLoopForegroundService : Service() {
                 peer = manualOverride.peer,
                 source = resolvedSource,
                 label = manualOverride.label,
-                nowMs = nowMs,
+                nowMs = SystemClock.elapsedRealtime(),
             )
             return "Sent to ${manualOverride.label}$attachmentSuffix"
         }
 
-        val activeSticky = stickyRouter.activeTarget(nowMs)
-
-        val notifyForMatcher = if (
-            latestAsk == null &&
-            latestNotify != null &&
-            (activeSticky == null || latestNotify.agentPeer == activeSticky.peer)
-        ) {
-            latestNotify
-        } else {
-            null
-        }
+        val activeSticky = stickyRouter.activeTarget(evalElapsedMs)
+        val notifyForMatcher = StickyConversationRouter.eligibleFreshNotifyForMatcher(
+            latestAsk = latestAsk,
+            latestNotify = latestNotify,
+            sticky = activeSticky,
+            atElapsedMs = evalElapsedMs,
+            atWallMs = evalWallMs,
+        )
         val notifyAgeSecs = notifyForMatcher?.let {
-            ((nowMs - it.receivedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+            StickyConversationRouter.effectiveNotifyAgeSecs(it, evalElapsedMs, evalWallMs)
         }
 
-        val hasLocalFallback = latestAsk != null || latestNotify != null || activeSticky != null
+        val hasLocalFallback = latestAsk != null || activeSticky != null || notifyForMatcher != null
         val match = if (hasLocalFallback) {
             runCatching {
                 apiClient.matchDispatch(
@@ -3036,7 +3069,16 @@ class VoxLoopForegroundService : Service() {
             return null
         }
 
-        return when (val decision = stickyRouter.resolve(transcript, match, latestAsk, latestNotify, nowMs)) {
+        return when (
+            val decision = stickyRouter.resolve(
+                transcript = transcript,
+                match = match,
+                latestAsk = latestAsk,
+                latestNotify = latestNotify,
+                atElapsedMs = evalElapsedMs,
+                atWallMs = evalWallMs,
+            )
+        ) {
             is TranscriptRouteDecision.ReplyMessage -> {
                 val outgoingText = SharedContentResolver.prependSharedTextPrefix(sharedTextPrefix, decision.text)
                 apiClient.replyToMessage(
@@ -3056,7 +3098,7 @@ class VoxLoopForegroundService : Service() {
                     peer = decision.message.agentPeer,
                     source = decision.source,
                     label = decision.label,
-                    nowMs = nowMs,
+                    nowMs = SystemClock.elapsedRealtime(),
                 )
                 "Replied to ${decision.label}$attachmentSuffix"
             }
@@ -3080,7 +3122,7 @@ class VoxLoopForegroundService : Service() {
                     peer = decision.peer,
                     source = resolvedSource,
                     label = decision.label,
-                    nowMs = nowMs,
+                    nowMs = SystemClock.elapsedRealtime(),
                 )
                 "Sent to ${decision.label}$attachmentSuffix"
             }
@@ -3101,12 +3143,21 @@ class VoxLoopForegroundService : Service() {
         stickyExpiryJob?.cancel()
         stickyExpiryJob = scope.launch {
             while (isActive) {
-                val active = stickyRouter.activeTarget(SystemClock.elapsedRealtime()) ?: break
-                val remainingMs = (STICKY_TARGET_TTL_MS - (SystemClock.elapsedRealtime() - active.addressedAtMs))
-                    .coerceAtLeast(10L)
-                delay(remainingMs)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val active = stickyRouter.activeTarget(nowElapsed)
+                if (active != null) {
+                    val remainingMs = (STICKY_TARGET_TTL_MS - (nowElapsed - active.addressedAtMs))
+                        .coerceAtLeast(10L)
+                    delay(remainingMs)
+                    continue
+                }
+                if (isRecordingOrRoutingActive()) {
+                    delay(1_000L)
+                    continue
+                }
+                break
             }
-            if (stickyRouter.clearIfExpired(SystemClock.elapsedRealtime())) {
+            if (!isRecordingOrRoutingActive() && stickyRouter.clearIfExpired(SystemClock.elapsedRealtime())) {
                 VoxLoopStateBus.update { it.copy(stickyTargetLabel = null) }
                 maybeUpdateNotification()
             }
@@ -3133,20 +3184,56 @@ class VoxLoopForegroundService : Service() {
         scope.launch {
             try {
                 val fetched = runCatching { apiClient.listSessions(serverUrl, token) }.getOrNull()
+                val config = runCatching { apiClient.fetchDispatchConfig(serverUrl, token) }.getOrNull()
+                if (config != null) {
+                    cachedDefaultTarget = config.defaultTarget
+                }
                 if (fetched != null) {
                     cachedSessions = fetched
                     lastSessionsFetchElapsedMs = SystemClock.elapsedRealtime()
+                }
+                if (fetched != null || config != null) {
+                    val sessionsSnapshot = cachedSessions
                     val st = VoxLoopStateBus.state.value
                     val isLive = st.manualRecording ||
                         (st.alwaysListening && st.vadPhase == VadPhase.SPEAKING) ||
                         st.transcribing
                     if (isLive && VoxLoopPrefs.isLiveTargetPreviewEnabled(this@VoxLoopForegroundService)) {
+                        val baselineTarget = if (st.liveTargetPeer == null) {
+                            val currentElapsed = SystemClock.elapsedRealtime()
+                            val currentWall = System.currentTimeMillis()
+                            val startElapsed = activeRecordingStartedElapsedMs
+                            val evalElapsed = if (startElapsed > 0L) startElapsed else currentElapsed
+                            val evalWall = currentWall - (currentElapsed - evalElapsed).coerceAtLeast(0L)
+                            val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
+                                waitingMessages = waitingMessages.values,
+                                recordingStartedElapsedMs = startElapsed,
+                            )
+                            val defaultTargetSession = StickyConversationRouter.resolveDefaultTargetSession(
+                                defaultTarget = cachedDefaultTarget,
+                                sessions = sessionsSnapshot,
+                            )
+                            StickyConversationRouter.resolveBaselineTarget(
+                                latestAsk = latestAsk,
+                                latestNotify = latestNotify,
+                                sticky = stickyRouter.activeTarget(evalElapsed),
+                                defaultTargetSession = defaultTargetSession,
+                                atElapsedMs = evalElapsed,
+                                atWallMs = evalWall,
+                                sessions = sessionsSnapshot,
+                            )
+                        } else {
+                            null
+                        }
+                        val effectiveActivePeer = st.liveTargetPeer ?: baselineTarget?.peer
+                        val effectiveActiveLabel = st.liveTargetLabel ?: baselineTarget?.label
+                        val effectiveActiveSource = liveTargetOverride?.source ?: baselineTarget?.source
                         val updatedQuickPicks = computeQuickPickSessions(
-                            sessions = fetched,
-                            activePeer = st.liveTargetPeer,
+                            sessions = sessionsSnapshot,
+                            activePeer = effectiveActivePeer,
                             limit = QUICK_PICK_LIMIT,
-                            activeLabel = st.liveTargetLabel,
-                            activeSource = liveTargetOverride?.source,
+                            activeLabel = effectiveActiveLabel,
+                            activeSource = effectiveActiveSource,
                         )
                         VoxLoopStateBus.update { cur ->
                             val stillLive = cur.manualRecording ||
@@ -3155,8 +3242,8 @@ class VoxLoopForegroundService : Service() {
                             if (!stillLive) {
                                 cur
                             } else {
-                                val resolvedPeer = cur.liveTargetPeer ?: updatedQuickPicks.firstOrNull()?.peer
-                                val resolvedLabel = cur.liveTargetLabel ?: updatedQuickPicks.firstOrNull()?.label
+                                val resolvedPeer = cur.liveTargetPeer ?: baselineTarget?.peer
+                                val resolvedLabel = cur.liveTargetLabel ?: baselineTarget?.label
                                 cur.copy(
                                     liveTargetPeer = resolvedPeer,
                                     liveTargetLabel = resolvedLabel,
@@ -3185,60 +3272,46 @@ class VoxLoopForegroundService : Service() {
         }
         refreshCachedSessionsAsync(force = false)
 
-        val nowMs = SystemClock.elapsedRealtime()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val nowWall = System.currentTimeMillis()
+        val evalElapsedMs = if (recordingStartedElapsedMs > 0L) recordingStartedElapsedMs else nowElapsed
+        val evalWallMs = nowWall - (nowElapsed - evalElapsedMs).coerceAtLeast(0L)
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = waitingMessages.values,
             recordingStartedElapsedMs = recordingStartedElapsedMs,
         )
-        val activeSticky = stickyRouter.activeTarget(nowMs)
+        val activeSticky = stickyRouter.activeTarget(evalElapsedMs)
         val sessions = cachedSessions
-
-        val baselinePeer: String?
-        val baselineLabel: String?
-        val baselineSource: String?
-        when {
-            latestAsk != null && latestAsk.agentPeer.isNotBlank() -> {
-                baselinePeer = latestAsk.agentPeer
-                baselineLabel = formatQuickPickLabel(
-                    latestAsk.displayLabel.ifBlank { latestAsk.agentPeer },
-                )
-                baselineSource = sessions.firstOrNull { it.peer == latestAsk.agentPeer }?.source
-            }
-            activeSticky != null && activeSticky.peer.isNotBlank() -> {
-                baselinePeer = activeSticky.peer
-                baselineLabel = formatQuickPickLabel(activeSticky.label)
-                baselineSource = activeSticky.source
-                    ?: sessions.firstOrNull { it.peer == activeSticky.peer }?.source
-            }
-            latestNotify != null && latestNotify.agentPeer.isNotBlank() -> {
-                baselinePeer = latestNotify.agentPeer
-                baselineLabel = formatQuickPickLabel(
-                    latestNotify.displayLabel.ifBlank { latestNotify.agentPeer },
-                )
-                baselineSource = sessions.firstOrNull { it.peer == latestNotify.agentPeer }?.source
-            }
-            else -> {
-                val defaultSession = sessions.firstOrNull { it.listening } ?: sessions.firstOrNull()
-                baselinePeer = defaultSession?.peer
-                baselineLabel = defaultSession?.let(::resolveQuickPickLabel)
-                baselineSource = defaultSession?.source
-            }
-        }
+        val defaultTargetSession = StickyConversationRouter.resolveDefaultTargetSession(
+            defaultTarget = cachedDefaultTarget,
+            sessions = sessions,
+        )
+        val baselineTarget = StickyConversationRouter.resolveBaselineTarget(
+            latestAsk = latestAsk,
+            latestNotify = latestNotify,
+            sticky = activeSticky,
+            defaultTargetSession = defaultTargetSession,
+            atElapsedMs = evalElapsedMs,
+            atWallMs = evalWallMs,
+            sessions = sessions,
+        )
 
         val quickPicks = computeQuickPickSessions(
             sessions = sessions,
-            activePeer = baselinePeer,
+            activePeer = baselineTarget?.peer,
             limit = QUICK_PICK_LIMIT,
-            activeLabel = baselineLabel,
-            activeSource = baselineSource,
+            activeLabel = baselineTarget?.label,
+            activeSource = baselineTarget?.source,
         )
-        val effectiveTarget = quickPicks.firstOrNull { it.peer == baselinePeer } ?: quickPicks.firstOrNull()
+        val effectiveTarget = baselineTarget?.let { target ->
+            quickPicks.firstOrNull { it.peer == target.peer } ?: target
+        }
 
         if (liveTargetUtteranceGen.get() != gen) return
         VoxLoopStateBus.update { st ->
             st.copy(
-                liveTargetPeer = effectiveTarget?.peer ?: baselinePeer,
-                liveTargetLabel = effectiveTarget?.label ?: baselineLabel,
+                liveTargetPeer = effectiveTarget?.peer,
+                liveTargetLabel = effectiveTarget?.label,
                 liveTargetLocked = false,
                 quickPickSessions = quickPicks,
             )

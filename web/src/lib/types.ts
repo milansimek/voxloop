@@ -22,7 +22,8 @@ export const DEFAULT_VOICE_PROVIDER_PREFERENCE: VoiceProviderPreference = 'all';
 export const HANDS_FREE_SILENCE_OPTIONS = [2000, 2500, 3000, 4000, 5000] as const;
 export type HandsFreeSilenceMs = (typeof HANDS_FREE_SILENCE_OPTIONS)[number];
 export const DEFAULT_HANDS_FREE_SILENCE_MS: HandsFreeSilenceMs = 3000;
-export const STICKY_TARGET_TTL_MS = 60_000;
+export const STICKY_TARGET_TTL_MS = 300_000;
+export const FRESH_NOTIFY_WINDOW_MS = 60_000;
 export const HANDS_FREE_SENSITIVITY_OPTIONS = ['low', 'medium', 'high'] as const;
 export type HandsFreeSensitivity = (typeof HANDS_FREE_SENSITIVITY_OPTIONS)[number];
 export const DEFAULT_HANDS_FREE_SENSITIVITY: HandsFreeSensitivity = 'medium';
@@ -234,19 +235,37 @@ export interface VoiceCaptureSnapshot {
 }
 
 /**
- * A 60s sticky conversation lock may only override an OLDER stale `notify` card
- * (`created_at <= sticky.setAt`). A brand-new `notify` card that arrived AFTER
- * the sticky lock was set just spoke to the user and MUST win over the older lock.
+ * Returns true iff `msg` is a `notify` message whose `created_at` timestamp is within
+ * `FRESH_NOTIFY_WINDOW_MS` (60s) of `nowMs`. Stale notifications (>60s) should not
+ * automatically hijack unaddressed Hands-Free follow-up speech.
+ */
+export function isNotifyFreshForAutoReply(
+  msg: { mode?: string; created_at?: string } | null | undefined,
+  nowMs: number,
+): boolean {
+  if (!msg || msg.mode !== 'notify' || !msg.created_at) return false;
+  const createdMs = Date.parse(msg.created_at);
+  if (Number.isNaN(createdMs)) return false;
+  return nowMs - createdMs <= FRESH_NOTIFY_WINDOW_MS;
+}
+
+/**
+ * A 5m sticky conversation lock overrides a `notify` card from another peer unless
+ * that `notify` is BOTH strictly newer than `sticky.setAt` AND fresh (<=60s old).
+ * Same-peer `notify` cards are never overridden so replying marks them cleanly.
  */
 export function shouldStickyOverrideNotify(
   sticky: StickyTarget | null | undefined,
   notify: { mode: MessageMode; agent_peer: string; created_at: string } | null | undefined,
+  nowMs: number,
 ): boolean {
   if (!sticky || !notify || notify.mode !== 'notify') return false;
   if (sticky.peer === notify.agent_peer) return false;
   const notifyCreatedMs = Date.parse(notify.created_at);
-  if (Number.isNaN(notifyCreatedMs)) return false;
-  return notifyCreatedMs <= sticky.setAt;
+  if (Number.isNaN(notifyCreatedMs)) return true;
+  const isNewerAndFresh =
+    notifyCreatedMs > sticky.setAt && nowMs - notifyCreatedMs <= FRESH_NOTIFY_WINDOW_MS;
+  return !isNewerAndFresh;
 }
 
 export interface MessageLink {

@@ -27,6 +27,10 @@ data class DispatchMatchResult(
     val explicitAddress: Boolean,
 )
 
+data class DispatchConfigInfo(
+    val defaultTarget: String?,
+)
+
 data class UploadedAttachment(
     val id: String,
     val url: String,
@@ -326,6 +330,21 @@ class VoxLoopApiClient internal constructor(
         }
     }
 
+    fun fetchDispatchConfig(
+        serverUrl: String,
+        token: String,
+    ): DispatchConfigInfo? {
+        val req = requestBuilder("${serverUrl.trimEnd('/')}$API_PREFIX/dispatch/config", token)
+            .get()
+            .build()
+        apiClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) return null
+            return parseDispatchConfigResponse(raw)
+        }
+    }
+
     fun findSessionSource(
         serverUrl: String,
         token: String,
@@ -530,6 +549,12 @@ class VoxLoopApiClient internal constructor(
                 )
             }
             return result
+        }
+
+        internal fun parseDispatchConfigResponse(raw: String): DispatchConfigInfo {
+            val json = JSONObject(raw)
+            val defaultTarget = optNonNullString(json, "default_target").ifEmpty { null }
+            return DispatchConfigInfo(defaultTarget = defaultTarget)
         }
 
         private fun optNonNullString(obj: JSONObject, key: String): String {

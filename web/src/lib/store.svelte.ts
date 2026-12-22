@@ -100,6 +100,7 @@ import {
   VOICE_PROVIDER_PREFERENCES,
   VOICE_SPEED_STEPS,
   isImageAttachment,
+  isNotifyFreshForAutoReply,
   shouldStickyOverrideNotify,
   type AppSettings,
   type AttachmentRef,
@@ -515,10 +516,10 @@ function stripVoicePrefix(id: string): string {
   return id.replace(/^[a-z]{2}_/, '');
 }
 
-function computeMessageAgeSecs(createdAt: string): number | null {
+function computeMessageAgeSecs(createdAt: string, nowMs = Date.now()): number | null {
   const ts = Date.parse(createdAt);
   if (Number.isNaN(ts)) return null;
-  return Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  return Math.max(0, Math.floor((nowMs - ts) / 1000));
 }
 
 export function compareCreatedDesc(aIso: string, bIso: string): number {
@@ -2596,10 +2597,14 @@ export class VoxLoopStore {
   private resolveBaselineLiveTarget(
     snapshot: VoiceCaptureSnapshot,
   ): { peer: string; label: string } | null {
+    const captureNow = snapshot.capturedAt;
     const lockedReply = snapshot.replyMessage;
     const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
     const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
     const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
+    const isFreshNotify = Boolean(
+      isWaitingNotify && lockedReply && isNotifyFreshForAutoReply(lockedReply, captureNow),
+    );
 
     if (!isReplyMode && snapshot.pinnedDispatchTarget) {
       return {
@@ -2621,7 +2626,7 @@ export class VoxLoopStore {
         lockedReply &&
         sticky &&
         lockedReply.agent_peer !== sticky.peer &&
-        !shouldStickyOverrideNotify(sticky, lockedReply),
+        !shouldStickyOverrideNotify(sticky, lockedReply, captureNow),
     );
     if (sticky && !newerNotifyBeatsSticky) {
       return {
@@ -2630,10 +2635,17 @@ export class VoxLoopStore {
       };
     }
 
-    if (isWaitingNotify && lockedReply) {
+    if (isFreshNotify && lockedReply) {
       return {
         peer: lockedReply.agent_peer,
         label: lockedReply.label,
+      };
+    }
+
+    if (snapshot.pinnedDispatchTarget) {
+      return {
+        peer: snapshot.pinnedDispatchTarget.peer,
+        label: this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget),
       };
     }
 
@@ -2975,10 +2987,19 @@ export class VoxLoopStore {
     const isCancelled = () => this.disposed || gen !== this.handsFreeCancelGen || signal.aborted;
     if (isCancelled()) return null;
 
+    const captureNow = snapshot.capturedAt;
     const lockedReply = snapshot.replyMessage;
     const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
     const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
     const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
+    const isFreshNotify = Boolean(
+      isWaitingNotify && lockedReply && isNotifyFreshForAutoReply(lockedReply, captureNow),
+    );
+    const sticky = snapshot.stickyTarget;
+    const stickyOverridesNotify = Boolean(
+      isWaitingNotify && lockedReply && shouldStickyOverrideNotify(sticky, lockedReply, captureNow),
+    );
+    const passActiveNotifyToMatcher = isFreshNotify && !stickyOverridesNotify;
     const hasPendingAttachments = this.pendingAttachments.length > 0;
 
     const overrideSession =
@@ -3056,10 +3077,10 @@ export class VoxLoopStore {
     let match: DispatchMatchResponse | null = null;
     try {
       const matchOpts =
-        isWaitingNotify && lockedReply
+        passActiveNotifyToMatcher && lockedReply
           ? {
               activeNotifyPeer: lockedReply.agent_peer,
-              activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at),
+              activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at, captureNow),
               signal,
             }
           : { signal };
@@ -3067,8 +3088,8 @@ export class VoxLoopStore {
       if (isCancelled()) return null;
     } catch (err) {
       if (isCancelled()) return null;
-      // Matcher error should never block replying to a locked card or locked sticky target
-      if (!isReplyMode && !snapshot.stickyTarget) {
+      // Matcher error should never block replying to a locked card or locked sticky/pinned target
+      if (!isWaitingAsk && !isFreshNotify && !sticky && !snapshot.pinnedDispatchTarget) {
         const msg = err instanceof Error ? err.message : 'Could not route spoken message.';
         this.setHandsFreeNotice(msg, 'error', 3500);
         return null;
@@ -3128,15 +3149,14 @@ export class VoxLoopStore {
       return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
     }
 
-    // 2b. Unaddressed follow-up while 60s sticky conversation lock was active at speech onset.
-    // A brand-new `notify` card created AFTER sticky.setAt wins over the older sticky lock.
-    const sticky = snapshot.stickyTarget;
+    // 2b. Unaddressed follow-up while 5m sticky conversation lock was active at speech onset.
+    // A fresh `notify` card (<=60s) created AFTER sticky.setAt wins over the older sticky lock.
     const newerNotifyBeatsSticky = Boolean(
       isWaitingNotify &&
         lockedReply &&
         sticky &&
         lockedReply.agent_peer !== sticky.peer &&
-        !shouldStickyOverrideNotify(sticky, lockedReply),
+        !stickyOverridesNotify,
     );
     if (sticky && !newerNotifyBeatsSticky) {
       if (isCancelled()) return null;
@@ -3167,9 +3187,9 @@ export class VoxLoopStore {
       return ok ? { text: trimmed, targetLabel } : null;
     }
 
-    // 2c. Fall back to locked notify card (replied directly if still waiting, or dispatched
-    // to locked agent_peer if auto-dismissed remotely mid-speech)
-    if (isWaitingNotify && lockedReply) {
+    // 2c. Fall back to locked notify card only when fresh (<=60s) — stale notifies fall through
+    // to pinned target or server /dispatch/match (configured defaultDispatchTarget).
+    if (isFreshNotify && lockedReply) {
       if (isCancelled()) return null;
       if (!this.canCommitLockedReply(lockedReply)) {
         this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
@@ -3181,6 +3201,18 @@ export class VoxLoopStore {
       });
       if (isCancelled()) return null;
       return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
+    }
+
+    // 2d. Pinned target (e.g. open Chat thread with a stale waiting notify from that peer)
+    if (snapshot.pinnedDispatchTarget) {
+      if (isCancelled()) return null;
+      const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
+      const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
+        silentToast: true,
+        fromVoiceCommit: true,
+      });
+      if (isCancelled()) return null;
+      return ok ? { text: trimmed, targetLabel } : null;
     }
 
     if (match?.matched) {
@@ -4270,6 +4302,13 @@ export class VoxLoopStore {
         this.setUnreadCount(event.unread_count);
         this.messageRemovedListener?.(event.message.id);
         this.advanceSelectionAfterResolve(event.message.id);
+        if (event.message.agent_peer) {
+          this.setStickyTarget(
+            event.message.agent_peer,
+            this.resolveSessionSourceForPeer(event.message.agent_peer),
+            this.formatMessageTargetLabel(event.message),
+          );
+        }
         break;
       }
 
@@ -4284,6 +4323,19 @@ export class VoxLoopStore {
       case 'dispatch_sent': {
         this.upsertDispatch(event.dispatch);
         this.pruneConsumedPendingAttachments(event.dispatch.attachments);
+        if (event.dispatch.peer) {
+          const dispatchLabel =
+            this.getSessionNickname(event.dispatch.peer) ||
+            event.dispatch.title?.trim() ||
+            (event.dispatch.project?.trim() && event.dispatch.project.trim() !== event.dispatch.peer
+              ? event.dispatch.project.trim()
+              : null);
+          this.setStickyTarget(
+            event.dispatch.peer,
+            event.dispatch.source ?? this.resolveSessionSourceForPeer(event.dispatch.peer),
+            dispatchLabel,
+          );
+        }
         if (event.dispatch.from_device === this.deviceId) {
           this.maybeFollowOutgoingChat(event.dispatch.peer, false);
         }

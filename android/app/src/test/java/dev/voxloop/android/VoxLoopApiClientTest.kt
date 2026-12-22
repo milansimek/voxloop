@@ -221,4 +221,22 @@ class VoxLoopApiClientTest {
         assertNotSame(callerThread, cancelThreadRef.get())
         assertTrue(cancelThreadRef.get()!!.isDaemon)
     }
+
+    @Test
+    fun parseDispatchConfigResponseExtractsDefaultTarget() {
+        val configured = VoxLoopApiClient.parseDispatchConfigResponse(
+            """{"default_target":"Main Workspace","friendly_names_enabled":true}""",
+        )
+        assertEquals("Main Workspace", configured.defaultTarget)
+
+        val nullTarget = VoxLoopApiClient.parseDispatchConfigResponse(
+            """{"default_target":null,"friendly_names_enabled":true}""",
+        )
+        assertNull(nullTarget.defaultTarget)
+
+        val blankTarget = VoxLoopApiClient.parseDispatchConfigResponse(
+            """{"default_target":"   "}""",
+        )
+        assertNull(blankTarget.defaultTarget)
+    }
 }

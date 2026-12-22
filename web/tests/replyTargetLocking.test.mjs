@@ -127,6 +127,9 @@ let viteServer;
 let VoxLoopStore;
 let PttController;
 let ContinuousVadEngine;
+let STICKY_TARGET_TTL_MS;
+let FRESH_NOTIFY_WINDOW_MS;
+let isNotifyFreshForAutoReply;
 let shouldStickyOverrideNotify;
 
 let fetchLog = [];
@@ -337,6 +340,9 @@ before(async () => {
   const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
   const pttMod = await viteServer.ssrLoadModule('/src/lib/ptt.svelte.ts');
   const vadMod = await viteServer.ssrLoadModule('/src/lib/vad.svelte.ts');
+  STICKY_TARGET_TTL_MS = typesMod.STICKY_TARGET_TTL_MS;
+  FRESH_NOTIFY_WINDOW_MS = typesMod.FRESH_NOTIFY_WINDOW_MS;
+  isNotifyFreshForAutoReply = typesMod.isNotifyFreshForAutoReply;
   shouldStickyOverrideNotify = typesMod.shouldStickyOverrideNotify;
   VoxLoopStore = storeMod.VoxLoopStore;
   PttController = pttMod.PttController;
@@ -437,24 +443,19 @@ describe('Recording-start reply target locking', () => {
     const agySession = makeSession('agy-scratch-8d03', { title: 'Agy Scratch' });
     store.sessions = [claudeSession, agySession];
 
-    // 22:26:05Z: earlier dispatch to agy-scratch-8d03 set 60s sticky lock
-    const stickySetAt = Date.parse('2026-12-18T22:26:05.011Z');
+    // Earlier dispatch to agy-scratch-8d03 set sticky lock 21s ago
+    const now = Date.now();
+    const stickySetAt = now - 21_000;
     store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', stickySetAt);
-    // Keep sticky unexpired for test wall clock while preserving setAt < notify.created_at
-    store.stickyTarget = {
-      ...store.stickyTarget,
-      setAt: stickySetAt,
-      expiresAt: Date.now() + 60_000,
-    };
 
-    // 22:26:21Z: claude-main-ws sends a BRAND-NEW notify card (newer than sticky.setAt!)
+    // 5s ago: claude-main-ws sends a BRAND-NEW fresh notify card (newer than sticky.setAt and <=60s old!)
     const msgClaude = makeMessage({
       id: 'msg-01MA5M6VMV898TA26FQ093FNMS',
       mode: 'notify',
       agent_peer: 'claude-main-ws',
       session_title: 'Claude Main',
       spoken_text: 'The Growth session confirmed you asked for the single bar.',
-      created_at: '2026-12-18T22:26:21.979Z',
+      created_at: new Date(now - 5_000).toISOString(),
     });
     store.applyStreamEvent({
       type: 'message_created',
@@ -648,22 +649,18 @@ describe('Recording-start reply target locking', () => {
     const agySession = makeSession('agy-scratch-8d03', { title: 'Agy Scratch' });
     store.sessions = [claudeSession, agySession];
 
-    // Earlier sticky lock for agy-scratch-8d03 at 22:26:05Z
-    const stickySetAt = Date.parse('2026-12-18T22:26:05.011Z');
+    // Earlier sticky lock for agy-scratch-8d03 21s ago
+    const now = Date.now();
+    const stickySetAt = now - 21_000;
     store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', stickySetAt);
-    store.stickyTarget = {
-      ...store.stickyTarget,
-      setAt: stickySetAt,
-      expiresAt: Date.now() + 60_000,
-    };
 
-    // Newer notify from claude-main-ws at 22:26:21Z
+    // Newer fresh notify from claude-main-ws 5s ago
     const msgClaude = makeMessage({
       id: 'msg-vad-claude',
       mode: 'notify',
       agent_peer: 'claude-main-ws',
       session_title: 'Claude Main',
-      created_at: '2026-12-18T22:26:21.979Z',
+      created_at: new Date(now - 5_000).toISOString(),
     });
     store.applyStreamEvent({ type: 'message_created', message: msgClaude, unread_count: 1 });
 
@@ -865,39 +862,61 @@ describe('Recording-start reply target locking', () => {
     }
   });
 
-  it('enforces sticky lock timestamp invariant: newer notify wins, older stale notify yields to sticky lock', async () => {
-    const stickySetAt = Date.parse('2026-12-18T22:26:05.000Z');
+  it('enforces sticky lock timestamp and freshness invariants', async () => {
+    const now = Date.parse('2026-12-18T22:26:30.000Z');
+    const stickySetAt = now - 25_000; // 22:26:05Z
     const sticky = {
       peer: 'agy-scratch-8d03',
       source: 'voxloop',
       label: 'Agy Scratch',
       setAt: stickySetAt,
-      expiresAt: stickySetAt + 60_000,
+      expiresAt: stickySetAt + STICKY_TARGET_TTL_MS,
     };
 
-    const newerNotify = makeMessage({
+    const newerFreshNotify = makeMessage({
       mode: 'notify',
       agent_peer: 'claude-main-ws',
-      created_at: '2026-12-18T22:26:21.000Z',
+      created_at: new Date(now - 9_000).toISOString(), // newer than sticky.setAt AND <=60s
     });
     const olderNotify = makeMessage({
       mode: 'notify',
       agent_peer: 'claude-main-ws',
-      created_at: '2026-12-18T22:25:50.000Z',
+      created_at: new Date(now - 40_000).toISOString(), // older than sticky.setAt
+    });
+    const samePeerNotify = makeMessage({
+      mode: 'notify',
+      agent_peer: 'agy-scratch-8d03',
+      created_at: new Date(now - 120_000).toISOString(),
     });
 
-    assert.equal(shouldStickyOverrideNotify(sticky, newerNotify), false);
-    assert.equal(shouldStickyOverrideNotify(sticky, olderNotify), true);
+    assert.equal(shouldStickyOverrideNotify(sticky, newerFreshNotify, now), false);
+    assert.equal(shouldStickyOverrideNotify(sticky, olderNotify, now), true);
+    assert.equal(shouldStickyOverrideNotify(sticky, samePeerNotify, now), false);
 
-    // End-to-end check: older stale notify yields to active 60s sticky target
+    // Stale notify (>60s) from another peer MUST yield to sticky even if created AFTER sticky.setAt
+    const laterNow = stickySetAt + 240_000; // 4 minutes after sticky.setAt (still inside 5m TTL)
+    const newerButStaleNotify = makeMessage({
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      created_at: new Date(stickySetAt + 120_000).toISOString(), // 2m after sticky, 2m old at laterNow
+    });
+    assert.equal(shouldStickyOverrideNotify(sticky, newerButStaleNotify, laterNow), true);
+
+    // End-to-end check: older stale notify yields to active 5m sticky target
     const { store, ptt } = wireStoreAndPtt(0);
     const claudeSession = makeSession('claude-main-ws');
     const agySession = makeSession('agy-scratch-8d03');
     store.sessions = [claudeSession, agySession];
-    store.messages = [olderNotify];
-    store.selectedMessageId = olderNotify.id;
-    store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', stickySetAt);
-    store.stickyTarget = { ...store.stickyTarget, setAt: stickySetAt, expiresAt: Date.now() + 60_000 };
+    const wallNow = Date.now();
+    const wallStickySetAt = wallNow - 30_000;
+    const wallOlderNotify = makeMessage({
+      mode: 'notify',
+      agent_peer: 'claude-main-ws',
+      created_at: new Date(wallNow - 45_000).toISOString(),
+    });
+    store.messages = [wallOlderNotify];
+    store.selectedMessageId = wallOlderNotify.id;
+    store.setStickyTarget('agy-scratch-8d03', 'voxloop', 'Agy Scratch', wallStickySetAt);
 
     mockHandlers.transcribe = () => ({
       text: 'Also check the other test',
@@ -1041,7 +1060,7 @@ describe('Recording-start reply target locking', () => {
         mode: 'notify',
         agent_peer: 'claude-main-ws',
         session_title: 'Claude Main',
-        created_at: '2026-12-18T22:26:21.979Z',
+        created_at: new Date(Date.now() - 5_000).toISOString(),
       });
       store.messages = [msgClaude];
       store.selectedMessageId = msgClaude.id;
@@ -1162,5 +1181,278 @@ describe('Recording-start reply target locking', () => {
       assert.equal(dispatchCalls[0].body.peer, 'session-c');
       assert.equal(dispatchCalls[0].body.text, 'check the build');
     }
+  });
+
+  it('keeps sticky conversation target alive for 5 minutes and expires it past 5 minutes', () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const now = Date.now();
+    // 4 minutes ago -> still active under 5m TTL
+    store.setStickyTarget('session-a', 'voxloop', 'Session A', now - 240_000);
+    assert.equal(store.stickyTarget?.expiresAt, now - 240_000 + STICKY_TARGET_TTL_MS);
+    assert.equal(store.getActiveStickyTarget()?.peer, 'session-a');
+
+    // 5 minutes + 1s ago -> expired
+    store.setStickyTarget('session-a', 'voxloop', 'Session A', now - 301_000);
+    assert.equal(store.getActiveStickyTarget(), null);
+    assert.equal(store.stickyTarget, null);
+  });
+
+  it('evaluates notify freshness strictly against the 60s auto-reply window', () => {
+    const now = Date.parse('2026-12-22T12:00:00.000Z');
+    assert.equal(
+      isNotifyFreshForAutoReply(
+        { mode: 'notify', created_at: new Date(now - 30_000).toISOString() },
+        now,
+      ),
+      true,
+    );
+    assert.equal(
+      isNotifyFreshForAutoReply(
+        { mode: 'notify', created_at: new Date(now - FRESH_NOTIFY_WINDOW_MS).toISOString() },
+        now,
+      ),
+      true,
+    );
+    assert.equal(
+      isNotifyFreshForAutoReply(
+        { mode: 'notify', created_at: new Date(now - FRESH_NOTIFY_WINDOW_MS - 1).toISOString() },
+        now,
+      ),
+      false,
+    );
+    assert.equal(
+      isNotifyFreshForAutoReply(
+        { mode: 'ask', created_at: new Date(now - 1_000).toISOString() },
+        now,
+      ),
+      false,
+    );
+    assert.equal(isNotifyFreshForAutoReply({ mode: 'notify', created_at: 'not-a-date' }, now), false);
+    assert.equal(isNotifyFreshForAutoReply(null, now), false);
+  });
+
+  it('prevents stale (>60s) notify from hijacking Hands-Free VAD when no sticky is active, falling back to defaultDispatchTarget', async () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const staleSession = makeSession('agent-stale', { title: 'Agent Stale' });
+    const defaultSession = makeSession('agent-default', { nickname: 'DefaultAgent', title: 'Agent Default' });
+    store.sessions = [staleSession, defaultSession];
+    store.defaultDispatchTarget = 'agent-default';
+
+    // Unanswered notify from 2 minutes ago (>60s stale)
+    const staleNotify = makeMessage({
+      id: 'msg-stale-notify',
+      mode: 'notify',
+      agent_peer: 'agent-stale',
+      session_title: 'Agent Stale',
+      created_at: new Date(Date.now() - 120_000).toISOString(),
+    });
+    store.messages = [staleNotify];
+    store.selectedMessageId = staleNotify.id;
+
+    // Live target baseline must point to defaultDispatchTarget, NOT the stale notify!
+    store.beginHandsFreeSpeech();
+    assert.equal(store.liveTargetPeer, 'agent-default');
+    assert.equal(store.liveTargetLabel, 'DefaultAgent');
+
+    let capturedMatchBody = null;
+    mockHandlers.transcribe = () => ({
+      text: 'Check the build status please',
+      inference_ms: 24,
+      duration_ms: 1100,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = (body) => {
+      capturedMatchBody = body;
+      return {
+        matched: { session: defaultSession, score: 0.5, reason: 'default_target' },
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      };
+    };
+    mockHandlers.sessions = () => store.sessions;
+
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await waitUntil(() => store.lastHandsFreeSent !== null);
+
+    // Stale notify must NOT be passed as active_notify_peer to /dispatch/match
+    assert.equal(capturedMatchBody?.active_notify_peer, undefined);
+    assert.equal(capturedMatchBody?.active_notify_age_secs, undefined);
+
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 0);
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'agent-default');
+    assert.equal(dispatchCalls[0].body.text, 'Check the build status please');
+  });
+
+  it('lets 5-minute sticky thread win over a newer but stale (>60s) notify in Hands-Free VAD', async () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const activeSession = makeSession('agent-alpha', { nickname: 'Alpha' });
+    const otherSession = makeSession('agent-beta', { nickname: 'Beta' });
+    store.sessions = [activeSession, otherSession];
+
+    const now = Date.now();
+    // Sticky thread set 4 minutes ago (still inside 5-minute TTL)
+    store.setStickyTarget('agent-alpha', 'voxloop', 'Alpha', now - 240_000);
+
+    // Another agent sent a notify 2 minutes ago (newer than sticky.setAt, but >60s stale)
+    const ignoredNotify = makeMessage({
+      id: 'msg-ignored-notify',
+      mode: 'notify',
+      agent_peer: 'agent-beta',
+      sender_nickname: 'Beta',
+      created_at: new Date(now - 120_000).toISOString(),
+    });
+    store.messages = [ignoredNotify];
+    store.selectedMessageId = ignoredNotify.id;
+
+    store.beginHandsFreeSpeech();
+    assert.equal(store.liveTargetPeer, 'agent-alpha');
+    assert.equal(store.liveTargetLabel, 'Alpha');
+
+    let capturedMatchBody = null;
+    mockHandlers.transcribe = () => ({
+      text: 'Go ahead with step two',
+      inference_ms: 20,
+      duration_ms: 950,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = (body) => {
+      capturedMatchBody = body;
+      return {
+        matched: null,
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      };
+    };
+    mockHandlers.sessions = () => store.sessions;
+
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await waitUntil(() => store.lastHandsFreeSent !== null);
+
+    assert.equal(capturedMatchBody?.active_notify_peer, undefined);
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 0);
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'agent-alpha');
+    assert.equal(dispatchCalls[0].body.text, 'Go ahead with step two');
+  });
+
+  it('syncs sticky target across devices when SSE message_replied or dispatch_sent arrives', () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const sessionA = makeSession('agent-alpha', { nickname: 'Alpha', title: 'Alpha Ops' });
+    const sessionB = makeSession('agent-beta', { title: 'Beta Worker' });
+    store.sessions = [sessionA, sessionB];
+    store.sessionNicknames = { 'agent-alpha': 'Alpha' };
+
+    const msgA = makeMessage({
+      id: 'msg-sse-reply',
+      mode: 'ask',
+      status: 'waiting',
+      agent_peer: 'agent-alpha',
+      session_title: 'Alpha Ops',
+    });
+    store.messages = [msgA];
+
+    // Replied from another device -> SSE message_replied locks sticky onto agent-alpha
+    store.applyStreamEvent({
+      type: 'message_replied',
+      message: {
+        ...msgA,
+        status: 'replied',
+        reply_text: 'Sounds good',
+        replied_at: new Date().toISOString(),
+      },
+      unread_count: 0,
+    });
+    assert.equal(store.stickyTarget?.peer, 'agent-alpha');
+    assert.equal(store.stickyTarget?.label, 'Alpha');
+    assert.equal(
+      store.stickyTarget.expiresAt - store.stickyTarget.setAt,
+      STICKY_TARGET_TTL_MS,
+    );
+
+    // Dispatched from another device -> SSE dispatch_sent moves sticky onto agent-beta
+    store.applyStreamEvent({
+      type: 'dispatch_sent',
+      dispatch: {
+        id: 'disp-remote-1',
+        peer: 'agent-beta',
+        source: 'voxloop',
+        title: 'Beta Worker',
+        text: 'Run the linter',
+        from_device: 'other-device-id',
+        delivered: true,
+        created_at: new Date().toISOString(),
+      },
+    });
+    assert.equal(store.stickyTarget?.peer, 'agent-beta');
+    assert.equal(store.stickyTarget?.label, 'Beta Worker');
+    assert.equal(
+      store.stickyTarget.expiresAt - store.stickyTarget.setAt,
+      STICKY_TARGET_TTL_MS,
+    );
+  });
+
+  it('still allows manual PTT reply to an explicitly selected stale notify card when no sticky is active', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const staleSession = makeSession('agent-stale', { title: 'Agent Stale' });
+    store.sessions = [staleSession];
+
+    const staleNotify = makeMessage({
+      id: 'msg-manual-stale',
+      mode: 'notify',
+      agent_peer: 'agent-stale',
+      session_title: 'Agent Stale',
+      created_at: new Date(Date.now() - 180_000).toISOString(),
+    });
+    store.messages = [staleNotify];
+    store.selectedMessageId = staleNotify.id;
+
+    let capturedMatchBody = null;
+    mockHandlers.transcribe = () => ({
+      text: 'Thanks, noted',
+      inference_ms: 22,
+      duration_ms: 800,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = (body) => {
+      capturedMatchBody = body;
+      return {
+        matched: null,
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      };
+    };
+    mockHandlers.sessions = () => store.sessions;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...staleNotify, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
+    assert.equal(capturedMatchBody?.active_notify_peer, undefined);
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    assert.equal(replyCalls.length, 1);
+    assert.match(replyCalls[0].url, /\/messages\/msg-manual-stale\/reply$/);
+    assert.equal(replyCalls[0].body.text, 'Thanks, noted');
+
+    ptt.destroy();
+    store.destroy();
   });
 });

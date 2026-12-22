@@ -36,12 +36,14 @@ internal sealed class TranscriptRouteDecision {
 }
 
 /**
- * Pure Kotlin sticky 60-second conversation lock and transcript routing resolver.
+ * Pure Kotlin sticky 5-minute conversation lock and transcript routing resolver.
  *
  * Tracks the last addressed agent (`lastAddressedPeer/Source/Label/AtMs`) and keeps
  * follow-up hands-free utterances locked to that agent for [STICKY_TARGET_TTL_MS] unless:
- * - the user explicitly names an agent (`explicitAddress == true`), or
- * - an active waiting `ask` message needs a reply.
+ * - the user explicitly names an agent (`explicitAddress == true`),
+ * - an active waiting `ask` message needs a reply, or
+ * - a brand-new fresh `notify` (within [FRESH_NOTIFY_WINDOW_MS]) arrived from another agent
+ *   after the last sticky interaction.
  */
 internal class StickyConversationRouter(
     val ttlMs: Long = STICKY_TARGET_TTL_MS,
@@ -57,9 +59,9 @@ internal class StickyConversationRouter(
     var lastAddressedAtMs: Long = 0L
         private set
 
-    fun activeTarget(nowMs: Long): StickyTarget? = synchronized(lock) {
+    fun activeTarget(atElapsedMs: Long): StickyTarget? = synchronized(lock) {
         val peer = lastAddressedPeer ?: return null
-        val elapsed = nowMs - lastAddressedAtMs
+        val elapsed = atElapsedMs - lastAddressedAtMs
         if (elapsed < 0L || elapsed >= ttlMs) {
             return null
         }
@@ -118,10 +120,10 @@ internal class StickyConversationRouter(
         match: DispatchMatchResult?,
         latestAsk: TrackedWaitingMessage?,
         latestNotify: TrackedWaitingMessage?,
-        nowMs: Long,
+        atElapsedMs: Long,
+        atWallMs: Long,
+        freshNotifyWindowMs: Long = FRESH_NOTIFY_WINDOW_MS,
     ): TranscriptRouteDecision {
-        val sticky = activeTarget(nowMs)
-
         // 1. Explicit agent address always takes immediate priority.
         if (match != null && match.explicitAddress) {
             val cleaned = match.cleanedBody.trim().ifEmpty { transcript }
@@ -161,8 +163,11 @@ internal class StickyConversationRouter(
             )
         }
 
-        // 3. Active 60-second sticky lock keeps multi-sentence follow-ups on the same agent
-        // instead of falling back to the default catch-all target.
+        // 3. Brand-new fresh notify vs active sticky conversation lock (evaluated at speech start).
+        val sticky = activeTarget(atElapsedMs)
+        val notifyIsFresh = latestNotify != null &&
+            isNotifyFresh(latestNotify, atElapsedMs, atWallMs, freshNotifyWindowMs)
+
         if (sticky != null) {
             val resolvedSource = sticky.source
                 ?: if (match?.peer == sticky.peer) match.source else null
@@ -174,6 +179,15 @@ internal class StickyConversationRouter(
                     label = sticky.label,
                 )
             }
+            if (notifyIsFresh && latestNotify!!.receivedAtElapsedMs > sticky.addressedAtMs) {
+                val matchedSource = if (match?.peer == latestNotify.agentPeer) match.source else null
+                return TranscriptRouteDecision.ReplyMessage(
+                    message = latestNotify,
+                    text = transcript,
+                    source = matchedSource,
+                    label = latestNotify.displayLabel,
+                )
+            }
             return TranscriptRouteDecision.SendDispatch(
                 peer = sticky.peer,
                 source = resolvedSource,
@@ -183,9 +197,8 @@ internal class StickyConversationRouter(
             )
         }
 
-        // 4. Waiting notification reply when no sticky conversation is active.
-        if (latestNotify != null) {
-            val matchedSource = if (match?.peer == latestNotify.agentPeer) match.source else null
+        if (notifyIsFresh) {
+            val matchedSource = if (match?.peer == latestNotify!!.agentPeer) match.source else null
             return TranscriptRouteDecision.ReplyMessage(
                 message = latestNotify,
                 text = transcript,
@@ -194,7 +207,7 @@ internal class StickyConversationRouter(
             )
         }
 
-        // 5. Non-explicit dispatch match (LLM router or configured default catch-all agent).
+        // 4. Non-explicit dispatch match (LLM router, configured default_target, or sole listening session).
         if (match != null) {
             val cleaned = match.cleanedBody.trim().ifEmpty { transcript }
             return TranscriptRouteDecision.SendDispatch(
@@ -206,11 +219,208 @@ internal class StickyConversationRouter(
             )
         }
 
+        // 5. Unmatched.
         return TranscriptRouteDecision.Unmatched
     }
 
     companion object {
-        const val STICKY_TARGET_TTL_MS = 60_000L
+        const val STICKY_TARGET_TTL_MS = 300_000L
+        const val FRESH_NOTIFY_WINDOW_MS = 60_000L
+
+        private val DEFAULT_TARGET_SPLIT_REGEX = Regex("""[^a-z0-9]+""")
+
+        /**
+         * Returns true only when [notify] arrived recently on the local monotonic clock AND,
+         * when its server wall-clock creation time is known, was also created within
+         * [freshWindowMs]. Checking both prevents stale cards replayed in an SSE reconnect
+         * snapshot from looking freshly received.
+         */
+        fun isNotifyFresh(
+            notify: TrackedWaitingMessage,
+            atElapsedMs: Long,
+            atWallMs: Long,
+            freshWindowMs: Long = FRESH_NOTIFY_WINDOW_MS,
+        ): Boolean {
+            val elapsedAge = atElapsedMs - notify.receivedAtElapsedMs
+            if (elapsedAge < 0L || elapsedAge > freshWindowMs) {
+                return false
+            }
+            if (notify.createdAtMs > 0L && atWallMs > 0L) {
+                val wallAge = atWallMs - notify.createdAtMs
+                if (wallAge > freshWindowMs) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        fun effectiveNotifyAgeSecs(
+            notify: TrackedWaitingMessage,
+            atElapsedMs: Long,
+            atWallMs: Long,
+        ): Long {
+            val elapsedAgeMs = (atElapsedMs - notify.receivedAtElapsedMs).coerceAtLeast(0L)
+            val wallAgeMs = if (notify.createdAtMs > 0L && atWallMs > 0L) {
+                (atWallMs - notify.createdAtMs).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            return maxOf(elapsedAgeMs, wallAgeMs) / 1_000L
+        }
+
+        /**
+         * Returns [latestNotify] when it should be forwarded as `active_notify_peer` to
+         * `/dispatch/match`: no pending `ask`, [latestNotify] is fresh at speech start, and
+         * it is not beaten by an active sticky conversation for another peer.
+         */
+        fun eligibleFreshNotifyForMatcher(
+            latestAsk: TrackedWaitingMessage?,
+            latestNotify: TrackedWaitingMessage?,
+            sticky: StickyTarget?,
+            atElapsedMs: Long,
+            atWallMs: Long,
+            freshWindowMs: Long = FRESH_NOTIFY_WINDOW_MS,
+        ): TrackedWaitingMessage? {
+            if (latestAsk != null || latestNotify == null) return null
+            if (!isNotifyFresh(latestNotify, atElapsedMs, atWallMs, freshWindowMs)) return null
+            if (sticky != null &&
+                latestNotify.agentPeer != sticky.peer &&
+                latestNotify.receivedAtElapsedMs <= sticky.addressedAtMs
+            ) {
+                return null
+            }
+            return latestNotify
+        }
+
+        /**
+         * Resolves the server's configured `default_target` string against cached sessions,
+         * mirroring the server's unambiguous matching rules (exact peer, unique exact label,
+         * or unique full-token coverage).
+         */
+        fun resolveDefaultTargetSession(
+            defaultTarget: String?,
+            sessions: List<CachedSessionInfo>,
+        ): CachedSessionInfo? {
+            val raw = defaultTarget?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (sessions.isEmpty()) return null
+
+            sessions.firstOrNull { it.peer.trim().equals(raw, ignoreCase = true) }?.let { return it }
+
+            val exactLabelMatches = sessions.filter { session ->
+                session.nickname?.trim()?.equals(raw, ignoreCase = true) == true ||
+                    session.title?.trim()?.equals(raw, ignoreCase = true) == true ||
+                    session.project?.trim()?.equals(raw, ignoreCase = true) == true
+            }
+            if (exactLabelMatches.size == 1) {
+                return exactLabelMatches[0]
+            }
+
+            val targetTokens = tokenizeTarget(raw)
+            if (targetTokens.isEmpty()) return null
+            val tokenMatches = sessions.filter { session ->
+                val sessionTokens = buildSet {
+                    addAll(tokenizeTarget(session.peer))
+                    session.nickname?.let { addAll(tokenizeTarget(it)) }
+                    session.title?.let { addAll(tokenizeTarget(it)) }
+                    session.project?.let { addAll(tokenizeTarget(it)) }
+                }
+                targetTokens.all { it in sessionTokens }
+            }
+            return if (tokenMatches.size == 1) tokenMatches[0] else null
+        }
+
+        /**
+         * Predicts the unaddressed baseline target for live recording UI using the exact same
+         * precedence as [resolve]:
+         * 1. Active waiting `ask`
+         * 2. Active `sticky` (unless a brand-new fresh `notify` from another peer arrived after sticky)
+         * 3. Fresh waiting `notify` (within [freshWindowMs])
+         * 4. Configured `defaultTargetSession`
+         * 5. Sole listening session when exactly one session is available
+         * 6. `null` (ambiguous / no default target)
+         */
+        fun resolveBaselineTarget(
+            latestAsk: TrackedWaitingMessage?,
+            latestNotify: TrackedWaitingMessage?,
+            sticky: StickyTarget?,
+            defaultTargetSession: CachedSessionInfo?,
+            atElapsedMs: Long,
+            atWallMs: Long,
+            sessions: List<CachedSessionInfo> = emptyList(),
+            freshWindowMs: Long = FRESH_NOTIFY_WINDOW_MS,
+        ): QuickPickSession? {
+            if (latestAsk != null && latestAsk.agentPeer.isNotBlank()) {
+                return QuickPickSession(
+                    peer = latestAsk.agentPeer,
+                    label = formatQuickPickLabel(latestAsk.displayLabel.ifBlank { latestAsk.agentPeer }),
+                    source = sessions.firstOrNull { it.peer == latestAsk.agentPeer }?.source,
+                )
+            }
+
+            val notifyFresh = latestNotify != null &&
+                latestNotify.agentPeer.isNotBlank() &&
+                isNotifyFresh(latestNotify, atElapsedMs, atWallMs, freshWindowMs)
+
+            if (sticky != null && sticky.peer.isNotBlank()) {
+                if (latestNotify != null && latestNotify.agentPeer == sticky.peer) {
+                    return QuickPickSession(
+                        peer = sticky.peer,
+                        label = formatQuickPickLabel(sticky.label.ifBlank { sticky.peer }),
+                        source = sticky.source ?: sessions.firstOrNull { it.peer == sticky.peer }?.source,
+                    )
+                }
+                if (notifyFresh && latestNotify!!.receivedAtElapsedMs > sticky.addressedAtMs) {
+                    return QuickPickSession(
+                        peer = latestNotify.agentPeer,
+                        label = formatQuickPickLabel(
+                            latestNotify.displayLabel.ifBlank { latestNotify.agentPeer },
+                        ),
+                        source = sessions.firstOrNull { it.peer == latestNotify.agentPeer }?.source,
+                    )
+                }
+                return QuickPickSession(
+                    peer = sticky.peer,
+                    label = formatQuickPickLabel(sticky.label.ifBlank { sticky.peer }),
+                    source = sticky.source ?: sessions.firstOrNull { it.peer == sticky.peer }?.source,
+                )
+            }
+
+            if (notifyFresh) {
+                return QuickPickSession(
+                    peer = latestNotify!!.agentPeer,
+                    label = formatQuickPickLabel(
+                        latestNotify.displayLabel.ifBlank { latestNotify.agentPeer },
+                    ),
+                    source = sessions.firstOrNull { it.peer == latestNotify.agentPeer }?.source,
+                )
+            }
+
+            if (defaultTargetSession != null && defaultTargetSession.peer.isNotBlank()) {
+                return QuickPickSession(
+                    peer = defaultTargetSession.peer,
+                    label = resolveQuickPickLabel(defaultTargetSession),
+                    source = defaultTargetSession.source?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+
+            if (sessions.size == 1 && sessions[0].listening && sessions[0].peer.isNotBlank()) {
+                val sole = sessions[0]
+                return QuickPickSession(
+                    peer = sole.peer,
+                    label = resolveQuickPickLabel(sole),
+                    source = sole.source?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+
+            return null
+        }
+
+        private fun tokenizeTarget(raw: String): List<String> {
+            return raw.lowercase()
+                .split(DEFAULT_TARGET_SPLIT_REGEX)
+                .filter { it.isNotEmpty() }
+                .distinct()
+        }
 
         /**
          * Selects the latest waiting `ask` and `notify` messages that arrived locally strictly

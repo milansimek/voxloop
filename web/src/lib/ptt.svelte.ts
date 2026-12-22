@@ -11,6 +11,7 @@ import {
 } from './tauri';
 import {
   DEFAULT_PREVIEW_SECS,
+  isNotifyFreshForAutoReply,
   shouldStickyOverrideNotify,
   type ComposerMode,
   type DispatchCandidate,
@@ -33,10 +34,10 @@ import {
 
 export type PttPhase = 'idle' | 'recording' | 'transcribing' | 'matching' | 'preview';
 
-function computeMessageAgeSecs(createdAt: string): number | null {
+function computeMessageAgeSecs(createdAt: string, nowMs = Date.now()): number | null {
   const ts = Date.parse(createdAt);
   if (Number.isNaN(ts)) return null;
-  return Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  return Math.max(0, Math.floor((nowMs - ts) / 1000));
 }
 
 export function formatMatchReason(
@@ -400,6 +401,7 @@ export class PttController {
       null,
       false,
       false,
+      this.lockedCapture.capturedAt,
     );
     if (!rerouted) {
       this.lockedCapture = null;
@@ -485,7 +487,7 @@ export class PttController {
       const routingNote =
         this.previewMode === 'dispatch'
           ? this.routedBySticky
-            ? '60s lock'
+            ? '5m lock'
             : this.autoRoutedFromNotify
               ? (formatMatchReason(this.dispatchMatch, this.selectedTarget) ?? 'explicit address')
               : undefined
@@ -1155,6 +1157,7 @@ export class PttController {
           locked?.stickySession ?? null,
           true,
           lockedReply.mode === 'notify',
+          locked?.capturedAt ?? Date.now(),
         );
         if (rerouted) {
           return;
@@ -1257,6 +1260,7 @@ export class PttController {
     lockedStickySession: RoutableSession | null,
     allowAutoSendZero: boolean,
     allowStickyOverride: boolean,
+    capturedAt: number,
   ): Promise<boolean> {
     this.phase = 'matching';
     this.error = null;
@@ -1264,13 +1268,19 @@ export class PttController {
     try {
       const hadSessions = this.hooks.getSessions().length > 0;
       const sessionsPromise = this.hooks.refreshSessions();
+      const stickyOverrides =
+        allowStickyOverride && shouldStickyOverrideNotify(lockedSticky, lockedReply, capturedAt);
+      const passActiveNotify =
+        lockedReply.mode === 'notify' &&
+        isNotifyFreshForAutoReply(lockedReply, capturedAt) &&
+        !stickyOverrides;
       const res = await matchDispatchTarget(
         this.hooks.getBaseUrl(),
         transcript,
-        lockedReply.mode === 'notify'
+        passActiveNotify
           ? {
               activeNotifyPeer: lockedReply.agent_peer,
-              activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at),
+              activeNotifyAgeSecs: computeMessageAgeSecs(lockedReply.created_at, capturedAt),
             }
           : undefined,
       );
@@ -1298,12 +1308,7 @@ export class PttController {
       ) {
         targetSession = res.matched.session;
         body = (res.cleaned_body ?? '').trim();
-      } else if (
-        !res.explicit_address &&
-        allowStickyOverride &&
-        shouldStickyOverrideNotify(lockedSticky, lockedReply) &&
-        lockedStickySession
-      ) {
+      } else if (!res.explicit_address && stickyOverrides && lockedStickySession) {
         targetSession = lockedStickySession;
         body = transcript;
         isSticky = true;
@@ -1335,7 +1340,7 @@ export class PttController {
 
       const previewSecs = this.hooks.getPreviewSecs();
       const routingNote = isSticky
-        ? '60s lock'
+        ? '5m lock'
         : (formatMatchReason(res, targetSession) ?? 'explicit address');
       const canSendBody = Boolean(body) || hasAttachments;
 
@@ -1539,7 +1544,7 @@ export class PttController {
         const ok = await this.hooks.onCommitDispatch(
           this.selectedTarget,
           finalBody,
-          this.routedBySticky ? { routingNote: '60s lock' } : undefined,
+          this.routedBySticky ? { routingNote: '5m lock' } : undefined,
         );
         if (ok) {
           this.lockedCapture = null;

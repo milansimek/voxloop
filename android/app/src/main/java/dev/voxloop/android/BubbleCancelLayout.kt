@@ -148,3 +148,70 @@ object BubbleCancelLayout {
         return dist <= hitRadius
     }
 }
+
+data class BubbleQuickPickPlacement(
+    val x: Int,
+    val y: Int,
+    val alignRight: Boolean,
+)
+
+/**
+ * Pure Kotlin geometry calculator for anchoring the Recent-3 Quick-Pick Target Strip
+ * cleanly above (or below if near the top edge) the floating PTT bubble and its action
+ * buttons without clipping off-screen or overlapping the Cancel/Camera controls.
+ */
+object BubbleQuickPickLayout {
+
+    const val GAP_DP = 10f
+    const val CHIP_SPACING_DP = 6f
+    const val MAX_CHIP_WIDTH_DP = 184f
+
+    fun computePlacement(
+        screenWidthPx: Int,
+        safeLeftPx: Int,
+        safeTopPx: Int,
+        safeRightPx: Int,
+        safeBottomPx: Int,
+        bubbleX: Int,
+        bubbleY: Int,
+        bubbleSizePx: Int,
+        stripWidthPx: Int,
+        stripHeightPx: Int,
+        gapPx: Int,
+        occupiedTopPx: Int = bubbleY,
+        occupiedBottomPx: Int = bubbleY + bubbleSizePx,
+    ): BubbleQuickPickPlacement {
+        val effectiveWidth = stripWidthPx.coerceAtLeast(1)
+        val effectiveHeight = stripHeightPx.coerceAtLeast(1)
+        val effectiveGap = gapPx.coerceAtLeast(0)
+
+        val bubbleCenterX = bubbleX + bubbleSizePx / 2
+        val alignRight = bubbleCenterX >= screenWidthPx / 2
+
+        val desiredX = if (alignRight) {
+            bubbleX + bubbleSizePx - effectiveWidth
+        } else {
+            bubbleX
+        }
+        val minX = safeLeftPx.coerceAtLeast(0)
+        val maxX = (safeRightPx - effectiveWidth).coerceAtLeast(minX)
+        val clampedX = desiredX.coerceIn(minX, maxX)
+
+        val minY = safeTopPx.coerceAtLeast(0)
+        val maxY = (safeBottomPx - effectiveHeight).coerceAtLeast(minY)
+        val aboveY = occupiedTopPx - effectiveGap - effectiveHeight
+        val belowY = occupiedBottomPx + effectiveGap
+
+        val chosenY = when {
+            aboveY >= minY -> aboveY
+            belowY <= maxY -> belowY
+            else -> aboveY.coerceIn(minY, maxY)
+        }
+
+        return BubbleQuickPickPlacement(
+            x = clampedX,
+            y = chosenY,
+            alignRight = alignRight,
+        )
+    }
+}

@@ -44,6 +44,9 @@ export interface NativeAndroidLiveState {
   manualRecording: boolean;
   isTtsPlaying: boolean;
   playingMessageId: string | null;
+  liveTargetPeer?: string | null;
+  liveTargetLabel?: string | null;
+  liveTargetLocked?: boolean;
 }
 
 export interface VoxLoopAndroidBridgeApi {
@@ -64,6 +67,9 @@ export interface VoxLoopAndroidBridgeApi {
   stopSpeaking?: () => boolean;
   cancelHandsFreeUtterance?: () => boolean;
   getNativeState?: () => string;
+  isLiveTargetPreviewEnabled?: () => boolean;
+  setLiveTargetPreviewEnabled?: (enabled: boolean) => void;
+  selectLiveTargetOverride?: (peer: string) => boolean;
 }
 
 declare global {
@@ -201,6 +207,15 @@ export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveSt
     typeof parsed.playingMessageId === 'string' && parsed.playingMessageId.trim()
       ? parsed.playingMessageId.trim()
       : null;
+  const liveTargetPeer =
+    typeof parsed.liveTargetPeer === 'string' && parsed.liveTargetPeer.trim()
+      ? parsed.liveTargetPeer.trim()
+      : null;
+  const liveTargetLabel =
+    typeof parsed.liveTargetLabel === 'string' && parsed.liveTargetLabel.trim()
+      ? parsed.liveTargetLabel.trim()
+      : null;
+  const liveTargetLocked = asBool(parsed.liveTargetLocked, false);
   return {
     isAlwaysListening: asBool(parsed.isAlwaysListening, false),
     vadPhase,
@@ -208,7 +223,43 @@ export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveSt
     manualRecording: asBool(parsed.manualRecording, false),
     isTtsPlaying: asBool(parsed.isTtsPlaying, false),
     playingMessageId,
+    liveTargetPeer,
+    liveTargetLabel,
+    liveTargetLocked,
   };
+}
+
+export function readAndroidNativeLiveTargetPreview(): boolean | null {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.isLiveTargetPreviewEnabled !== 'function') return null;
+  try {
+    return Boolean(bridge.isLiveTargetPreviewEnabled());
+  } catch {
+    return null;
+  }
+}
+
+export function writeAndroidNativeLiveTargetPreview(enabled: boolean): boolean {
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.setLiveTargetPreviewEnabled !== 'function') return false;
+  try {
+    bridge.setLiveTargetPreviewEnabled(enabled);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function selectAndroidNativeLiveTargetOverride(peer: string): boolean {
+  const cleanPeer = peer.trim();
+  if (!cleanPeer) return false;
+  const bridge = getAndroidBridge();
+  if (!bridge || typeof bridge.selectLiveTargetOverride !== 'function') return false;
+  try {
+    return Boolean(bridge.selectLiveTargetOverride(cleanPeer));
+  } catch {
+    return false;
+  }
 }
 
 export function readAndroidNativeState(): NativeAndroidLiveState | null {

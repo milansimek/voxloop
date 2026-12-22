@@ -230,6 +230,7 @@ export interface VoiceCaptureSnapshot {
   stickyTarget: StickyTarget | null;
   stickySession: RoutableSession | null;
   capturedAt: number;
+  liveTargetOverrideSession?: RoutableSession | null;
 }
 
 /**
@@ -817,6 +818,7 @@ export interface AppSettings {
   allowRemoteOpen: boolean;
   handsFreeSilenceMs: HandsFreeSilenceMs;
   handsFreeSensitivity: HandsFreeSensitivity;
+  liveTargetPreview: boolean;
   chatFollowOutgoing: boolean;
   chatFollowIncoming: boolean;
 }

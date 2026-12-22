@@ -222,6 +222,12 @@ class VoxLoopPrefs internal constructor(
             prefs.edit().putBoolean(KEY_BUBBLE_REPLY_POPOVER_ENABLED, value).apply()
         }
 
+    var liveTargetPreviewEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_TARGET_PREVIEW_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_LIVE_TARGET_PREVIEW_ENABLED, value).apply()
+        }
+
     var pauseDuringMediaPlayback: Boolean
         get() = prefs.getBoolean(KEY_PAUSE_DURING_MEDIA_PLAYBACK, true)
         set(value) {
@@ -293,6 +299,7 @@ class VoxLoopPrefs internal constructor(
         private const val KEY_FLOATING_BUBBLE_ENABLED = "floating_bubble_enabled"
         private const val KEY_FLOATING_BUBBLE_OPACITY = "floating_bubble_opacity"
         private const val KEY_BUBBLE_REPLY_POPOVER_ENABLED = "bubble_reply_popover_enabled"
+        private const val KEY_LIVE_TARGET_PREVIEW_ENABLED = "live_target_preview_enabled"
         private const val KEY_PAUSE_DURING_MEDIA_PLAYBACK = "pause_during_media_playback"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_SCREENSHOT_FOLDER_URI = "screenshot_folder_uri"
@@ -378,6 +385,13 @@ class VoxLoopPrefs internal constructor(
                 }
             }
             return best
+        }
+
+        fun isLiveTargetPreviewEnabled(context: Context): Boolean =
+            VoxLoopPrefs(context).liveTargetPreviewEnabled
+
+        fun setLiveTargetPreviewEnabled(context: Context, enabled: Boolean) {
+            VoxLoopPrefs(context).liveTargetPreviewEnabled = enabled
         }
 
         fun generateDeviceId(random: SecureRandom = SecureRandom()): String {

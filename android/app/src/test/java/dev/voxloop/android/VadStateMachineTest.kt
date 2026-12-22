@@ -503,4 +503,83 @@ class VadStateMachineTest {
         )
         assertFalse("Second discard when buffer is empty must return false", vad.discardCurrentUtterance(nowMs = now))
     }
+
+    @Test
+    fun earlyProbeFiresOnceAt1600msWithoutMutatingFinalUtteranceAndResetsOnCancelAndNextUtterance() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+
+        // Prime 400ms pre-roll (20 frames)
+        repeat(VadStateMachine.PRE_ROLL_FRAME_COUNT) {
+            val res = vad.processFrame(silenceFrame(), now)
+            assertNull(res.earlyProbePcm)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Speak for 2000ms (100 frames of 20ms). Early probe must fire exactly once at frame index 79 (80th frame = 1600ms).
+        val speech = toneFrame(0.25)
+        var earlyProbeCount = 0
+        var earlyProbeAtFrame = -1
+        var earlyProbePcm: ShortArray? = null
+        repeat(100) { idx ->
+            val res = vad.processFrame(speech, now)
+            assertNull(res.completedUtterancePcm)
+            if (res.earlyProbePcm != null) {
+                earlyProbeCount += 1
+                earlyProbeAtFrame = idx
+                earlyProbePcm = res.earlyProbePcm
+            }
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        assertEquals("Early probe must fire exactly once per utterance", 1, earlyProbeCount)
+        assertEquals("Early probe must fire on the 80th speech frame (1600ms)", 79, earlyProbeAtFrame)
+        assertNotNull(earlyProbePcm)
+        val expectedProbeSamples = (VadStateMachine.PRE_ROLL_FRAME_COUNT + 80) * VadStateMachine.FRAME_SAMPLES
+        assertEquals(expectedProbeSamples, earlyProbePcm!!.size)
+
+        // Mutating the returned probe copy must not corrupt the internal utterance buffer.
+        val savedFirstProbeSample = earlyProbePcm!![0]
+        earlyProbePcm!![0] = 12345
+
+        // Trailing silence completes the utterance; verify complete PCM is intact and un-truncated.
+        var completedPcm: ShortArray? = null
+        repeat(35) {
+            val res = vad.processFrame(silenceFrame(), now)
+            assertNull("Early probe must not fire again during trailing silence", res.earlyProbePcm)
+            if (res.completedUtterancePcm != null) completedPcm = res.completedUtterancePcm
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertNotNull("Expected completed utterance after trailing silence", completedPcm)
+        val minCompletedSamples = (VadStateMachine.PRE_ROLL_FRAME_COUNT + 100) * VadStateMachine.FRAME_SAMPLES
+        assertTrue(
+            "Expected completed PCM >= $minCompletedSamples samples, got ${completedPcm!!.size}",
+            completedPcm!!.size >= minCompletedSamples,
+        )
+        assertEquals(
+            "Mutating earlyProbePcm copy must not mutate internal utterance frames",
+            savedFirstProbeSample,
+            completedPcm!![0],
+        )
+
+        // Start a second utterance, trigger early probe, then discard mid-sentence.
+        var secondProbeCount = 0
+        repeat(85) {
+            val res = vad.processFrame(speech, now)
+            if (res.earlyProbePcm != null) secondProbeCount += 1
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertEquals("Early probe must reset and fire again on next utterance", 1, secondProbeCount)
+
+        assertTrue(vad.discardCurrentUtterance(nowMs = now, cooldownMs = 0L))
+
+        // Third utterance after cancel must also fire early probe cleanly once at 1600ms.
+        var thirdProbeCount = 0
+        repeat(85) {
+            val res = vad.processFrame(speech, now)
+            if (res.earlyProbePcm != null) thirdProbeCount += 1
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertEquals("Early probe must reset cleanly after discardCurrentUtterance", 1, thirdProbeCount)
+    }
 }

@@ -584,7 +584,16 @@ class MainActivity : AppCompatActivity() {
         }
         micLevelBar.update(level, meterColor)
 
-        tvListenStatus.text = state.compactBarLabel()
+        val baseStatus = state.compactBarLabel()
+        val isLiveSpeechOrSend = state.manualRecording ||
+            (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) ||
+            state.transcribing
+        val liveTargetLabel = state.liveTargetLabel?.takeIf { it.isNotBlank() }
+        tvListenStatus.text = if (isLiveSpeechOrSend && liveTargetLabel != null) {
+            "$baseStatus → $liveTargetLabel"
+        } else {
+            baseStatus
+        }
         tvListenSubtitle.text = state.compactBarSubtitle(
             isConfigured = prefs.isConfigured(),
             silenceTimeoutMs = prefs.silenceTimeoutMs,
@@ -1243,6 +1252,10 @@ class MainActivity : AppCompatActivity() {
                     VoxLoopForegroundService.startOrUpdate(this, VoxLoopForegroundService.ACTION_START)
                 }
             }
+            NativeSettingKey.LIVE_TARGET_PREVIEW_ENABLED -> {
+                val enabled = result.boolValue ?: prefs.liveTargetPreviewEnabled
+                VoxLoopForegroundService.onLiveTargetPreviewSettingChanged(this, enabled)
+            }
             NativeSettingKey.ALLOW_REMOTE_OPEN -> {
                 // Read dynamically by VoxLoopForegroundService on incoming open_url events.
             }
@@ -1337,6 +1350,25 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun cancelHandsFreeUtterance(): Boolean {
             return VoxLoopForegroundService.cancelHandsFreeUtterance(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun isLiveTargetPreviewEnabled(): Boolean {
+            return VoxLoopPrefs.isLiveTargetPreviewEnabled(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setLiveTargetPreviewEnabled(enabled: Boolean) {
+            VoxLoopPrefs.setLiveTargetPreviewEnabled(this@MainActivity, enabled)
+            runOnUiThread {
+                VoxLoopForegroundService.onLiveTargetPreviewSettingChanged(this@MainActivity, enabled)
+                notifyWebViewNativeSettingsChanged()
+            }
+        }
+
+        @JavascriptInterface
+        fun selectLiveTargetOverride(peer: String): Boolean {
+            return VoxLoopForegroundService.selectLiveTargetOverride(this@MainActivity, peer)
         }
 
         @JavascriptInterface

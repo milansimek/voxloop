@@ -311,4 +311,50 @@ class BubbleCancelLayoutTest {
         assertTrue(cameraBelow.y >= cancelTopLeft.y + cancelSizePx)
         assertTrue(cameraBelow.y + cancelSizePx <= 920)
     }
+
+    @Test
+    fun quickPickStripPlacesAboveBubbleAndFlipsBelowWhenNearTopWithoutClipping() {
+        val bubbleX = 1080 - 36 - bubbleSizePx // right edge: 870
+        val stripW = 360
+        val stripH = 300
+
+        // Standard right-edge bubble: strip right-aligns to bubble and sits cleanly above it
+        val above = BubbleQuickPickLayout.computePlacement(
+            screenWidthPx = 1080,
+            safeLeftPx = 24,
+            safeTopPx = 100,
+            safeRightPx = 1056,
+            safeBottomPx = 2260,
+            bubbleX = bubbleX,
+            bubbleY = 1400,
+            bubbleSizePx = bubbleSizePx,
+            stripWidthPx = stripW,
+            stripHeightPx = stripH,
+            gapPx = gapPx,
+        )
+        assertTrue(above.alignRight)
+        assertEquals(bubbleX + bubbleSizePx - stripW, above.x)
+        assertEquals(1400 - gapPx - stripH, above.y)
+        assertTrue(above.y + stripH <= 1400)
+
+        // Bubble near top safe inset: flips cleanly below bubble without overlapping
+        val below = BubbleQuickPickLayout.computePlacement(
+            screenWidthPx = 1080,
+            safeLeftPx = 24,
+            safeTopPx = 100,
+            safeRightPx = 1056,
+            safeBottomPx = 2260,
+            bubbleX = 36,
+            bubbleY = 120,
+            bubbleSizePx = bubbleSizePx,
+            stripWidthPx = stripW,
+            stripHeightPx = stripH,
+            gapPx = gapPx,
+        )
+        assertFalse(below.alignRight)
+        assertEquals(36, below.x)
+        assertEquals(120 + bubbleSizePx + gapPx, below.y)
+        assertTrue(below.y >= 120 + bubbleSizePx)
+        assertTrue(below.y + stripH <= 2260)
+    }
 }

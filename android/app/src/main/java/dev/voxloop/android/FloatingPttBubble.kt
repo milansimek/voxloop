@@ -66,6 +66,7 @@ class FloatingPttBubble(
     private val onCameraCaptureRequested: () -> Unit = {},
     private val hasPendingScreenshotAttachment: () -> Boolean = { false },
     private val onOpenPopoverUrl: (label: String, url: String) -> Unit = { _, _ -> },
+    private val onSelectLiveTargetOverride: (peer: String) -> Unit = {},
 ) {
     private val windowManager: WindowManager? = context.getSystemService(WindowManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -100,6 +101,9 @@ class FloatingPttBubble(
     private var cameraButtonParams: WindowManager.LayoutParams? = null
     private var cameraButtonPlacement: BubbleCancelPlacement? = null
 
+    private var quickPickStripView: QuickPickTargetStripView? = null
+    private var quickPickStripParams: WindowManager.LayoutParams? = null
+
     private val density = context.resources.displayMetrics.density
     private val buttonDiameterPx = dpToPx(BUTTON_DIAMETER_DP)
     private val haloPaddingPx = dpToPx(HALO_PADDING_DP)
@@ -114,6 +118,7 @@ class FloatingPttBubble(
     private val cancelWindowSizePx = cancelButtonSizePx + cancelWindowPaddingPx * 2
     private val cancelGapPx = dpToPx(BubbleCancelLayout.GAP_DP)
     private val cameraGapPx = dpToPx(BubbleCancelLayout.CAMERA_GAP_DP)
+    private val quickPickGapPx = dpToPx(BubbleQuickPickLayout.GAP_DP)
     private val cancelTouchSlopPx = dpToPxFloat(BubbleCancelLayout.TOUCH_SLOP_DP)
 
     private val gesture = BubbleGestureController(
@@ -164,7 +169,9 @@ class FloatingPttBubble(
             layoutParams = params
             startObservingState(view)
             registerConfigCallbacks()
-            syncActionButtonsForState(VoxLoopStateBus.state.value)
+            val currentState = VoxLoopStateBus.state.value
+            syncActionButtonsForState(currentState)
+            syncQuickPickStripForState(currentState)
             true
         } catch (err: SecurityException) {
             Log.w(TAG, "Overlay permission revoked while showing PTT bubble", err)
@@ -181,6 +188,7 @@ class FloatingPttBubble(
     fun hide() {
         dismissReplyPopover(messageId = null)
         hideRecordingActionButtons()
+        hideQuickPickStrip()
         snapAnimator?.cancel()
         snapAnimator = null
         unregisterConfigCallbacks()
@@ -200,6 +208,10 @@ class FloatingPttBubble(
 
     fun refreshAppearance() {
         bubbleView?.setIdleOpacityPercent(prefs.floatingBubbleOpacity)
+    }
+
+    fun refreshQuickPickStrip() {
+        syncQuickPickStripForState(VoxLoopStateBus.state.value)
     }
 
     fun performRecordingStartHaptic() {
@@ -304,6 +316,7 @@ class FloatingPttBubble(
         // Re-align once laid out in case line wrapping changed final height/width.
         card.post { updatePopoverPosition() }
         applyPopoverTimer(transition.timer)
+        hideQuickPickStrip()
         syncActionButtonsForState(VoxLoopStateBus.state.value)
     }
 
@@ -369,7 +382,9 @@ class FloatingPttBubble(
             safeRemoveOverlayView(view, "reply popover")
         }
         if (isAttached) {
-            syncActionButtonsForState(VoxLoopStateBus.state.value)
+            val currentState = VoxLoopStateBus.state.value
+            syncActionButtonsForState(currentState)
+            syncQuickPickStripForState(currentState)
         }
     }
 
@@ -825,6 +840,179 @@ class FloatingPttBubble(
         }
     }
 
+    private fun shouldShowQuickPickStrip(state: VoxLoopServiceState): Boolean {
+        if (!isAttached || !Settings.canDrawOverlays(context)) return false
+        if (popoverView != null) return false
+        if (!VoxLoopPrefs.isLiveTargetPreviewEnabled(context)) return false
+        if (state.quickPickSessions.isEmpty()) return false
+        return state.manualRecording ||
+            (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) ||
+            state.transcribing
+    }
+
+    private fun syncQuickPickStripForState(state: VoxLoopServiceState) {
+        if (!shouldShowQuickPickStrip(state)) {
+            hideQuickPickStrip()
+            return
+        }
+        val wm = windowManager ?: return
+        val bounds = currentScreenBounds()
+        val visualBubbleX = (layoutParams?.x ?: 0) + haloPaddingPx
+        val alignRight = (visualBubbleX + buttonDiameterPx / 2) >= bounds.width / 2
+        val chips = state.quickPickSessions.take(3)
+
+        val existing = quickPickStripView
+        if (existing != null) {
+            val changed = existing.bind(
+                sessions = chips,
+                activePeer = state.liveTargetPeer,
+                locked = state.liveTargetLocked,
+                alignRight = alignRight,
+            )
+            if (changed) {
+                updateQuickPickStripPosition()
+                existing.post { updateQuickPickStripPosition() }
+            }
+            return
+        }
+
+        val strip = QuickPickTargetStripView(
+            context = context,
+            onChipSelected = { peer -> onSelectLiveTargetOverride(peer) },
+        )
+        strip.bind(
+            sessions = chips,
+            activePeer = state.liveTargetPeer,
+            locked = state.liveTargetLocked,
+            alignRight = alignRight,
+        )
+
+        val (measuredW, measuredH) = measureQuickPickStrip(strip, bounds)
+        val placement = computeQuickPickPlacement(bounds, measuredW, measuredH)
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            android.graphics.PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = placement.x
+            y = placement.y
+        }
+
+        strip.alpha = 0f
+        try {
+            wm.addView(strip, params)
+            quickPickStripView = strip
+            quickPickStripParams = params
+            strip.animate()
+                .alpha(1f)
+                .setDuration(CANCEL_APPEAR_ANIMATION_MS)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+            strip.post { updateQuickPickStripPosition() }
+        } catch (err: SecurityException) {
+            Log.w(TAG, "Overlay permission revoked while showing quick-pick target strip", err)
+        } catch (err: WindowManager.BadTokenException) {
+            Log.w(TAG, "WindowManager rejected quick-pick target strip overlay token", err)
+        } catch (err: Exception) {
+            Log.w(TAG, "Failed to attach quick-pick target strip overlay", err)
+        }
+    }
+
+    private fun hideQuickPickStrip() {
+        val view = quickPickStripView
+        quickPickStripView = null
+        quickPickStripParams = null
+        if (view != null) {
+            view.animate().cancel()
+            safeRemoveOverlayView(view, "quick-pick target strip")
+        }
+    }
+
+    private fun updateQuickPickStripPosition() {
+        val strip = quickPickStripView ?: return
+        val params = quickPickStripParams ?: return
+        if (!strip.isAttachedToWindow) return
+        val bounds = currentScreenBounds()
+        val visualBubbleX = (layoutParams?.x ?: 0) + haloPaddingPx
+        val alignRight = (visualBubbleX + buttonDiameterPx / 2) >= bounds.width / 2
+        strip.updateAlignment(alignRight)
+        val (w, h) = measureQuickPickStrip(strip, bounds)
+        val placement = computeQuickPickPlacement(bounds, w, h)
+        if (params.x != placement.x || params.y != placement.y) {
+            params.x = placement.x
+            params.y = placement.y
+            safeUpdateQuickPickLayout(strip, params)
+        }
+    }
+
+    private fun measureQuickPickStrip(strip: View, bounds: ScreenBounds): Pair<Int, Int> {
+        val maxWidthPx = (bounds.width - bounds.leftInset - bounds.rightInset - popoverSafeMarginPx * 2)
+            .coerceAtLeast(1)
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(maxWidthPx, View.MeasureSpec.AT_MOST)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        strip.measure(widthSpec, heightSpec)
+        return strip.measuredWidth.coerceAtLeast(1) to strip.measuredHeight.coerceAtLeast(1)
+    }
+
+    private fun computeQuickPickPlacement(
+        bounds: ScreenBounds,
+        stripWidthPx: Int,
+        stripHeightPx: Int,
+    ): BubbleQuickPickPlacement {
+        val bParams = layoutParams
+        val visualBubbleX = (bParams?.x ?: 0) + haloPaddingPx
+        val visualBubbleY = (bParams?.y ?: 0) + haloPaddingPx
+        val cancelY = cancelButtonPlacement?.y
+        val cameraY = cameraButtonPlacement?.y
+        val occupiedTop = minOf(
+            visualBubbleY,
+            cancelY ?: visualBubbleY,
+            cameraY ?: visualBubbleY,
+        )
+        val occupiedBottom = maxOf(
+            visualBubbleY + buttonDiameterPx,
+            cancelY?.plus(cancelButtonSizePx) ?: (visualBubbleY + buttonDiameterPx),
+            cameraY?.plus(cancelButtonSizePx) ?: (visualBubbleY + buttonDiameterPx),
+        )
+        return BubbleQuickPickLayout.computePlacement(
+            screenWidthPx = bounds.width,
+            safeLeftPx = bounds.leftInset + popoverSafeMarginPx,
+            safeTopPx = bounds.topInset + popoverSafeMarginPx,
+            safeRightPx = bounds.width - bounds.rightInset - popoverSafeMarginPx,
+            safeBottomPx = bounds.height - bounds.bottomInset - popoverSafeMarginPx,
+            bubbleX = visualBubbleX,
+            bubbleY = visualBubbleY,
+            bubbleSizePx = buttonDiameterPx,
+            stripWidthPx = stripWidthPx,
+            stripHeightPx = stripHeightPx,
+            gapPx = quickPickGapPx,
+            occupiedTopPx = occupiedTop,
+            occupiedBottomPx = occupiedBottom,
+        )
+    }
+
+    private fun safeUpdateQuickPickLayout(view: View, params: WindowManager.LayoutParams) {
+        val wm = windowManager ?: return
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (err: SecurityException) {
+            Log.w(TAG, "Overlay permission revoked during quick-pick strip update", err)
+            hideQuickPickStrip()
+        } catch (err: WindowManager.BadTokenException) {
+            Log.w(TAG, "Invalid overlay token during quick-pick strip update", err)
+            hideQuickPickStrip()
+        } catch (_: IllegalArgumentException) {
+            // Already detached.
+        } catch (err: Exception) {
+            Log.w(TAG, "Unexpected error during quick-pick strip layout update", err)
+            hideQuickPickStrip()
+        }
+    }
+
     private fun computeCancelPlacement(bounds: ScreenBounds): BubbleCancelPlacement {
         val bParams = layoutParams
         val visualBubbleX = (bParams?.x ?: 0) + haloPaddingPx
@@ -1005,6 +1193,7 @@ class FloatingPttBubble(
         safeUpdateLayout(view, params)
         updatePopoverPosition()
         updateRecordingActionButtonPositions()
+        updateQuickPickStripPosition()
     }
 
     private fun snapToNearestEdgeAndPersist() {
@@ -1029,6 +1218,7 @@ class FloatingPttBubble(
         if (startX == target.x && startY == target.y) {
             updatePopoverPosition()
             updateRecordingActionButtonPositions()
+            updateQuickPickStripPosition()
             return
         }
         snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -1043,6 +1233,7 @@ class FloatingPttBubble(
                 safeUpdateLayout(curView, curParams)
                 updatePopoverPosition()
                 updateRecordingActionButtonPositions()
+                updateQuickPickStripPosition()
             }
             start()
         }
@@ -1068,6 +1259,7 @@ class FloatingPttBubble(
         safeUpdateLayout(view, params)
         updatePopoverPosition()
         updateRecordingActionButtonPositions()
+        updateQuickPickStripPosition()
     }
 
     private fun safeUpdateLayout(view: View, params: WindowManager.LayoutParams) {
@@ -1097,6 +1289,7 @@ class FloatingPttBubble(
             VoxLoopStateBus.state.collect { state ->
                 view.updateFromState(state)
                 syncActionButtonsForState(state)
+                syncQuickPickStripForState(state)
             }
         }
     }
@@ -2150,4 +2343,119 @@ private class CameraBubbleButtonView(
         private const val ACTIVE_SCALE = 1.10f
         private const val HIGHLIGHT_ANIMATION_MS = 110L
     }
+}
+
+/**
+ * Compact floating strip of up to 3 rounded pill chips anchored near the PTT bubble during
+ * active speech/transcription so the user sees the predicted target live and can tap any
+ * chip to lock a manual routing override. Uses clean uniform borders only (no side/top/bottom
+ * accent bars).
+ */
+private class QuickPickTargetStripView(
+    context: Context,
+    private val onChipSelected: (peer: String) -> Unit,
+) : LinearLayout(context) {
+
+    private val density = context.resources.displayMetrics.density
+    private val chipSpacingPx = dpToPx(BubbleQuickPickLayout.CHIP_SPACING_DP)
+    private val maxChipWidthPx = dpToPx(BubbleQuickPickLayout.MAX_CHIP_WIDTH_DP)
+
+    private var boundSessions: List<QuickPickSession> = emptyList()
+    private var boundActivePeer: String? = null
+    private var boundLocked: Boolean = false
+    private var boundAlignRight: Boolean = true
+
+    init {
+        orientation = VERTICAL
+        gravity = Gravity.END
+        clipChildren = false
+        clipToPadding = false
+    }
+
+    fun updateAlignment(alignRight: Boolean) {
+        if (boundAlignRight != alignRight) {
+            boundAlignRight = alignRight
+            gravity = if (alignRight) Gravity.END else Gravity.START
+            requestLayout()
+        }
+    }
+
+    fun bind(
+        sessions: List<QuickPickSession>,
+        activePeer: String?,
+        locked: Boolean,
+        alignRight: Boolean,
+    ): Boolean {
+        val limited = sessions.take(3)
+        if (limited == boundSessions &&
+            activePeer == boundActivePeer &&
+            locked == boundLocked &&
+            alignRight == boundAlignRight &&
+            childCount == limited.size
+        ) {
+            return false
+        }
+        boundSessions = limited
+        boundActivePeer = activePeer
+        boundLocked = locked
+        boundAlignRight = alignRight
+        gravity = if (alignRight) Gravity.END else Gravity.START
+
+        removeAllViews()
+        limited.forEachIndexed { index, session ->
+            val isActive = session.peer == activePeer
+            val chip = TextView(context).apply {
+                layoutParams = LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    if (index > 0) topMargin = chipSpacingPx
+                }
+                val prefix = when {
+                    isActive && locked -> "✓ "
+                    isActive -> "→ "
+                    else -> ""
+                }
+                text = "$prefix${session.label}"
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = maxChipWidthPx
+                minHeight = dpToPx(30f)
+                gravity = Gravity.CENTER_VERTICAL
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = if (isActive) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (isActive) Color.parseColor("#FFF7ED") else Color.WHITE)
+                setPadding(dpToPx(11f), dpToPx(5f), dpToPx(11f), dpToPx(5f))
+                elevation = dpToPxFloat(6f)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dpToPxFloat(999f)
+                    if (isActive) {
+                        setColor(Color.parseColor("#EB3B1C0E"))
+                        setStroke(dpToPx(1.5f), Color.parseColor("#FF6B35"))
+                    } else {
+                        setColor(Color.parseColor("#EB1C2028"))
+                        setStroke(dpToPx(1f), Color.parseColor("#40FFFFFF"))
+                    }
+                }
+                isClickable = true
+                isFocusable = false
+                contentDescription = "Route voice message to ${session.label}"
+                setOnClickListener { v ->
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onChipSelected(session.peer)
+                }
+            }
+            addView(chip)
+        }
+        return true
+    }
+
+    private fun dpToPx(dp: Float): Int = dpToPxFloat(dp).roundToInt()
+
+    private fun dpToPxFloat(dp: Float): Float = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        dp,
+        context.resources.displayMetrics,
+    ).coerceAtLeast(dp * density)
 }

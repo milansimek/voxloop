@@ -38,6 +38,7 @@ class NativeSettingsBridgeTest {
         assertTrue(json.getBoolean("floatingBubbleEnabled"))
         assertEquals(60, json.getInt("floatingBubbleOpacity"))
         assertFalse(json.getBoolean("bubbleReplyPopoverEnabled"))
+        assertTrue(json.getBoolean("liveTargetPreviewEnabled"))
         assertFalse(json.getBoolean("allowRemoteOpen"))
         assertTrue(json.getBoolean("backgroundServiceEnabled"))
         assertEquals(2500L, json.getLong("silenceTimeoutMs"))
@@ -100,6 +101,10 @@ class NativeSettingsBridgeTest {
             NativeSettingsBridgeLogic.applyUpdate(prefs, "bubbleReplyPopoverEnabled", "false"),
         )
         assertEquals(
+            NativeSettingUpdateResult.Applied(NativeSettingKey.LIVE_TARGET_PREVIEW_ENABLED, boolValue = false),
+            NativeSettingsBridgeLogic.applyUpdate(prefs, "liveTargetPreviewEnabled", "false"),
+        )
+        assertEquals(
             NativeSettingUpdateResult.Applied(NativeSettingKey.ALLOW_REMOTE_OPEN, boolValue = false),
             NativeSettingsBridgeLogic.applyUpdate(prefs, "allowRemoteOpen", "false"),
         )
@@ -122,6 +127,7 @@ class NativeSettingsBridgeTest {
         assertFalse(reloaded.pauseDuringMediaPlayback)
         assertFalse(reloaded.floatingBubbleEnabled)
         assertFalse(reloaded.bubbleReplyPopoverEnabled)
+        assertFalse(reloaded.liveTargetPreviewEnabled)
         assertFalse(reloaded.allowRemoteOpen)
         assertFalse(reloaded.backgroundServiceEnabled)
         assertFalse(reloaded.alwaysListening)
@@ -133,6 +139,7 @@ class NativeSettingsBridgeTest {
         assertTrue(NativeSettingsBridgeLogic.applyUpdate(reloaded, "pauseDuringMediaPlayback", "true") is NativeSettingUpdateResult.Applied)
         assertTrue(NativeSettingsBridgeLogic.applyUpdate(reloaded, "floatingBubbleEnabled", "true") is NativeSettingUpdateResult.Applied)
         assertTrue(NativeSettingsBridgeLogic.applyUpdate(reloaded, "bubbleReplyPopoverEnabled", "true") is NativeSettingUpdateResult.Applied)
+        assertTrue(NativeSettingsBridgeLogic.applyUpdate(reloaded, "liveTargetPreviewEnabled", "true") is NativeSettingUpdateResult.Applied)
         assertTrue(NativeSettingsBridgeLogic.applyUpdate(reloaded, "allowRemoteOpen", "true") is NativeSettingUpdateResult.Applied)
         assertTrue(NativeSettingsBridgeLogic.applyUpdate(reloaded, "backgroundServiceEnabled", "true") is NativeSettingUpdateResult.Applied)
 
@@ -146,6 +153,7 @@ class NativeSettingsBridgeTest {
         assertTrue(serialized.getBoolean("pauseDuringMediaPlayback"))
         assertTrue(serialized.getBoolean("floatingBubbleEnabled"))
         assertTrue(serialized.getBoolean("bubbleReplyPopoverEnabled"))
+        assertTrue(serialized.getBoolean("liveTargetPreviewEnabled"))
         assertTrue(serialized.getBoolean("allowRemoteOpen"))
         assertTrue(serialized.getBoolean("backgroundServiceEnabled"))
     }

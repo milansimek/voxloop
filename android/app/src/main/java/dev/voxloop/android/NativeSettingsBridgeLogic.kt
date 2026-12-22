@@ -17,6 +17,7 @@ enum class NativeSettingKey(val wireKey: String) {
     FLOATING_BUBBLE_ENABLED("floatingBubbleEnabled"),
     FLOATING_BUBBLE_OPACITY("floatingBubbleOpacity"),
     BUBBLE_REPLY_POPOVER_ENABLED("bubbleReplyPopoverEnabled"),
+    LIVE_TARGET_PREVIEW_ENABLED("liveTargetPreviewEnabled"),
     ALLOW_REMOTE_OPEN("allowRemoteOpen"),
     BACKGROUND_SERVICE_ENABLED("backgroundServiceEnabled"),
     SILENCE_TIMEOUT_MS("silenceTimeoutMs"),
@@ -79,6 +80,7 @@ object NativeSettingsBridgeLogic {
             .put("floatingBubbleEnabled", prefs.floatingBubbleEnabled && permissions.overlay)
             .put("floatingBubbleOpacity", prefs.floatingBubbleOpacity)
             .put("bubbleReplyPopoverEnabled", prefs.bubbleReplyPopoverEnabled)
+            .put("liveTargetPreviewEnabled", prefs.liveTargetPreviewEnabled)
             .put("allowRemoteOpen", prefs.allowRemoteOpen)
             .put("backgroundServiceEnabled", prefs.backgroundServiceEnabled)
             .put("silenceTimeoutMs", prefs.silenceTimeoutMs)
@@ -120,6 +122,11 @@ object NativeSettingsBridgeLogic {
             NativeSettingKey.BUBBLE_REPLY_POPOVER_ENABLED -> {
                 val parsed = parseBooleanStrict(trimmed) ?: return NativeSettingUpdateResult.Rejected
                 prefs.bubbleReplyPopoverEnabled = parsed
+                NativeSettingUpdateResult.Applied(key, boolValue = parsed)
+            }
+            NativeSettingKey.LIVE_TARGET_PREVIEW_ENABLED -> {
+                val parsed = parseBooleanStrict(trimmed) ?: return NativeSettingUpdateResult.Rejected
+                prefs.liveTargetPreviewEnabled = parsed
                 NativeSettingUpdateResult.Applied(key, boolValue = parsed)
             }
             NativeSettingKey.ALLOW_REMOTE_OPEN -> {

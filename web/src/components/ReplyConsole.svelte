@@ -6,7 +6,7 @@
   } from '../lib/androidBridge';
   import { formatTime, type AudioQueue } from '../lib/audio.svelte';
   import { formatMatchReason, type PttController } from '../lib/ptt.svelte';
-  import type { VoxLoopStore } from '../lib/store.svelte';
+  import { selectRecentQuickPickSessions, type VoxLoopStore } from '../lib/store.svelte';
   import { isTauri, openExternalUrl } from '../lib/tauri';
   import {
     MAX_PENDING_ATTACHMENTS,
@@ -193,6 +193,16 @@
     return session.peer;
   }
 
+  function quickPickLabel(session: RoutableSession): string {
+    const nick = session.nickname?.trim() || store.sessionNicknames[session.peer]?.trim();
+    if (nick) return nick;
+    const title = session.title?.trim();
+    if (title) return title;
+    const project = session.project?.trim();
+    if (project && project !== session.peer) return project;
+    return session.peer;
+  }
+
   const exampleCallsign = $derived.by(() => {
     const withNick = store.sessions.find((s) => s.nickname?.trim());
     return withNick?.nickname?.trim() || 'Alex';
@@ -370,10 +380,43 @@
         store.handsFreePhase === 'sending'),
   );
   const canCancelHandsFree = $derived(webHandsFreeActive || nativeVadActive);
+  const activeLiveTargetPeer = $derived.by((): string | null => {
+    if (store.liveTargetPeer) return store.liveTargetPeer;
+    if (store.nativeAndroidRuntime && nativeState?.liveTargetPeer) {
+      return nativeState.liveTargetPeer;
+    }
+    return null;
+  });
+  const activeLiveTargetLabel = $derived.by((): string | null => {
+    if (store.liveTargetLabel) return store.liveTargetLabel;
+    if (store.nativeAndroidRuntime && nativeState?.liveTargetLabel) {
+      return nativeState.liveTargetLabel;
+    }
+    return null;
+  });
+  const isLiveTargetLocked = $derived(
+    store.liveTargetSource === 'manual' ||
+      (store.nativeAndroidRuntime && Boolean(nativeState?.liveTargetLocked)),
+  );
+  const liveQuickPickSessions = $derived(
+    selectRecentQuickPickSessions(
+      store.sessions,
+      store.messages,
+      store.dispatches,
+      activeLiveTargetPeer,
+      store.sessionNicknames,
+      3,
+    ),
+  );
+  const showLiveTargets = $derived(
+    store.settings.liveTargetPreview &&
+      (webHandsFreeActive || nativeVadActive) &&
+      liveQuickPickSessions.length > 0,
+  );
   const showHandsFreeBar = $derived(
     store.nativeAndroidRuntime
       ? nativeVadActive || Boolean(store.handsFreeNotice)
-      : vad.active || Boolean(store.handsFreeNotice),
+      : vad.active || webHandsFreeActive || Boolean(store.handsFreeNotice),
   );
 
   const handsFreeStatus = $derived.by((): {
@@ -802,6 +845,15 @@
             <span>Cancel</span>
           </button>
         {/if}
+        {#if store.settings.liveTargetPreview && (webHandsFreeActive || nativeVadActive) && !showLiveTargets && activeLiveTargetLabel}
+          <span
+            class="vi-hf-target-pill"
+            data-locked={isLiveTargetLocked ? 'true' : undefined}
+            title={`Target: ${activeLiveTargetLabel}`}
+          >
+            → {activeLiveTargetLabel}
+          </span>
+        {/if}
         {#if store.stickyTarget}
           <span
             class="vi-sticky-pill"
@@ -841,6 +893,39 @@
         {/if}
       </div>
     </div>
+    {#if showLiveTargets}
+      <div class="vi-live-targets" role="group" aria-label="Live target quick-pick">
+        <span class="vi-live-targets-label">Target</span>
+        <div class="vi-live-targets-chips">
+          {#each liveQuickPickSessions as session (sessionKey(session))}
+            {@const isTarget = activeLiveTargetPeer === session.peer}
+            <button
+              type="button"
+              class="vi-live-target-chip"
+              aria-pressed={isTarget}
+              data-locked={isTarget && isLiveTargetLocked ? 'true' : undefined}
+              title={isTarget
+                ? isLiveTargetLocked
+                  ? `Locked target: ${sessionLabel(session)}`
+                  : `Predicted target: ${sessionLabel(session)} — tap to lock`
+                : `Send this utterance to ${sessionLabel(session)}`}
+              onclick={() => store.setLiveTargetOverride(session)}
+            >
+              {#if isTarget}
+                <span class="vi-live-target-arrow" aria-hidden="true">→</span>
+              {:else}
+                <span
+                  class="vi-session-dot"
+                  data-listening={session.listening}
+                  aria-hidden="true"
+                ></span>
+              {/if}
+              <span class="vi-live-target-name">{quickPickLabel(session)}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/if}
   {:else if showStickyBar && store.stickyTarget}
     <div class="vi-sticky-bar" role="status" aria-live="polite">
       <span

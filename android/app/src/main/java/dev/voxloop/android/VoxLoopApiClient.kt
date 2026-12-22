@@ -14,6 +14,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
@@ -164,8 +165,9 @@ class VoxLoopApiClient internal constructor(
         token: String,
         wavBytes: ByteArray,
         isPtt: Boolean = false,
+        verifySpeaker: Boolean = true,
     ): TranscribeResult {
-        val url = "${serverUrl.trimEnd('/')}$API_PREFIX/transcribe?strip_fillers=true&verify_speaker=true&is_ptt=$isPtt"
+        val url = "${serverUrl.trimEnd('/')}$API_PREFIX/transcribe?strip_fillers=true&verify_speaker=$verifySpeaker&is_ptt=$isPtt"
         val multipart = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart(
@@ -309,6 +311,21 @@ class VoxLoopApiClient internal constructor(
         return match.takeIf { it.explicitAddress }
     }
 
+    fun listSessions(
+        serverUrl: String,
+        token: String,
+    ): List<CachedSessionInfo> {
+        val req = requestBuilder("${serverUrl.trimEnd('/')}$API_PREFIX/sessions", token)
+            .get()
+            .build()
+        apiClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return emptyList()
+            val raw = resp.body?.string().orEmpty()
+            if (raw.isBlank()) return emptyList()
+            return parseSessionsResponse(raw)
+        }
+    }
+
     fun findSessionSource(
         serverUrl: String,
         token: String,
@@ -316,23 +333,10 @@ class VoxLoopApiClient internal constructor(
     ): String? {
         val trimmedPeer = peer.trim()
         if (trimmedPeer.isEmpty()) return null
-        val req = requestBuilder("${serverUrl.trimEnd('/')}$API_PREFIX/sessions", token)
-            .get()
-            .build()
-        apiClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            val raw = resp.body?.string().orEmpty()
-            if (raw.isBlank()) return null
-            val sessions = JSONArray(raw)
-            for (i in 0 until sessions.length()) {
-                val obj = sessions.optJSONObject(i) ?: continue
-                if (optNonNullString(obj, "peer") == trimmedPeer) {
-                    val src = optNonNullString(obj, "source")
-                    if (src.isNotEmpty()) return src
-                }
-            }
-            return null
-        }
+        return listSessions(serverUrl, token)
+            .firstOrNull { it.peer == trimmedPeer }
+            ?.source
+            ?.takeIf { it.isNotEmpty() }
     }
 
     fun sendDispatch(
@@ -498,6 +502,34 @@ class VoxLoopApiClient internal constructor(
                 cleanedBody = cleaned,
                 explicitAddress = explicit,
             )
+        }
+
+        internal fun parseSessionsResponse(raw: String): List<CachedSessionInfo> {
+            val sessions = JSONArray(raw)
+            val result = ArrayList<CachedSessionInfo>(sessions.length())
+            for (i in 0 until sessions.length()) {
+                val obj = sessions.optJSONObject(i) ?: continue
+                val peer = optNonNullString(obj, "peer")
+                if (peer.isEmpty()) continue
+                val lastSeenRaw = optNonNullString(obj, "last_seen_at")
+                val lastSeenAtMs = if (lastSeenRaw.isNotEmpty()) {
+                    runCatching { Instant.parse(lastSeenRaw).toEpochMilli() }.getOrDefault(0L)
+                } else {
+                    0L
+                }
+                result.add(
+                    CachedSessionInfo(
+                        peer = peer,
+                        source = optNonNullString(obj, "source").ifEmpty { null },
+                        nickname = optNonNullString(obj, "nickname").ifEmpty { null },
+                        title = optNonNullString(obj, "title").ifEmpty { null },
+                        project = optNonNullString(obj, "project").ifEmpty { null },
+                        listening = obj.optBoolean("listening", true),
+                        lastSeenAtMs = lastSeenAtMs,
+                    ),
+                )
+            }
+            return result
         }
 
         private fun optNonNullString(obj: JSONObject, key: String): String {

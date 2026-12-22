@@ -306,6 +306,7 @@ class ContinuousVadRecorder(
     private val onError: (String) -> Unit,
     private val onInterrupted: (reason: String) -> Unit = {},
     private val onAudioActive: () -> Unit = {},
+    private val onEarlySpeechSample: (wavBytes: ByteArray) -> Unit = {},
 ) {
     private sealed class FrameReadOutcome {
         data class Samples(val count: Int) : FrameReadOutcome()
@@ -646,6 +647,33 @@ class ContinuousVadRecorder(
                             recordRmsSample(vad.currentLastFrameRms)
                         }
 
+                        val earlyProbe = result.earlyProbePcm
+                        if (earlyProbe != null &&
+                            earlyProbe.isNotEmpty() &&
+                            sessionGuard.isSessionActive(mySessionId)
+                        ) {
+                            Thread(
+                                {
+                                    runCatching {
+                                        if (!sessionGuard.isSessionActive(mySessionId)) return@runCatching
+                                        val wav = WavEncoder.encodePcm16MonoWav(
+                                            earlyProbe,
+                                            VadStateMachine.SAMPLE_RATE_HZ,
+                                        )
+                                        if (sessionGuard.isSessionActive(mySessionId)) {
+                                            onEarlySpeechSample(wav)
+                                        }
+                                    }.onFailure { err ->
+                                        Log.d(TAG, "Early speech probe dispatch skipped", err)
+                                    }
+                                },
+                                "voxloop-vad-early-probe",
+                            ).apply {
+                                isDaemon = true
+                                start()
+                            }
+                        }
+
                         val utterance = result.completedUtterancePcm
                         if (utterance != null &&
                             utterance.isNotEmpty() &&
@@ -839,6 +867,7 @@ class ManualPttRecorder(
     private val onLevelUpdate: (micLevel: Float) -> Unit,
     private val onMaxDurationReached: (pcm: ShortArray) -> Unit,
     private val onError: (String) -> Unit,
+    private val onEarlySpeechSample: (wavBytes: ByteArray) -> Unit = {},
 ) {
     private val running = AtomicBoolean(false)
     private val chunksLock = Any()
@@ -895,6 +924,7 @@ class ManualPttRecorder(
             {
                 Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
                 var lastUiEmitMs = 0L
+                var earlyProbeEmitted = false
                 var reachedCap = false
                 var errorToReport: String? = null
 
@@ -919,6 +949,33 @@ class ManualPttRecorder(
                             capturedChunks.add(chunk)
                             capturedSampleCount += chunk.size
                             capturedSampleCount
+                        }
+
+                        if (!earlyProbeEmitted && totalSamples >= EARLY_PROBE_SAMPLES) {
+                            earlyProbeEmitted = true
+                            val snapshot = snapshotCapturedPcm()
+                            if (snapshot.isNotEmpty()) {
+                                Thread(
+                                    {
+                                        runCatching {
+                                            if (!running.get()) return@runCatching
+                                            val wav = WavEncoder.encodePcm16MonoWav(
+                                                snapshot,
+                                                VadStateMachine.SAMPLE_RATE_HZ,
+                                            )
+                                            if (running.get()) {
+                                                onEarlySpeechSample(wav)
+                                            }
+                                        }.onFailure { err ->
+                                            Log.d(TAG, "Manual PTT early probe skipped", err)
+                                        }
+                                    },
+                                    "voxloop-ptt-early-probe",
+                                ).apply {
+                                    isDaemon = true
+                                    start()
+                                }
+                            }
                         }
 
                         val nowMs = SystemClock.elapsedRealtime()
@@ -1011,6 +1068,19 @@ class ManualPttRecorder(
         }
     }
 
+    private fun snapshotCapturedPcm(): ShortArray {
+        return synchronized(chunksLock) {
+            if (capturedSampleCount <= 0) return@synchronized ShortArray(0)
+            val out = ShortArray(capturedSampleCount)
+            var offset = 0
+            for (chunk in capturedChunks) {
+                chunk.copyInto(out, offset)
+                offset += chunk.size
+            }
+            out
+        }
+    }
+
     private fun drainCapturedPcm(): ShortArray {
         return synchronized(chunksLock) {
             if (capturedSampleCount <= 0) {
@@ -1059,5 +1129,7 @@ class ManualPttRecorder(
         private const val TAG = "ManualPttRecorder"
         private const val UI_UPDATE_INTERVAL_MS = 55L
         const val DEFAULT_RELEASE_TAIL_MS = 220L
+        private const val EARLY_PROBE_SAMPLES =
+            ((VadStateMachine.SAMPLE_RATE_HZ.toLong() * VadStateMachine.EARLY_PROBE_SPEECH_MS) / 1000L).toInt()
     }
 }

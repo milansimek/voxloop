@@ -20,6 +20,7 @@ const ECHO_GATE_FLUSH_MIN_MS = 350;
 const MAX_UTTERANCE_MS = 180_000;
 const TRAILING_SILENCE_KEEP_MS = 260;
 const MIN_UTTERANCE_MS = 220;
+const EARLY_PROBE_MS = 1600;
 const GET_USER_MEDIA_TIMEOUT_MS = 6000;
 const EXTERNAL_RESUME_DELAY_MS = 220;
 const GATE_POLL_INTERVAL_MS = 120;
@@ -430,6 +431,7 @@ export interface ContinuousVadHooks {
   getSensitivity: () => HandsFreeSensitivity;
   isAgentSpeaking: () => boolean;
   onSpeechStart?: () => void;
+  onEarlySpeechSample?: (wavBlob: Blob) => void;
   onSpeechCancel?: () => void;
   onUtterance: (wavBlob: Blob) => void;
 }
@@ -457,6 +459,7 @@ export class ContinuousVadEngine {
   private speechFrames: Float32Array[] = [];
   private speechDurationMs = 0;
   private silenceMs = 0;
+  private earlyProbeEmitted = false;
   private noiseFloor = 0.008;
   private echoGateUntil = 0;
   private cancelCooldownUntil = 0;
@@ -698,6 +701,7 @@ export class ContinuousVadEngine {
           this.speechDurationMs = this.onsetMs;
           this.speakingMs = this.onsetMs;
           this.silenceMs = 0;
+          this.earlyProbeEmitted = false;
           this.preRollFrames = [];
           this.preRollSamples = 0;
           this.onsetFrames = [];
@@ -734,7 +738,20 @@ export class ContinuousVadEngine {
       }
 
       const targetSilenceMs = this.hooks.getSilenceMs();
-      if (this.silenceMs >= targetSilenceMs || this.speechDurationMs >= MAX_UTTERANCE_MS) {
+      const willFinalize =
+        this.silenceMs >= targetSilenceMs || this.speechDurationMs >= MAX_UTTERANCE_MS;
+      if (
+        !willFinalize &&
+        !this.earlyProbeEmitted &&
+        this.speechDurationMs >= EARLY_PROBE_MS &&
+        this.hooks.onEarlySpeechSample
+      ) {
+        this.earlyProbeEmitted = true;
+        const probeBlob = encodeMonoWav16k(this.speechFrames.slice(), this.sampleRate);
+        this.hooks.onEarlySpeechSample(probeBlob);
+      }
+
+      if (willFinalize) {
         this.finalizeUtterance(frameMs);
       }
     }
@@ -775,6 +792,7 @@ export class ContinuousVadEngine {
     this.speechDurationMs = 0;
     this.speakingMs = 0;
     this.silenceMs = 0;
+    this.earlyProbeEmitted = false;
     this.preRollFrames = [];
     this.preRollSamples = 0;
     this.onsetFrames = [];
@@ -821,6 +839,7 @@ export class ContinuousVadEngine {
     this.speechDurationMs = 0;
     this.speakingMs = 0;
     this.silenceMs = 0;
+    this.earlyProbeEmitted = false;
   }
 
   private startGatePoller(): void {

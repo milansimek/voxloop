@@ -15,6 +15,7 @@ data class VadFrameResult(
     val phase: VadPhase,
     val micLevel: Float,
     val completedUtterancePcm: ShortArray? = null,
+    val earlyProbePcm: ShortArray? = null,
 )
 
 /**
@@ -47,6 +48,7 @@ class VadStateMachine(
     private var trailingSilenceMs = 0L
     private var utteranceDurationMs = 0L
     private var speechDurationMs = 0L
+    private var earlyProbeEmitted = false
 
     @Volatile private var ttsPlaying = false
     @Volatile private var ttsEndedAtMs = 0L
@@ -134,6 +136,7 @@ class VadStateMachine(
         trailingSilenceMs = 0L
         utteranceDurationMs = 0L
         speechDurationMs = 0L
+        earlyProbeEmitted = false
     }
 
     /**
@@ -205,6 +208,7 @@ class VadStateMachine(
                 if (onsetActiveFrames >= ONSET_CONFIRM_FRAMES) {
                     // Speech confirmed: stitch pre-roll + onset frames into active utterance.
                     speaking = true
+                    earlyProbeEmitted = false
                     trailingSilenceMs = 0L
                     speechDurationMs = onsetActiveFrames * FRAME_DURATION_MS
                     utteranceFrames.clear()
@@ -266,8 +270,36 @@ class VadStateMachine(
             )
         }
 
+        val earlyProbe = if (!earlyProbeEmitted && speechDurationMs >= EARLY_PROBE_SPEECH_MS) {
+            earlyProbeEmitted = true
+            snapshotUtteranceLocked()
+        } else {
+            null
+        }
+
         lastPhase = VadPhase.SPEAKING
-        VadFrameResult(phase = VadPhase.SPEAKING, micLevel = normalizedLevel)
+        VadFrameResult(
+            phase = VadPhase.SPEAKING,
+            micLevel = normalizedLevel,
+            earlyProbePcm = earlyProbe,
+        )
+    }
+
+    private fun snapshotUtteranceLocked(): ShortArray {
+        val totalFrames = utteranceFrames.size
+        if (totalFrames == 0) return ShortArray(0)
+        var totalSamples = 0
+        for (i in 0 until totalFrames) {
+            totalSamples += utteranceFrames[i].size
+        }
+        val out = ShortArray(totalSamples)
+        var offset = 0
+        for (i in 0 until totalFrames) {
+            val chunk = utteranceFrames[i]
+            chunk.copyInto(out, offset)
+            offset += chunk.size
+        }
+        return out
     }
 
     private fun pushPreRollLocked(frame: ShortArray) {
@@ -316,6 +348,7 @@ class VadStateMachine(
         const val SPEECH_ONSET_MS = 100L
         const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 5 frames
         const val MIN_UTTERANCE_MS = 320L
+        const val EARLY_PROBE_SPEECH_MS = 1_600L
         const val MAX_UTTERANCE_MS = 180_000L
         const val TTS_ECHO_COOLDOWN_MS = 450L
         const val DEFAULT_CANCEL_COOLDOWN_MS = 550L

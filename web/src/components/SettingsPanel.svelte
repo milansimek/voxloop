@@ -4,6 +4,7 @@
     canOpenNativeAndroidSettings,
     hasFullAndroidSettingsBridge,
     openAndroidNativeSettings,
+    readAndroidNativeLiveTargetPreview,
     readAndroidNativeSettings,
     requestAndroidPermission,
     writeAndroidNativeSetting,
@@ -99,6 +100,7 @@
   let androidBridgeFull = $state(false);
   let androidLegacySettingsAvailable = $state(false);
   let androidSettings = $state<AndroidNativeSettings | null>(null);
+  let androidLiveTargetPreview = $state<boolean | null>(null);
 
   let speakerCaptureMode = $state<'idle' | 'enroll' | 'verify'>('idle');
   let speakerRemainingMs = $state(0);
@@ -179,6 +181,12 @@
     }
     return store.settings.handsFreeSensitivity;
   });
+
+  const effectiveLiveTargetPreview = $derived(
+    store.nativeAndroidRuntime && androidLiveTargetPreview !== null
+      ? androidLiveTargetPreview
+      : store.settings.liveTargetPreview,
+  );
 
   const VOICE_PROVIDER_OPTIONS: ReadonlyArray<{
     value: VoiceProviderPreference;
@@ -561,6 +569,15 @@
     } else {
       androidSettings = null;
     }
+    if (store.nativeAndroidRuntime) {
+      const nativePreview = readAndroidNativeLiveTargetPreview();
+      androidLiveTargetPreview = nativePreview;
+      if (nativePreview !== null && nativePreview !== store.settings.liveTargetPreview) {
+        store.updateSettings({ liveTargetPreview: nativePreview });
+      }
+    } else {
+      androidLiveTargetPreview = null;
+    }
   }
 
   function updateNativeSetting(
@@ -597,6 +614,13 @@
     store.updateSettings({ handsFreeSensitivity: level });
     if (androidBridgeFull) {
       updateNativeSetting('vadSensitivity', level);
+    }
+  }
+
+  function handleSetLiveTargetPreview(enabled: boolean) {
+    store.updateSettings({ liveTargetPreview: enabled });
+    if (store.nativeAndroidRuntime) {
+      androidLiveTargetPreview = readAndroidNativeLiveTargetPreview() ?? enabled;
     }
   }
 
@@ -1878,6 +1902,29 @@
                   </button>
                 {/each}
               </div>
+            </div>
+
+            <div class="vi-monitor-section">
+              <div class="vi-monitor-head">
+                <span>Live target preview & quick-pick</span>
+              </div>
+              <div class="vi-seg" role="group" aria-label="Live target preview & quick-pick">
+                <button
+                  type="button"
+                  aria-pressed={effectiveLiveTargetPreview}
+                  onclick={() => handleSetLiveTargetPreview(true)}
+                >
+                  On
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={!effectiveLiveTargetPreview}
+                  onclick={() => handleSetLiveTargetPreview(false)}
+                >
+                  Off
+                </button>
+              </div>
+              <span class="vi-sub-row">Detect target session ~1.5s into speech and show 3 quick-pick session chips while speaking.</span>
             </div>
 
             {#if store.nativeAndroidRuntime && !androidBridgeFull}

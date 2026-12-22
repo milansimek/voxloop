@@ -193,6 +193,23 @@ class VoxLoopPrefsTest {
     }
 
     @Test
+    fun liveTargetPreviewEnabledDefaultsTrueAndPersistsAcrossRestarts() {
+        val backing = InMemorySharedPreferences()
+        val firstSession = VoxLoopPrefs(backing)
+
+        assertTrue(firstSession.liveTargetPreviewEnabled)
+
+        firstSession.liveTargetPreviewEnabled = false
+        assertFalse(firstSession.liveTargetPreviewEnabled)
+
+        val secondSession = VoxLoopPrefs(backing)
+        assertFalse(secondSession.liveTargetPreviewEnabled)
+
+        secondSession.liveTargetPreviewEnabled = true
+        assertTrue(VoxLoopPrefs(backing).liveTargetPreviewEnabled)
+    }
+
+    @Test
     fun playbackRateDefaultsToOneClampsAndPersistsAcrossRestarts() {
         val backing = InMemorySharedPreferences()
         val firstSession = VoxLoopPrefs(backing)

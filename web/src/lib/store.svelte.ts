@@ -1,5 +1,10 @@
 import webPkg from '../../package.json';
 import {
+  readAndroidNativeLiveTargetPreview,
+  selectAndroidNativeLiveTargetOverride,
+  writeAndroidNativeLiveTargetPreview,
+} from './androidBridge';
+import {
   ApiError,
   apiUrl,
   arrayBufferToBase64Url,
@@ -337,6 +342,7 @@ function defaultSettings(platform: PlatformKind): AppSettings {
     allowRemoteOpen: true,
     handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
     handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
+    liveTargetPreview: true,
     chatFollowOutgoing: true,
     chatFollowIncoming: false,
   };
@@ -443,6 +449,10 @@ function loadSettings(platform: PlatformKind): {
             : defaults.allowRemoteOpen,
         handsFreeSilenceMs: validSilenceMs,
         handsFreeSensitivity: validSensitivity,
+        liveTargetPreview:
+          typeof parsed.liveTargetPreview === 'boolean'
+            ? parsed.liveTargetPreview
+            : defaults.liveTargetPreview,
         chatFollowOutgoing:
           typeof parsed.chatFollowOutgoing === 'boolean'
             ? parsed.chatFollowOutgoing
@@ -552,6 +562,93 @@ function describeAttachmentCount(attachments: AttachmentRef[]): string {
   return n === 1 ? '1 attachment' : `${n} attachments`;
 }
 
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return Number.NaN;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : Number.NaN;
+}
+
+export function selectRecentQuickPickSessions(
+  sessions: readonly RoutableSession[],
+  messages: readonly VoiceMessage[],
+  dispatches: readonly SentDispatchItem[],
+  activePeer: string | null | undefined,
+  nicknames: Readonly<Record<string, string>> = {},
+  limit = 3,
+): RoutableSession[] {
+  if (limit <= 0 || sessions.length === 0) return [];
+
+  const deduped = new Map<string, RoutableSession>();
+  for (const session of sessions) {
+    const peer = session.peer.trim();
+    if (!peer) continue;
+    const prev = deduped.get(peer);
+    if (!prev) {
+      deduped.set(peer, session);
+      continue;
+    }
+    if (session.listening !== prev.listening) {
+      if (session.listening) deduped.set(peer, session);
+      continue;
+    }
+    if (compareCreatedDesc(session.last_seen_at, prev.last_seen_at) < 0) {
+      deduped.set(peer, session);
+    }
+  }
+
+  const withNickname = (session: RoutableSession): RoutableSession => {
+    const existing = session.nickname?.trim();
+    if (existing) return session;
+    const mapped = nicknames[session.peer]?.trim();
+    return mapped ? { ...session, nickname: mapped } : session;
+  };
+
+  const interactionTs = new Map<string, number>();
+  const bumpInteraction = (peer: string | null | undefined, iso: string | null | undefined) => {
+    const cleanPeer = peer?.trim();
+    if (!cleanPeer) return;
+    const ts = parseTimestampMs(iso);
+    if (Number.isNaN(ts)) return;
+    const prev = interactionTs.get(cleanPeer);
+    if (prev === undefined || ts > prev) {
+      interactionTs.set(cleanPeer, ts);
+    }
+  };
+
+  for (const msg of messages) {
+    bumpInteraction(msg.agent_peer, msg.replied_at);
+    bumpInteraction(msg.agent_peer, msg.created_at);
+  }
+  for (const disp of dispatches) {
+    bumpInteraction(disp.peer, disp.delivered_at);
+    bumpInteraction(disp.peer, disp.created_at);
+  }
+
+  const sorted = Array.from(deduped.values()).sort((a, b) => {
+    const aInt = interactionTs.get(a.peer) ?? -1;
+    const bInt = interactionTs.get(b.peer) ?? -1;
+    if (aInt !== bInt) return bInt - aInt;
+    if (a.listening !== b.listening) return a.listening ? -1 : 1;
+    const seenCmp = compareCreatedDesc(a.last_seen_at, b.last_seen_at);
+    if (seenCmp !== 0) return seenCmp;
+    return a.peer.localeCompare(b.peer);
+  });
+
+  const result = sorted.slice(0, limit);
+  const cleanActivePeer = activePeer?.trim() || null;
+  if (cleanActivePeer) {
+    const activeSession = deduped.get(cleanActivePeer);
+    if (activeSession && !result.some((s) => s.peer === cleanActivePeer)) {
+      if (result.length >= limit) {
+        result.pop();
+      }
+      result.unshift(activeSession);
+    }
+  }
+
+  return result.map(withNickname);
+}
+
 export class VoxLoopStore {
   readonly platform: PlatformKind;
   readonly deviceId: string;
@@ -578,6 +675,7 @@ export class VoxLoopStore {
     allowRemoteOpen: true,
     handsFreeSilenceMs: DEFAULT_HANDS_FREE_SILENCE_MS,
     handsFreeSensitivity: DEFAULT_HANDS_FREE_SENSITIVITY,
+    liveTargetPreview: true,
     chatFollowOutgoing: true,
     chatFollowIncoming: false,
   });
@@ -656,6 +754,10 @@ export class VoxLoopStore {
   handsFreePhase = $state<'idle' | 'transcribing' | 'sending'>('idle');
   handsFreePendingTranscript = $state('');
   handsFreeLockedCapture = $state<VoiceCaptureSnapshot | null>(null);
+  liveTargetPeer = $state<string | null>(null);
+  liveTargetLabel = $state<string | null>(null);
+  liveTargetSource = $state<'baseline' | 'probe' | 'manual' | null>(null);
+  liveTargetOverrideSession = $state<RoutableSession | null>(null);
   lastHandsFreeSent = $state<{
     seq: number;
     text: string;
@@ -688,7 +790,9 @@ export class VoxLoopStore {
   private handsFreeDraining = false;
   private handsFreeSentSeq = 0;
   private handsFreeCancelGen = 0;
+  private handsFreeSpeechGen = 0;
   private handsFreeAbortController: AbortController | null = null;
+  private liveTargetProbeAbortController: AbortController | null = null;
   private externalVoiceCaptureProvider: (() => VoiceCaptureSnapshot | null) | null = null;
   private externalAudioPlaybackProvider: (() => ReadonlySet<string>) | null = null;
   private pttPollTimers: number[] = [];
@@ -816,6 +920,13 @@ export class VoxLoopStore {
     this.deviceLabel = defaultDeviceLabel(this.platform);
     const loadedSettings = loadSettings(this.platform);
     this.settings = loadedSettings.settings;
+    if (this.nativeAndroidRuntime) {
+      const nativePreview = readAndroidNativeLiveTargetPreview();
+      if (nativePreview !== null && nativePreview !== this.settings.liveTargetPreview) {
+        this.settings = { ...this.settings, liveTargetPreview: nativePreview };
+        saveSettings(this.settings);
+      }
+    }
     this.syncInitialAndroidPlaybackRate(loadedSettings.hasSavedPlaybackRate);
     this.lastIntroVoice = loadLastIntroVoice();
     this.viewMode = loadViewMode();
@@ -1132,6 +1243,9 @@ export class VoxLoopStore {
       this.handsFreeNoticeTimer = null;
     }
     this.handsFreeCancelGen += 1;
+    this.handsFreeSpeechGen += 1;
+    this.abortLiveTargetProbe();
+    this.clearLiveTargetState();
     if (this.handsFreeAbortController) {
       this.handsFreeAbortController.abort();
       this.handsFreeAbortController = null;
@@ -1723,6 +1837,7 @@ export class VoxLoopStore {
     const prevBackend = this.settings.linuxHotkeyBackend;
     const prevKey = this.settings.pttKey;
     const prevPlaybackRate = this.settings.playbackRate;
+    const prevLiveTargetPreview = this.settings.liveTargetPreview;
     const normalizedPatch: Partial<AppSettings> = { ...patch };
     if (patch.volume !== undefined) {
       normalizedPatch.volume = clampVolume(patch.volume, this.settings.volume);
@@ -1742,6 +1857,15 @@ export class VoxLoopStore {
 
     if (this.settings.playbackRate !== prevPlaybackRate) {
       syncNativePlaybackRate(this.settings.playbackRate);
+    }
+
+    if (this.settings.liveTargetPreview !== prevLiveTargetPreview) {
+      if (this.nativeAndroidRuntime) {
+        writeAndroidNativeLiveTargetPreview(this.settings.liveTargetPreview);
+      }
+      if (!this.settings.liveTargetPreview) {
+        this.abortLiveTargetProbe();
+      }
     }
 
     if (this.baseUrl !== prevBase) {
@@ -2455,19 +2579,181 @@ export class VoxLoopStore {
     this.handsFreeNotice = null;
   }
 
+  private abortLiveTargetProbe(): void {
+    if (this.liveTargetProbeAbortController) {
+      this.liveTargetProbeAbortController.abort();
+      this.liveTargetProbeAbortController = null;
+    }
+  }
+
+  clearLiveTargetState(): void {
+    this.liveTargetPeer = null;
+    this.liveTargetLabel = null;
+    this.liveTargetSource = null;
+    this.liveTargetOverrideSession = null;
+  }
+
+  private resolveBaselineLiveTarget(
+    snapshot: VoiceCaptureSnapshot,
+  ): { peer: string; label: string } | null {
+    const lockedReply = snapshot.replyMessage;
+    const isReplyMode = snapshot.composerMode === 'reply' && Boolean(lockedReply);
+    const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
+    const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
+
+    if (!isReplyMode && snapshot.pinnedDispatchTarget) {
+      return {
+        peer: snapshot.pinnedDispatchTarget.peer,
+        label: this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget),
+      };
+    }
+
+    if (isWaitingAsk && lockedReply) {
+      return {
+        peer: lockedReply.agent_peer,
+        label: lockedReply.label,
+      };
+    }
+
+    const sticky = snapshot.stickyTarget;
+    const newerNotifyBeatsSticky = Boolean(
+      isWaitingNotify &&
+        lockedReply &&
+        sticky &&
+        lockedReply.agent_peer !== sticky.peer &&
+        !shouldStickyOverrideNotify(sticky, lockedReply),
+    );
+    if (sticky && !newerNotifyBeatsSticky) {
+      return {
+        peer: sticky.peer,
+        label: sticky.label,
+      };
+    }
+
+    if (isWaitingNotify && lockedReply) {
+      return {
+        peer: lockedReply.agent_peer,
+        label: lockedReply.label,
+      };
+    }
+
+    const defaultTarget = this.defaultDispatchTarget?.trim();
+    if (defaultTarget) {
+      const matchedSession = this.sessions.find((s) => s.peer === defaultTarget);
+      return {
+        peer: defaultTarget,
+        label: matchedSession
+          ? this.formatHandsFreeSessionLabel(matchedSession)
+          : this.getSessionNickname(defaultTarget) || defaultTarget,
+      };
+    }
+
+    return null;
+  }
+
   beginHandsFreeSpeech(): VoiceCaptureSnapshot {
+    this.handsFreeSpeechGen += 1;
+    this.abortLiveTargetProbe();
+    this.liveTargetOverrideSession = null;
+
     const snapshot = this.captureVoiceTarget();
     this.handsFreeSpeakingSnapshot = snapshot;
     if (!this.handsFreeDraining) {
       this.handsFreeLockedCapture = snapshot;
     }
+
+    const baseline = this.resolveBaselineLiveTarget(snapshot);
+    if (baseline) {
+      this.liveTargetPeer = baseline.peer;
+      this.liveTargetLabel = baseline.label;
+      this.liveTargetSource = 'baseline';
+    } else {
+      this.liveTargetPeer = null;
+      this.liveTargetLabel = null;
+      this.liveTargetSource = null;
+    }
     return snapshot;
+  }
+
+  async handleHandsFreeEarlySample(wavBlob: Blob): Promise<void> {
+    if (
+      this.disposed ||
+      !this.canCompose ||
+      !this.settings.liveTargetPreview ||
+      this.liveTargetOverrideSession
+    ) {
+      return;
+    }
+
+    this.abortLiveTargetProbe();
+    const probeGen = this.handsFreeSpeechGen;
+    const probeController = new AbortController();
+    this.liveTargetProbeAbortController = probeController;
+    const probeSignal = probeController.signal;
+    const isStale = () =>
+      this.disposed ||
+      probeGen !== this.handsFreeSpeechGen ||
+      probeSignal.aborted ||
+      !this.settings.liveTargetPreview ||
+      Boolean(this.liveTargetOverrideSession);
+
+    try {
+      const res = await transcribeAudio(
+        this.baseUrl,
+        wavBlob,
+        'probe.wav',
+        false,
+        false,
+        false,
+        probeSignal,
+      );
+      if (isStale()) return;
+
+      const trimmed = res.text.trim();
+      if (!trimmed) return;
+
+      const match = await matchDispatchTarget(this.baseUrl, trimmed, { signal: probeSignal });
+      if (isStale()) return;
+
+      if (match.explicit_address && match.matched) {
+        const matchedSession = match.matched.session;
+        this.liveTargetPeer = matchedSession.peer;
+        this.liveTargetLabel = this.formatHandsFreeSessionLabel(matchedSession);
+        this.liveTargetSource = 'probe';
+      }
+    } catch {
+      // Silently ignore background probe errors and aborts
+    } finally {
+      if (this.liveTargetProbeAbortController === probeController) {
+        this.liveTargetProbeAbortController = null;
+      }
+    }
+  }
+
+  setLiveTargetOverride(session: RoutableSession): void {
+    const copy: RoutableSession = { ...session };
+    this.abortLiveTargetProbe();
+    this.liveTargetOverrideSession = copy;
+    this.liveTargetPeer = copy.peer;
+    this.liveTargetLabel = this.formatHandsFreeSessionLabel(copy);
+    this.liveTargetSource = 'manual';
+    if (this.handsFreeSpeakingSnapshot) {
+      this.handsFreeSpeakingSnapshot.liveTargetOverrideSession = copy;
+    } else if (this.handsFreeLockedCapture) {
+      this.handsFreeLockedCapture.liveTargetOverrideSession = copy;
+    }
+    if (this.nativeAndroidRuntime) {
+      selectAndroidNativeLiveTargetOverride(copy.peer);
+    }
   }
 
   cancelHandsFreeSpeech(): void {
     this.handsFreeSpeakingSnapshot = null;
+    this.handsFreeSpeechGen += 1;
+    this.abortLiveTargetProbe();
     if (!this.handsFreeDraining) {
       this.handsFreeLockedCapture = null;
+      this.clearLiveTargetState();
     }
   }
 
@@ -2478,9 +2764,12 @@ export class VoxLoopStore {
         this.handsFreeQueue.length > 0 ||
         this.handsFreeDraining ||
         this.handsFreePhase !== 'idle' ||
-        this.handsFreeAbortController,
+        this.handsFreeAbortController ||
+        this.liveTargetProbeAbortController,
     );
     this.handsFreeCancelGen += 1;
+    this.handsFreeSpeechGen += 1;
+    this.abortLiveTargetProbe();
     if (this.handsFreeAbortController) {
       this.handsFreeAbortController.abort();
       this.handsFreeAbortController = null;
@@ -2490,6 +2779,7 @@ export class VoxLoopStore {
     this.handsFreeLockedCapture = null;
     this.handsFreePendingTranscript = '';
     this.handsFreePhase = 'idle';
+    this.clearLiveTargetState();
     if (hadWork && !this.disposed) {
       this.setHandsFreeNotice('Cancelled', 'info', 1800);
     }
@@ -2497,11 +2787,21 @@ export class VoxLoopStore {
   }
 
   enqueueHandsFreeUtterance(wavBlob: Blob, snapshot?: VoiceCaptureSnapshot): void {
-    const captured = snapshot ?? this.handsFreeSpeakingSnapshot ?? this.captureVoiceTarget();
+    this.handsFreeSpeechGen += 1;
+    this.abortLiveTargetProbe();
+    const baseSnapshot = snapshot ?? this.handsFreeSpeakingSnapshot ?? this.captureVoiceTarget();
+    const override =
+      baseSnapshot.liveTargetOverrideSession ??
+      (this.liveTargetOverrideSession ? { ...this.liveTargetOverrideSession } : null);
+    const captured: VoiceCaptureSnapshot = {
+      ...baseSnapshot,
+      liveTargetOverrideSession: override,
+    };
     this.handsFreeSpeakingSnapshot = null;
     if (this.disposed || !this.canCompose) {
       if (!this.handsFreeDraining) {
         this.handsFreeLockedCapture = null;
+        this.clearLiveTargetState();
       }
       return;
     }
@@ -2616,6 +2916,9 @@ export class VoxLoopStore {
       if (!this.disposed && gen === this.handsFreeCancelGen) {
         this.handsFreePhase = 'idle';
         this.handsFreePendingTranscript = '';
+        if (!this.handsFreeSpeakingSnapshot) {
+          this.clearLiveTargetState();
+        }
       }
     }
   }
@@ -2677,6 +2980,34 @@ export class VoxLoopStore {
     const isWaitingAsk = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'ask');
     const isWaitingNotify = Boolean(isReplyMode && lockedReply && lockedReply.mode === 'notify');
     const hasPendingAttachments = this.pendingAttachments.length > 0;
+
+    const overrideSession =
+      snapshot.liveTargetOverrideSession ??
+      (this.handsFreeLockedCapture === snapshot ? this.liveTargetOverrideSession : null) ??
+      null;
+
+    if (overrideSession) {
+      if (isCancelled()) return null;
+      if (isWaitingAsk && lockedReply && overrideSession.peer === lockedReply.agent_peer) {
+        if (!this.canCommitLockedReply(lockedReply)) {
+          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
+          return null;
+        }
+        const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
+          silentToast: true,
+          fromVoiceCommit: true,
+        });
+        if (isCancelled()) return null;
+        return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
+      }
+      const targetLabel = this.formatHandsFreeSessionLabel(overrideSession);
+      const ok = await this.dispatchToSession(overrideSession, trimmed, {
+        silentToast: true,
+        fromVoiceCommit: true,
+      });
+      if (isCancelled()) return null;
+      return ok ? { text: trimmed, targetLabel } : null;
+    }
 
     if (!isReplyMode && snapshot.pinnedDispatchTarget) {
       let pinnedMatch: DispatchMatchResponse | null = null;

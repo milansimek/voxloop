@@ -11,6 +11,105 @@ import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+data class QuickPickSession(
+    val peer: String,
+    val label: String,
+    val source: String?,
+)
+
+data class CachedSessionInfo(
+    val peer: String,
+    val source: String? = null,
+    val nickname: String? = null,
+    val title: String? = null,
+    val project: String? = null,
+    val listening: Boolean = true,
+    val lastSeenAtMs: Long = 0L,
+)
+
+private val QUICK_PICK_WHITESPACE_REGEX = Regex("""\s+""")
+
+fun formatQuickPickLabel(raw: String, maxChars: Int = 16): String {
+    val clean = raw.trim().replace(QUICK_PICK_WHITESPACE_REGEX, " ")
+    if (clean.length <= maxChars) return clean
+    return clean.take((maxChars - 1).coerceAtLeast(1)).trimEnd() + "…"
+}
+
+fun resolveQuickPickLabel(session: CachedSessionInfo): String {
+    val raw = session.nickname?.trim()?.takeIf { it.isNotEmpty() }
+        ?: session.title?.trim()?.takeIf { it.isNotEmpty() }
+        ?: session.project?.trim()?.takeIf { it.isNotEmpty() }
+        ?: session.peer.trim()
+    return formatQuickPickLabel(raw)
+}
+
+/**
+ * Selects up to [limit] quick-pick target sessions deduplicated by peer, ensuring [activePeer]
+ * (predicted or locked target) is always included when known, followed by the most recent
+ * listening sessions.
+ */
+fun computeQuickPickSessions(
+    sessions: List<CachedSessionInfo>,
+    activePeer: String?,
+    limit: Int = 3,
+    activeLabel: String? = null,
+    activeSource: String? = null,
+): List<QuickPickSession> {
+    if (limit <= 0) return emptyList()
+    val byPeer = LinkedHashMap<String, CachedSessionInfo>()
+    for (session in sessions) {
+        val peer = session.peer.trim()
+        if (peer.isEmpty()) continue
+        val prev = byPeer[peer]
+        if (prev == null ||
+            (session.listening && !prev.listening) ||
+            (session.listening == prev.listening && session.lastSeenAtMs > prev.lastSeenAtMs)
+        ) {
+            byPeer[peer] = session.copy(peer = peer)
+        }
+    }
+
+    val sorted = byPeer.values.sortedWith(
+        compareByDescending<CachedSessionInfo> { it.listening }
+            .thenByDescending { it.lastSeenAtMs },
+    )
+
+    val result = ArrayList<QuickPickSession>(limit)
+    val seenPeers = HashSet<String>(limit)
+
+    val trimmedActivePeer = activePeer?.trim()?.takeIf { it.isNotEmpty() }
+    if (trimmedActivePeer != null) {
+        val activeInfo = byPeer[trimmedActivePeer]
+        val resolvedLabel = activeInfo?.let(::resolveQuickPickLabel)
+            ?: activeLabel?.trim()?.takeIf { it.isNotEmpty() }?.let { formatQuickPickLabel(it) }
+            ?: formatQuickPickLabel(trimmedActivePeer)
+        val resolvedSource = activeInfo?.source?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeSource?.trim()?.takeIf { it.isNotEmpty() }
+        result.add(
+            QuickPickSession(
+                peer = trimmedActivePeer,
+                label = resolvedLabel,
+                source = resolvedSource,
+            ),
+        )
+        seenPeers.add(trimmedActivePeer)
+    }
+
+    for (session in sorted) {
+        if (result.size >= limit) break
+        if (!seenPeers.add(session.peer)) continue
+        result.add(
+            QuickPickSession(
+                peer = session.peer,
+                label = resolveQuickPickLabel(session),
+                source = session.source?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+        )
+    }
+
+    return result
+}
+
 data class NativeBridgeStateSnapshot(
     val isAlwaysListening: Boolean,
     val vadPhase: String,
@@ -18,6 +117,9 @@ data class NativeBridgeStateSnapshot(
     val manualRecording: Boolean,
     val isTtsPlaying: Boolean,
     val playingMessageId: String?,
+    val liveTargetPeer: String? = null,
+    val liveTargetLabel: String? = null,
+    val liveTargetLocked: Boolean = false,
 ) {
     fun toJsonString(): String {
         return JSONObject()
@@ -27,6 +129,9 @@ data class NativeBridgeStateSnapshot(
             .put("manualRecording", manualRecording)
             .put("isTtsPlaying", isTtsPlaying)
             .put("playingMessageId", playingMessageId ?: JSONObject.NULL)
+            .put("liveTargetPeer", liveTargetPeer ?: JSONObject.NULL)
+            .put("liveTargetLabel", liveTargetLabel ?: JSONObject.NULL)
+            .put("liveTargetLocked", liveTargetLocked)
             .toString()
     }
 }
@@ -56,6 +161,10 @@ data class VoxLoopServiceState(
     val lastTranscript: String = "",
     val lastRouteLabel: String = "",
     val stickyTargetLabel: String? = null,
+    val liveTargetPeer: String? = null,
+    val liveTargetLabel: String? = null,
+    val liveTargetLocked: Boolean = false,
+    val quickPickSessions: List<QuickPickSession> = emptyList(),
     val error: String? = null,
 ) {
     fun toNativeBridgeSnapshot(): NativeBridgeStateSnapshot {
@@ -64,6 +173,8 @@ data class VoxLoopServiceState(
         } else {
             vadPhase.name
         }
+        val normalizedLivePeer = liveTargetPeer?.takeIf { it.isNotBlank() }
+        val normalizedLiveLabel = liveTargetLabel?.takeIf { it.isNotBlank() }
         return NativeBridgeStateSnapshot(
             isAlwaysListening = alwaysListening,
             vadPhase = wireVadPhase,
@@ -71,6 +182,9 @@ data class VoxLoopServiceState(
             manualRecording = manualRecording,
             isTtsPlaying = isPlayingTts,
             playingMessageId = if (isPlayingTts) playingMessageId else null,
+            liveTargetPeer = normalizedLivePeer,
+            liveTargetLabel = normalizedLiveLabel,
+            liveTargetLocked = liveTargetLocked && normalizedLivePeer != null,
         )
     }
 

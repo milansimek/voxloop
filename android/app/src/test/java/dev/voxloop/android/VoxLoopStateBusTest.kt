@@ -224,4 +224,123 @@ class VoxLoopStateBusTest {
         val pausedSnap = base.copy(webMicActive = true, vadPhase = VadPhase.IDLE).toNativeBridgeSnapshot()
         assertEquals("PAUSED", pausedSnap.vadPhase)
     }
+
+    @Test
+    fun nativeBridgeSnapshotSerializesLiveTargetFieldsIncludingNullAndLockedStates() {
+        val emptySnap = VoxLoopServiceState().toNativeBridgeSnapshot()
+        val emptyJson = org.json.JSONObject(emptySnap.toJsonString())
+        assertTrue(emptyJson.has("liveTargetPeer"))
+        assertTrue(emptyJson.isNull("liveTargetPeer"))
+        assertTrue(emptyJson.has("liveTargetLabel"))
+        assertTrue(emptyJson.isNull("liveTargetLabel"))
+        assertEquals(false, emptyJson.getBoolean("liveTargetLocked"))
+
+        // Predicted (unlocked) live target
+        val predicted = VoxLoopServiceState(
+            alwaysListening = true,
+            vadPhase = VadPhase.SPEAKING,
+            liveTargetPeer = "peer-scotty",
+            liveTargetLabel = "Scotty",
+            liveTargetLocked = false,
+        ).toNativeBridgeSnapshot()
+        val predictedJson = org.json.JSONObject(predicted.toJsonString())
+        assertEquals("peer-scotty", predictedJson.getString("liveTargetPeer"))
+        assertEquals("Scotty", predictedJson.getString("liveTargetLabel"))
+        assertEquals(false, predictedJson.getBoolean("liveTargetLocked"))
+
+        // Locked manual override
+        val locked = VoxLoopServiceState(
+            manualRecording = true,
+            liveTargetPeer = "peer-ops",
+            liveTargetLabel = "Ops Cluster",
+            liveTargetLocked = true,
+        ).toNativeBridgeSnapshot()
+        val lockedJson = org.json.JSONObject(locked.toJsonString())
+        assertEquals("peer-ops", lockedJson.getString("liveTargetPeer"))
+        assertEquals("Ops Cluster", lockedJson.getString("liveTargetLabel"))
+        assertEquals(true, lockedJson.getBoolean("liveTargetLocked"))
+
+        // liveTargetLocked coerces to false when liveTargetPeer is blank/null
+        val orphanLock = VoxLoopServiceState(
+            liveTargetPeer = "  ",
+            liveTargetLabel = null,
+            liveTargetLocked = true,
+        ).toNativeBridgeSnapshot()
+        assertNull(orphanLock.liveTargetPeer)
+        assertEquals(false, orphanLock.liveTargetLocked)
+    }
+
+    @Test
+    fun computeQuickPickSessionsCapsAtThreeDeduplicatesAndGuaranteesActiveTarget() {
+        val sessions = listOf(
+            CachedSessionInfo(
+                peer = "peer-1",
+                source = "agent-bus",
+                nickname = "Scotty",
+                title = "Ops Helper",
+                listening = true,
+                lastSeenAtMs = 5_000L,
+            ),
+            // Duplicate peer-1 with older timestamp and non-listening should be deduplicated
+            CachedSessionInfo(
+                peer = "peer-1",
+                source = "voxloop",
+                nickname = "Stale Scotty",
+                listening = false,
+                lastSeenAtMs = 1_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-2",
+                source = "agent-bus",
+                title = "Growth Dashboard Analytics Panel",
+                project = "growth",
+                listening = true,
+                lastSeenAtMs = 4_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-3",
+                source = "voxloop",
+                project = "voxloop-cli",
+                listening = true,
+                lastSeenAtMs = 3_000L,
+            ),
+            CachedSessionInfo(
+                peer = "peer-4",
+                source = "agent-bus",
+                nickname = "ArchiveBot",
+                listening = false,
+                lastSeenAtMs = 500L,
+            ),
+        )
+
+        // When activePeer is the oldest non-listening session, it is still guaranteed included + top 2 listening.
+        val withOldActive = computeQuickPickSessions(sessions, activePeer = "peer-4", limit = 3)
+        assertEquals(3, withOldActive.size)
+        assertEquals(listOf("peer-4", "peer-1", "peer-2"), withOldActive.map { it.peer })
+        assertEquals("ArchiveBot", withOldActive[0].label)
+        assertEquals("Scotty", withOldActive[1].label)
+        assertEquals("agent-bus", withOldActive[1].source)
+        // Long title trimmed cleanly to <= 16 chars with ellipsis
+        assertTrue(withOldActive[2].label.length <= 16)
+        assertTrue(withOldActive[2].label.endsWith("…"))
+
+        // When activePeer is not yet in cached sessions, it is still guaranteed included using activeLabel.
+        val withExternalActive = computeQuickPickSessions(
+            sessions = sessions,
+            activePeer = "peer-fresh",
+            limit = 3,
+            activeLabel = "Fresh Agent",
+            activeSource = "voxloop",
+        )
+        assertEquals(3, withExternalActive.size)
+        assertEquals("peer-fresh", withExternalActive[0].peer)
+        assertEquals("Fresh Agent", withExternalActive[0].label)
+        assertEquals("voxloop", withExternalActive[0].source)
+        assertEquals(listOf("peer-fresh", "peer-1", "peer-2"), withExternalActive.map { it.peer })
+
+        // When activePeer is null, returns top 3 listening sessions in recency order.
+        val noActive = computeQuickPickSessions(sessions, activePeer = null, limit = 3)
+        assertEquals(listOf("peer-1", "peer-2", "peer-3"), noActive.map { it.peer })
+        assertEquals("voxloop-cli", noActive[2].label)
+    }
 }

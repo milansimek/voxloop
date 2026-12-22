@@ -134,6 +134,15 @@ class VoxLoopForegroundService : Service() {
     private val stickyRouter = StickyConversationRouter(STICKY_TARGET_TTL_MS)
     private val alertNotificationId = AtomicInteger(2000)
 
+    @Volatile private var cachedSessions: List<CachedSessionInfo> = emptyList()
+    @Volatile private var lastSessionsFetchElapsedMs: Long = 0L
+    private val sessionsFetchInFlight = AtomicBoolean(false)
+
+    private val liveTargetLock = Any()
+    @Volatile private var liveTargetOverride: QuickPickSession? = null
+    private var liveTargetProbeJob: Job? = null
+    private val liveTargetUtteranceGen = AtomicLong(0L)
+
     private var wakeLock: PowerManager.WakeLock? = null
     private val activeEventSource = AtomicReference<EventSource?>(null)
     private var reconnectJob: Job? = null
@@ -186,14 +195,20 @@ class VoxLoopForegroundService : Service() {
             audioManager = getSystemService(AudioManager::class.java),
             onStateUpdate = { phase, level ->
                 if (manualRecordingRequested.get() || webMicActive.get()) return@ContinuousVadRecorder
+                val wasSpeaking = vadSpeaking
                 val isSpeakingNow = phase == VadPhase.SPEAKING
-                if (isSpeakingNow && !vadSpeaking) {
+                if (isSpeakingNow && !wasSpeaking) {
                     activeRecordingStartedElapsedMs = SystemClock.elapsedRealtime()
                 }
                 VoxLoopStateBus.update { st ->
                     st.copy(vadPhase = phase, micLevel = level)
                 }
                 updateVadSpeaking(isSpeakingNow)
+                if (isSpeakingNow && !wasSpeaking) {
+                    beginLiveTargetTracking(activeRecordingStartedElapsedMs)
+                } else if (!isSpeakingNow && wasSpeaking && !hasActiveTranscriptions()) {
+                    clearLiveTargetTracking()
+                }
                 maybeUpdateNotification()
             },
             onUtteranceCaptured = { wavBytes ->
@@ -216,6 +231,7 @@ class VoxLoopForegroundService : Service() {
             },
             onError = { errMsg ->
                 activeRecordingStartedElapsedMs = 0L
+                clearLiveTargetTracking()
                 VoxLoopStateBus.update { it.copy(error = errMsg, vadPhase = VadPhase.IDLE, micLevel = 0f) }
                 updateVadSpeaking(false)
                 maybeUpdateNotification()
@@ -248,6 +264,9 @@ class VoxLoopForegroundService : Service() {
                     }
                 }
             },
+            onEarlySpeechSample = { wavBytes ->
+                handleEarlySpeechSample(wavBytes)
+            },
         )
 
         manualRecorder = ManualPttRecorder(
@@ -275,6 +294,7 @@ class VoxLoopForegroundService : Service() {
                 activeRecordingStartedElapsedMs = 0L
                 recordingSessionToken.incrementAndGet()
                 clearPendingRecordingAttachments()
+                clearLiveTargetTracking()
                 updateManualRecording(false)
                 VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f, error = errMsg) }
                 runOnAudioExecutor {
@@ -284,6 +304,9 @@ class VoxLoopForegroundService : Service() {
                     }
                 }
                 maybeUpdateNotification(force = true)
+            },
+            onEarlySpeechSample = { wavBytes ->
+                handleEarlySpeechSample(wavBytes)
             },
         )
 
@@ -582,6 +605,7 @@ class VoxLoopForegroundService : Service() {
         webMicActive.set(false)
         removeAllTempBalOverlays()
         clearPendingPopovers()
+        clearLiveTargetTracking()
         hideFloatingBubbleImmediate()
         manualRecordingRequested.set(false)
         clearPendingRecordingAttachments()
@@ -651,6 +675,7 @@ class VoxLoopForegroundService : Service() {
                 error = null,
             )
         }
+        beginLiveTargetTracking(activeRecordingStartedElapsedMs)
         maybeUpdateNotification(force = true)
 
         runOnAudioExecutor {
@@ -675,6 +700,7 @@ class VoxLoopForegroundService : Service() {
                 activeRecordingStartedElapsedMs = 0L
                 recordingSessionToken.incrementAndGet()
                 clearPendingRecordingAttachments()
+                clearLiveTargetTracking()
                 updateManualRecording(false)
                 VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
                 maybeUpdateNotification(force = true)
@@ -687,6 +713,7 @@ class VoxLoopForegroundService : Service() {
                 activeRecordingStartedElapsedMs = 0L
                 recordingSessionToken.incrementAndGet()
                 clearPendingRecordingAttachments()
+                clearLiveTargetTracking()
                 updateManualRecording(false)
                 VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
                 scheduleVadReopenSettleLocked(HAL_REOPEN_SETTLE_MS)
@@ -724,6 +751,7 @@ class VoxLoopForegroundService : Service() {
         activeRecordingStartedElapsedMs = 0L
         recordingSessionToken.incrementAndGet()
         clearPendingRecordingAttachments(clearShared = true)
+        clearLiveTargetTracking()
         updateManualRecording(false)
         VoxLoopStateBus.update { it.copy(manualRecording = false, micLevel = 0f) }
         maybeUpdateNotification(force = true)
@@ -766,6 +794,7 @@ class VoxLoopForegroundService : Service() {
                     "Manual PTT clip too short/empty to send (samples=${pcm.size}, min=${ManualPttAudioPolicy.minSamples()})",
                 )
                 clearPendingRecordingAttachments()
+                clearLiveTargetTracking()
                 mainHandler.post {
                     Toast.makeText(
                         this,
@@ -776,6 +805,7 @@ class VoxLoopForegroundService : Service() {
             }
         } else {
             clearPendingRecordingAttachments()
+            clearLiveTargetTracking()
         }
 
         scheduleVadReopenSettleLocked(HAL_REOPEN_SETTLE_MS)
@@ -803,6 +833,12 @@ class VoxLoopForegroundService : Service() {
         recordingStartedElapsedMs: Long,
         pendingAttachmentUploadJob: Job? = null,
     ) {
+        val utteranceGen = liveTargetUtteranceGen.get()
+        val initialOverride = synchronized(liveTargetLock) {
+            liveTargetProbeJob?.cancel()
+            liveTargetProbeJob = null
+            liveTargetOverride
+        }
         beginTranscription()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             handleCapturedUtterance(
@@ -810,6 +846,8 @@ class VoxLoopForegroundService : Service() {
                 isPtt = isPtt,
                 recordingStartedElapsedMs = recordingStartedElapsedMs,
                 pendingAttachmentUploadJob = pendingAttachmentUploadJob,
+                utteranceGen = utteranceGen,
+                initialOverride = initialOverride,
             )
         }
         synchronized(activeUtteranceJobsLock) {
@@ -845,6 +883,7 @@ class VoxLoopForegroundService : Service() {
             wasSpeakingBefore ||
             prevState.transcribing
         activeRecordingStartedElapsedMs = 0L
+        clearLiveTargetTracking()
         updateVadSpeaking(false)
         val nextPhase = if (vadRecorder.isRunning()) {
             if (ourTtsPlaying.get()) VadPhase.ECHO_GATED else VadPhase.LISTENING
@@ -1273,6 +1312,7 @@ class VoxLoopForegroundService : Service() {
                     onCameraCaptureRequested = { onCameraCaptureRequested() },
                     hasPendingScreenshotAttachment = { hasAnyPendingScreenshotAttachment() },
                     onOpenPopoverUrl = { label, url -> openPopoverLinkOnMainThread(label, url) },
+                    onSelectLiveTargetOverride = { peer -> selectLiveTargetOverride(peer) },
                 ).also { floatingBubble = it }
 
                 val attached = bubble.show()
@@ -1755,6 +1795,10 @@ class VoxLoopForegroundService : Service() {
         }
     }
 
+    private fun hasActiveTranscriptions(): Boolean {
+        return synchronized(userSpeakingLock) { activeTranscriptions > 0 }
+    }
+
     private fun syncUserSpeakingGateLocked() {
         if (::ttsPlayer.isInitialized) {
             ttsPlayer.setUserSpeaking(
@@ -1846,6 +1890,7 @@ class VoxLoopForegroundService : Service() {
 
                     scope.launch {
                         flushPendingCrashReportIfNeeded()
+                        refreshCachedSessionsAsync(force = true)
                         runCatching {
                             apiClient.registerDevice(
                                 serverUrl = serverUrl,
@@ -2041,9 +2086,11 @@ class VoxLoopForegroundService : Service() {
             label = label,
             nowMs = nowMs,
         )
+        refreshCachedSessionsAsync(force = false)
     }
 
     private fun handleQueueSnapshot(json: JSONObject) {
+        refreshCachedSessionsAsync(force = true)
         val previousReceivedAt = waitingMessages.mapValues { it.value.receivedAtElapsedMs }
         val snapshotElapsedMs = SystemClock.elapsedRealtime()
         waitingMessages.clear()
@@ -2191,6 +2238,7 @@ class VoxLoopForegroundService : Service() {
 
         if (tracked != null) {
             sweepSupersededHeardNotifies(isActiveSpeaker = state.isActiveSpeaker)
+            refreshCachedSessionsAsync(force = false)
         }
     }
 
@@ -2500,11 +2548,21 @@ class VoxLoopForegroundService : Service() {
         isPtt: Boolean,
         recordingStartedElapsedMs: Long,
         pendingAttachmentUploadJob: Job? = null,
+        utteranceGen: Long = liveTargetUtteranceGen.get(),
+        initialOverride: QuickPickSession? = null,
     ) {
         val serverUrl = prefs.serverUrl
-        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) {
+            clearLiveTargetTrackingIfGeneration(utteranceGen)
+            return
+        }
         val token = prefs.token
         val deviceId = prefs.deviceId
+
+        synchronized(liveTargetLock) {
+            liveTargetProbeJob?.cancel()
+            liveTargetProbeJob = null
+        }
 
         VoxLoopStateBus.update { it.copy(transcribing = true, error = null) }
         maybeUpdateNotification(force = true)
@@ -2726,6 +2784,11 @@ class VoxLoopForegroundService : Service() {
             }
 
             coroutineContext.ensureActive()
+            val manualOverride = if (liveTargetUtteranceGen.get() == utteranceGen) {
+                liveTargetOverride ?: initialOverride
+            } else {
+                initialOverride
+            }
             val routeLabel = routeTranscript(
                 serverUrl = serverUrl,
                 token = token,
@@ -2736,6 +2799,7 @@ class VoxLoopForegroundService : Service() {
                 sharedTextPrefix = sharedTextPrefix,
                 isPtt = isPtt,
                 speakerScore = result.speakerScore,
+                manualOverride = manualOverride,
             ) ?: return
             emitDiagnosticAsync(
                 event = "vad_utterance_result",
@@ -2798,6 +2862,7 @@ class VoxLoopForegroundService : Service() {
                 }
             }
         } finally {
+            clearLiveTargetTrackingIfGeneration(utteranceGen)
             maybeUpdateNotification(force = true)
         }
     }
@@ -2856,12 +2921,70 @@ class VoxLoopForegroundService : Service() {
         sharedTextPrefix: String? = null,
         isPtt: Boolean = false,
         speakerScore: Double? = null,
+        manualOverride: QuickPickSession? = null,
     ): String? {
         val nowMs = SystemClock.elapsedRealtime()
         val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
             waitingMessages = waitingMessages.values,
             recordingStartedElapsedMs = recordingStartedElapsedMs,
         )
+
+        val attachmentSuffix = when {
+            attachmentIds.isNotEmpty() && !sharedTextPrefix.isNullOrBlank() -> " (+attachment & shared)"
+            attachmentIds.isNotEmpty() -> " (+attachment)"
+            !sharedTextPrefix.isNullOrBlank() -> " (+shared)"
+            else -> ""
+        }
+
+        if (manualOverride != null) {
+            val outgoingText = SharedContentResolver.prependSharedTextPrefix(sharedTextPrefix, transcript)
+            val targetAsk = latestAsk?.takeIf { it.agentPeer == manualOverride.peer }
+            if (targetAsk != null) {
+                apiClient.replyToMessage(
+                    serverUrl = serverUrl,
+                    token = token,
+                    messageId = targetAsk.id,
+                    text = outgoingText,
+                    deviceId = deviceId,
+                    attachmentIds = attachmentIds,
+                )
+                waitingMessages.remove(targetAsk.id)
+                notifyAutoAckTracker.forget(targetAsk.id)
+                removePendingPopover(targetAsk.id)
+                ttsPlayer.cancelMessage(targetAsk.id)
+                mainHandler.post { floatingBubble?.dismissReplyPopover(targetAsk.id) }
+                updateStickyTarget(
+                    peer = targetAsk.agentPeer,
+                    source = manualOverride.source,
+                    label = manualOverride.label,
+                    nowMs = nowMs,
+                )
+                return "Replied to ${manualOverride.label}$attachmentSuffix"
+            }
+            val resolvedSource = manualOverride.source
+                ?: cachedSessions.firstOrNull { it.peer == manualOverride.peer }?.source
+                ?: runCatching {
+                    apiClient.findSessionSource(serverUrl, token, manualOverride.peer)
+                }.getOrNull()
+                ?: DEFAULT_DISPATCH_SOURCE
+            apiClient.sendDispatch(
+                serverUrl = serverUrl,
+                token = token,
+                peer = manualOverride.peer,
+                source = resolvedSource,
+                text = outgoingText,
+                deviceId = deviceId,
+                attachmentIds = attachmentIds,
+            )
+            updateStickyTarget(
+                peer = manualOverride.peer,
+                source = resolvedSource,
+                label = manualOverride.label,
+                nowMs = nowMs,
+            )
+            return "Sent to ${manualOverride.label}$attachmentSuffix"
+        }
+
         val activeSticky = stickyRouter.activeTarget(nowMs)
 
         val notifyForMatcher = if (
@@ -2911,13 +3034,6 @@ class VoxLoopForegroundService : Service() {
                 speakerScore = speakerScore,
             )
             return null
-        }
-
-        val attachmentSuffix = when {
-            attachmentIds.isNotEmpty() && !sharedTextPrefix.isNullOrBlank() -> " (+attachment & shared)"
-            attachmentIds.isNotEmpty() -> " (+attachment)"
-            !sharedTextPrefix.isNullOrBlank() -> " (+shared)"
-            else -> ""
         }
 
         return when (val decision = stickyRouter.resolve(transcript, match, latestAsk, latestNotify, nowMs)) {
@@ -3002,6 +3118,313 @@ class VoxLoopForegroundService : Service() {
         stickyExpiryJob = null
         stickyRouter.clear()
         VoxLoopStateBus.update { it.copy(stickyTargetLabel = null) }
+    }
+
+    private fun refreshCachedSessionsAsync(force: Boolean = false) {
+        if (serviceDestroyed || !::prefs.isInitialized || !::apiClient.isInitialized) return
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!force && cachedSessions.isNotEmpty() && (nowMs - lastSessionsFetchElapsedMs) < SESSIONS_CACHE_TTL_MS) {
+            return
+        }
+        if (!sessionsFetchInFlight.compareAndSet(false, true)) return
+        val token = prefs.token
+        scope.launch {
+            try {
+                val fetched = runCatching { apiClient.listSessions(serverUrl, token) }.getOrNull()
+                if (fetched != null) {
+                    cachedSessions = fetched
+                    lastSessionsFetchElapsedMs = SystemClock.elapsedRealtime()
+                    val st = VoxLoopStateBus.state.value
+                    val isLive = st.manualRecording ||
+                        (st.alwaysListening && st.vadPhase == VadPhase.SPEAKING) ||
+                        st.transcribing
+                    if (isLive && VoxLoopPrefs.isLiveTargetPreviewEnabled(this@VoxLoopForegroundService)) {
+                        val updatedQuickPicks = computeQuickPickSessions(
+                            sessions = fetched,
+                            activePeer = st.liveTargetPeer,
+                            limit = QUICK_PICK_LIMIT,
+                            activeLabel = st.liveTargetLabel,
+                            activeSource = liveTargetOverride?.source,
+                        )
+                        VoxLoopStateBus.update { cur ->
+                            val stillLive = cur.manualRecording ||
+                                (cur.alwaysListening && cur.vadPhase == VadPhase.SPEAKING) ||
+                                cur.transcribing
+                            if (!stillLive) {
+                                cur
+                            } else {
+                                val resolvedPeer = cur.liveTargetPeer ?: updatedQuickPicks.firstOrNull()?.peer
+                                val resolvedLabel = cur.liveTargetLabel ?: updatedQuickPicks.firstOrNull()?.label
+                                cur.copy(
+                                    liveTargetPeer = resolvedPeer,
+                                    liveTargetLabel = resolvedLabel,
+                                    quickPickSessions = updatedQuickPicks,
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sessionsFetchInFlight.set(false)
+            }
+        }
+    }
+
+    private fun beginLiveTargetTracking(recordingStartedElapsedMs: Long) {
+        val gen = liveTargetUtteranceGen.incrementAndGet()
+        synchronized(liveTargetLock) {
+            liveTargetOverride = null
+            liveTargetProbeJob?.cancel()
+            liveTargetProbeJob = null
+        }
+        if (!VoxLoopPrefs.isLiveTargetPreviewEnabled(this)) {
+            clearLiveTargetBusState()
+            return
+        }
+        refreshCachedSessionsAsync(force = false)
+
+        val nowMs = SystemClock.elapsedRealtime()
+        val (latestAsk, latestNotify) = StickyConversationRouter.selectEligibleWaitingMessages(
+            waitingMessages = waitingMessages.values,
+            recordingStartedElapsedMs = recordingStartedElapsedMs,
+        )
+        val activeSticky = stickyRouter.activeTarget(nowMs)
+        val sessions = cachedSessions
+
+        val baselinePeer: String?
+        val baselineLabel: String?
+        val baselineSource: String?
+        when {
+            latestAsk != null && latestAsk.agentPeer.isNotBlank() -> {
+                baselinePeer = latestAsk.agentPeer
+                baselineLabel = formatQuickPickLabel(
+                    latestAsk.displayLabel.ifBlank { latestAsk.agentPeer },
+                )
+                baselineSource = sessions.firstOrNull { it.peer == latestAsk.agentPeer }?.source
+            }
+            activeSticky != null && activeSticky.peer.isNotBlank() -> {
+                baselinePeer = activeSticky.peer
+                baselineLabel = formatQuickPickLabel(activeSticky.label)
+                baselineSource = activeSticky.source
+                    ?: sessions.firstOrNull { it.peer == activeSticky.peer }?.source
+            }
+            latestNotify != null && latestNotify.agentPeer.isNotBlank() -> {
+                baselinePeer = latestNotify.agentPeer
+                baselineLabel = formatQuickPickLabel(
+                    latestNotify.displayLabel.ifBlank { latestNotify.agentPeer },
+                )
+                baselineSource = sessions.firstOrNull { it.peer == latestNotify.agentPeer }?.source
+            }
+            else -> {
+                val defaultSession = sessions.firstOrNull { it.listening } ?: sessions.firstOrNull()
+                baselinePeer = defaultSession?.peer
+                baselineLabel = defaultSession?.let(::resolveQuickPickLabel)
+                baselineSource = defaultSession?.source
+            }
+        }
+
+        val quickPicks = computeQuickPickSessions(
+            sessions = sessions,
+            activePeer = baselinePeer,
+            limit = QUICK_PICK_LIMIT,
+            activeLabel = baselineLabel,
+            activeSource = baselineSource,
+        )
+        val effectiveTarget = quickPicks.firstOrNull { it.peer == baselinePeer } ?: quickPicks.firstOrNull()
+
+        if (liveTargetUtteranceGen.get() != gen) return
+        VoxLoopStateBus.update { st ->
+            st.copy(
+                liveTargetPeer = effectiveTarget?.peer ?: baselinePeer,
+                liveTargetLabel = effectiveTarget?.label ?: baselineLabel,
+                liveTargetLocked = false,
+                quickPickSessions = quickPicks,
+            )
+        }
+    }
+
+    private fun handleEarlySpeechSample(wavBytes: ByteArray) {
+        if (serviceDestroyed || wavBytes.isEmpty()) return
+        if (!VoxLoopPrefs.isLiveTargetPreviewEnabled(this)) return
+        if (liveTargetOverride != null) return
+        val serverUrl = prefs.serverUrl
+        if (!UrlValidator.isSafeHttpUrl(serverUrl)) return
+        val token = prefs.token
+        val gen = liveTargetUtteranceGen.get()
+
+        val job = scope.launch {
+            try {
+                val transcribe = apiClient.transcribeWav(
+                    serverUrl = serverUrl,
+                    token = token,
+                    wavBytes = wavBytes,
+                    isPtt = false,
+                    verifySpeaker = false,
+                )
+                coroutineContext.ensureActive()
+                if (liveTargetUtteranceGen.get() != gen || liveTargetOverride != null) return@launch
+                val transcript = transcribe.text.trim()
+                if (transcript.isBlank()) return@launch
+
+                val switchQuery = VoiceCommandParser.parseSwitchChatCommand(transcript)
+                val match = if (switchQuery != null) {
+                    apiClient.matchDispatchTarget(
+                        serverUrl = serverUrl,
+                        token = token,
+                        targetQuery = switchQuery,
+                    )
+                } else {
+                    apiClient.matchDispatch(
+                        serverUrl = serverUrl,
+                        token = token,
+                        transcript = transcript,
+                    )
+                }
+                coroutineContext.ensureActive()
+                if (liveTargetUtteranceGen.get() != gen || liveTargetOverride != null) return@launch
+                if (match != null && match.explicitAddress && match.peer.isNotBlank()) {
+                    val formattedLabel = formatQuickPickLabel(match.displayName.ifBlank { match.peer })
+                    val quickPicks = computeQuickPickSessions(
+                        sessions = cachedSessions,
+                        activePeer = match.peer,
+                        limit = QUICK_PICK_LIMIT,
+                        activeLabel = formattedLabel,
+                        activeSource = match.source,
+                    )
+                    VoxLoopStateBus.update { st ->
+                        if (liveTargetUtteranceGen.get() != gen || liveTargetOverride != null) {
+                            st
+                        } else {
+                            st.copy(
+                                liveTargetPeer = match.peer,
+                                liveTargetLabel = formattedLabel,
+                                liveTargetLocked = false,
+                                quickPickSessions = quickPicks,
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Expected when utterance finishes, cancels, or user locks an override.
+            } catch (err: Exception) {
+                Log.d(TAG, "Early live target probe skipped: ${err.message}")
+            }
+        }
+
+        synchronized(liveTargetLock) {
+            if (liveTargetUtteranceGen.get() != gen || liveTargetOverride != null) {
+                job.cancel()
+            } else {
+                liveTargetProbeJob?.cancel()
+                liveTargetProbeJob = job
+            }
+        }
+    }
+
+    fun selectLiveTargetOverride(peer: String): Boolean {
+        val trimmedPeer = peer.trim()
+        if (trimmedPeer.isEmpty()) return false
+        val currentState = VoxLoopStateBus.state.value
+        val fromQuickPicks = currentState.quickPickSessions.firstOrNull { it.peer == trimmedPeer }
+        val fromCached = cachedSessions.firstOrNull { it.peer == trimmedPeer }?.let {
+            QuickPickSession(
+                peer = it.peer,
+                label = resolveQuickPickLabel(it),
+                source = it.source?.trim()?.takeIf { src -> src.isNotEmpty() },
+            )
+        }
+        val fromWaiting = waitingMessages.values.firstOrNull { it.agentPeer == trimmedPeer }?.let {
+            QuickPickSession(
+                peer = it.agentPeer,
+                label = formatQuickPickLabel(it.displayLabel.ifBlank { it.agentPeer }),
+                source = null,
+            )
+        }
+        val selected = fromQuickPicks
+            ?: fromCached
+            ?: fromWaiting
+            ?: QuickPickSession(
+                peer = trimmedPeer,
+                label = formatQuickPickLabel(trimmedPeer),
+                source = null,
+            )
+
+        synchronized(liveTargetLock) {
+            liveTargetOverride = selected
+            liveTargetProbeJob?.cancel()
+            liveTargetProbeJob = null
+        }
+
+        val updatedQuickPicks = computeQuickPickSessions(
+            sessions = cachedSessions,
+            activePeer = selected.peer,
+            limit = QUICK_PICK_LIMIT,
+            activeLabel = selected.label,
+            activeSource = selected.source,
+        )
+        VoxLoopStateBus.update { st ->
+            st.copy(
+                liveTargetPeer = selected.peer,
+                liveTargetLabel = selected.label,
+                liveTargetLocked = true,
+                quickPickSessions = updatedQuickPicks,
+            )
+        }
+        maybeUpdateNotification()
+        return true
+    }
+
+    fun onLiveTargetPreviewSettingChanged(enabled: Boolean) {
+        if (!enabled) {
+            clearLiveTargetTracking()
+        } else {
+            val st = VoxLoopStateBus.state.value
+            val isLive = st.manualRecording ||
+                (st.alwaysListening && st.vadPhase == VadPhase.SPEAKING) ||
+                st.transcribing
+            if (isLive) {
+                beginLiveTargetTracking(activeRecordingStartedElapsedMs)
+            }
+        }
+        mainHandler.post {
+            floatingBubble?.refreshQuickPickStrip()
+        }
+    }
+
+    private fun clearLiveTargetTracking() {
+        synchronized(liveTargetLock) {
+            liveTargetOverride = null
+            liveTargetProbeJob?.cancel()
+            liveTargetProbeJob = null
+        }
+        clearLiveTargetBusState()
+    }
+
+    private fun clearLiveTargetTrackingIfGeneration(expectedGen: Long) {
+        if (liveTargetUtteranceGen.get() == expectedGen) {
+            clearLiveTargetTracking()
+        }
+    }
+
+    private fun clearLiveTargetBusState() {
+        VoxLoopStateBus.update { st ->
+            if (st.liveTargetPeer == null &&
+                st.liveTargetLabel == null &&
+                !st.liveTargetLocked &&
+                st.quickPickSessions.isEmpty()
+            ) {
+                st
+            } else {
+                st.copy(
+                    liveTargetPeer = null,
+                    liveTargetLabel = null,
+                    liveTargetLocked = false,
+                    quickPickSessions = emptyList(),
+                )
+            }
+        }
     }
 
     private fun createNotificationChannels() {
@@ -3338,6 +3761,8 @@ class VoxLoopForegroundService : Service() {
         private const val WEB_MIC_RELEASE_SETTLE_MS = 250L
         private const val AUDIO_TEARDOWN_WAIT_MS = 800L
         private const val VAD_HEARTBEAT_INTERVAL_MS = 20_000L
+        private const val SESSIONS_CACHE_TTL_MS = 15_000L
+        private const val QUICK_PICK_LIMIT = 3
         private const val MAX_PENDING_POPOVER_MESSAGES = 32
         private val VAD_RECOVERY_BACKOFF_MS = longArrayOf(1_500L, 3_000L, 5_000L, 10_000L)
         private const val DEFAULT_DISPATCH_SOURCE = "voxloop"
@@ -3493,6 +3918,15 @@ class VoxLoopForegroundService : Service() {
             }
             safeStartForegroundService(context, intent, "stopTtsPlayback")
             return true
+        }
+
+        fun selectLiveTargetOverride(context: Context, peer: String): Boolean {
+            val runningInstance = activeInstance ?: return false
+            return runningInstance.selectLiveTargetOverride(peer)
+        }
+
+        fun onLiveTargetPreviewSettingChanged(context: Context, enabled: Boolean) {
+            activeInstance?.onLiveTargetPreviewSettingChanged(enabled)
         }
 
         private fun safeStartForegroundService(context: Context, intent: Intent, reason: String) {

@@ -62,6 +62,9 @@
     manualRecording: false,
     isTtsPlaying: false,
     playingMessageId: null,
+    liveTargetPeer: null,
+    liveTargetLabel: null,
+    liveTargetLocked: false,
   };
 
   const store = new VoxLoopStore();
@@ -265,6 +268,13 @@
       return formatLockedSnapshotTargetLabel(ptt.lockedCapture);
     }
 
+    if (store.settings.liveTargetPreview) {
+      const liveLabel = store.liveTargetLabel?.trim() || nativeState.liveTargetLabel?.trim();
+      if (liveLabel) {
+        return liveLabel;
+      }
+    }
+
     if (store.handsFreeLockedCapture) {
       return formatLockedSnapshotTargetLabel(store.handsFreeLockedCapture);
     }
@@ -334,6 +344,10 @@
     onSpeechStart: () => {
       if (store.nativeAndroidRuntime) return;
       store.beginHandsFreeSpeech();
+    },
+    onEarlySpeechSample: (wavBlob) => {
+      if (store.nativeAndroidRuntime) return;
+      void store.handleHandsFreeEarlySample(wavBlob);
     },
     onSpeechCancel: () => {
       store.cancelHandsFreeSpeech();
@@ -873,6 +887,9 @@
         ...nativeState,
         vadPhase: 'LISTENING',
         transcribing: false,
+        liveTargetPeer: null,
+        liveTargetLabel: null,
+        liveTargetLocked: false,
       };
     }
     if (hudSource === 'hands-free' && hudSessionActive) {
@@ -1009,6 +1026,11 @@
       const parsed = parseAndroidNativeStateDetail(detail) ?? readAndroidNativeState();
       if (parsed) {
         nativeState = parsed;
+        const nativeActive =
+          (parsed.vadPhase ?? '').trim().toUpperCase() === 'SPEAKING' || parsed.transcribing;
+        if (!nativeActive && (store.liveTargetPeer || store.liveTargetOverrideSession)) {
+          store.clearLiveTargetState();
+        }
       }
     };
     window.addEventListener('voxloop:native-state-changed', onNativeStateChanged);

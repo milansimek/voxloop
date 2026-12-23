@@ -44,19 +44,21 @@ mod linux {
     use super::*;
     use std::collections::HashMap;
     use std::fs::{self, OpenOptions};
-    use std::io::{ErrorKind, Write};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::AsFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tokio::sync::oneshot;
     use tracing::{debug, info, warn};
     use voxloop_desktop_core::{
         DesktopWindowInfo, KWIN_CALLBACK_INTERFACE, KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH,
-        KwinCallbackPayload, KwinCallbackTarget, KwinScriptOperation, LaunchPlan, ScreenshotMode,
-        WindowScreenshotTarget, build_kwin_script, capture_screenshot, encode_base64,
+        KwinCallbackPayload, KwinCallbackTarget, KwinScriptOperation, LaunchPlan, PNG_MIME,
+        ScreenshotMode, WindowScreenshotTarget, build_kwin_script, capture_screenshot,
+        capture_x11_window_by_id, decode_qimage_raw_to_rgba, encode_base64, encode_rgba_to_png,
         match_windows, normalize_x11_window_id, parse_kwin_callback_payload,
         parse_wmctrl_lx_output, parse_xprop_active_window, parse_xprop_wm_state,
         resolve_launch_plan, scan_xdg_desktop_entries, select_best_window, select_close_target,
@@ -66,11 +68,19 @@ mod linux {
     const KWIN_SCRIPTING_PATH: &str = "/Scripting";
     const KWIN_SCRIPTING_IFACE: &str = "org.kde.kwin.Scripting";
     const KWIN_SCRIPT_IFACE: &str = "org.kde.kwin.Script";
+    const KWIN_SCREENSHOT2_PATH: &str = "/org/kde/KWin/ScreenShot2";
+    const KWIN_SCREENSHOT2_IFACE: &str = "org.kde.KWin.ScreenShot2";
+    const KWIN_SCREENSHOT2_DESKTOP_FILE: &str =
+        "/usr/share/applications/dev.voxloop.desktop-bin.desktop";
     const KWIN_CALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
-    const SCREENSHOT_FOCUS_SETTLE_MS: u64 = 220;
+    const KWIN_SCREENSHOT2_TIMEOUT: Duration = Duration::from_secs(10);
+    const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(40);
+    const FOCUS_POLL_MAX_ATTEMPTS: usize = 15; // 15 * 40ms = 600ms
+    const FOCUS_REPAINT_SETTLE_MS: u64 = 60;
     const SCREENSHOT_FILENAME: &str = "screenshot.png";
 
     static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
+    static KBUILDSYCOCA_REFRESHED: AtomicBool = AtomicBool::new(false);
 
     pub async fn execute(event_id: &str, action: WindowAction) -> WindowActionResult {
         match action {
@@ -108,21 +118,7 @@ mod linux {
                 (ScreenshotMode::ActiveWindow, "active window".to_string())
             }
             WindowScreenshotTarget::Window { query } => {
-                let focus_res =
-                    execute_kwin_or_x11(event_id, &WindowAction::Focus { query: query.clone() })
-                        .await;
-                if !focus_res.ok {
-                    return focus_res;
-                }
-                tokio::time::sleep(Duration::from_millis(SCREENSHOT_FOCUS_SETTLE_MS)).await;
-                let focused_label = focus_res
-                    .message
-                    .strip_prefix("Focused ")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&query)
-                    .to_string();
-                (ScreenshotMode::ActiveWindow, focused_label)
+                return execute_window_target_screenshot(event_id, &query).await;
             }
         };
 
@@ -152,9 +148,571 @@ mod linux {
                     SCREENSHOT_FILENAME,
                 )
             }
-            Ok(Err(err)) => {
-                WindowActionResult::err(event_id, format!("Failed to capture screenshot ({label}): {err}"))
+            Ok(Err(err)) => WindowActionResult::err(
+                event_id,
+                format!("Failed to capture screenshot ({label}): {err}"),
+            ),
+            Err(err) => {
+                WindowActionResult::err(event_id, format!("screenshot capture task failed: {err}"))
             }
+        }
+    }
+
+    enum ResolvedScreenshotTarget {
+        Kwin(DesktopWindowInfo),
+        X11(DesktopWindowInfo),
+    }
+
+    async fn resolve_screenshot_target(query: &str) -> Result<ResolvedScreenshotTarget, String> {
+        match kwin_list_windows().await {
+            Ok(windows) => {
+                let target = select_best_window(&windows, query, false)
+                    .ok_or_else(|| format!("No open window matching '{}'", query.trim()))?;
+                Ok(ResolvedScreenshotTarget::Kwin(target.clone()))
+            }
+            Err(KwinError::ActionFailed(msg)) => Err(msg),
+            Err(KwinError::Unavailable(kwin_err)) => {
+                if !crate::tray::is_wayland_session() {
+                    debug!(
+                        error = %kwin_err,
+                        "KWin scripting D-Bus unavailable on X11; resolving target via wmctrl"
+                    );
+                    let windows = tauri::async_runtime::spawn_blocking(x11_list_windows)
+                        .await
+                        .map_err(|e| format!("X11 window list task failed: {e}"))?
+                        .map_err(|x11_err| {
+                            format!("{x11_err} (KWin D-Bus unavailable: {kwin_err})")
+                        })?;
+                    let target = select_best_window(&windows, query, false)
+                        .ok_or_else(|| format!("No open window matching '{}'", query.trim()))?;
+                    Ok(ResolvedScreenshotTarget::X11(target.clone()))
+                } else {
+                    warn!(error = %kwin_err, "KDE KWin scripting D-Bus unavailable on Wayland");
+                    Err(format!("KDE KWin window control unavailable: {kwin_err}"))
+                }
+            }
+        }
+    }
+
+    async fn execute_window_target_screenshot(event_id: &str, query: &str) -> WindowActionResult {
+        let resolved = match resolve_screenshot_target(query).await {
+            Ok(target) => target,
+            Err(err) => return WindowActionResult::err(event_id, err),
+        };
+
+        match resolved {
+            ResolvedScreenshotTarget::Kwin(target) => {
+                let label = display_label(&target);
+
+                // 1. Primary (KWin Wayland & X11): background capture via ScreenShot2.CaptureWindow
+                match kwin_capture_window_screenshot2(&target.id).await {
+                    Ok((b64, width, height)) => {
+                        let message = format!(
+                            "Captured screenshot of \"{label}\" ({}) in background (no focus change, {width}x{height})",
+                            target.id
+                        );
+                        return WindowActionResult::ok_with_screenshot(
+                            event_id,
+                            message,
+                            b64,
+                            PNG_MIME,
+                            SCREENSHOT_FILENAME,
+                        );
+                    }
+                    Err(screenshot2_err) => {
+                        debug!(
+                            window_id = %target.id,
+                            error = %screenshot2_err,
+                            "KWin ScreenShot2 CaptureWindow unavailable; evaluating fallbacks"
+                        );
+
+                        // 2. Secondary (X11 only, mapped window): direct X11 window-ID capture via import
+                        if !crate::tray::is_wayland_session() && !target.minimized {
+                            let target_for_x11 = target.clone();
+                            let query_for_x11 = query.to_string();
+                            if let Ok(Ok((b64, mime, dims))) =
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    capture_kwin_window_via_x11_id(&target_for_x11, &query_for_x11)
+                                })
+                                .await
+                            {
+                                let dims_suffix = dims
+                                    .map(|(w, h)| format!(", {w}x{h}"))
+                                    .unwrap_or_default();
+                                let message = format!(
+                                    "Captured screenshot of \"{label}\" ({}) in background via X11 window-ID (no focus change{dims_suffix})",
+                                    target.id
+                                );
+                                return WindowActionResult::ok_with_screenshot(
+                                    event_id,
+                                    message,
+                                    b64,
+                                    mime,
+                                    SCREENSHOT_FILENAME,
+                                );
+                            }
+                        }
+
+                        // 3. Fallback ONLY: focus target, confirm active window settled,
+                        // capture strictly with -a, and restore previous active window/desktop/minimized state.
+                        let reason = summarize_screenshot2_error(&screenshot2_err);
+                        kwin_focus_and_restore_capture(event_id, &target, &reason).await
+                    }
+                }
+            }
+            ResolvedScreenshotTarget::X11(target) => {
+                let label = display_label(&target);
+
+                // Secondary (X11 non-KWin): direct background capture via `import -window <id>`
+                let x11_reason = if target.minimized {
+                    "target window is minimized".to_string()
+                } else {
+                    let target_id = target.id.clone();
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        let shot = capture_x11_window_by_id(&target_id)?;
+                        let b64 = encode_base64(&shot.png_bytes);
+                        Ok::<(String, String, Option<(u32, u32)>), String>((
+                            b64,
+                            shot.mime,
+                            shot.width.zip(shot.height),
+                        ))
+                    })
+                    .await
+                    {
+                        Ok(Ok((b64, mime, dims))) => {
+                            let dims_suffix = dims
+                                .map(|(w, h)| format!(", {w}x{h}"))
+                                .unwrap_or_default();
+                            let message = format!(
+                                "Captured screenshot of \"{label}\" ({}) in background via X11 window-ID (no focus change{dims_suffix})",
+                                target.id
+                            );
+                            return WindowActionResult::ok_with_screenshot(
+                                event_id,
+                                message,
+                                b64,
+                                mime,
+                                SCREENSHOT_FILENAME,
+                            );
+                        }
+                        Ok(Err(err)) => summarize_screenshot2_error(&err),
+                        Err(err) => format!("X11 capture task failed: {err}"),
+                    }
+                };
+
+                x11_focus_and_restore_capture(event_id, &target, &x11_reason).await
+            }
+        }
+    }
+
+    fn capture_kwin_window_via_x11_id(
+        target: &DesktopWindowInfo,
+        query: &str,
+    ) -> Result<(String, String, Option<(u32, u32)>), String> {
+        let x11_id = if normalize_x11_window_id(&target.id).is_some() {
+            target.id.clone()
+        } else {
+            let x11_wins = x11_list_windows()?;
+            let matched = x11_wins
+                .iter()
+                .find(|w| {
+                    w.title == target.title
+                        && w.app.eq_ignore_ascii_case(&target.app)
+                })
+                .or_else(|| {
+                    normalize_x11_window_id(query)
+                        .and_then(|_| select_best_window(&x11_wins, query, false))
+                })
+                .ok_or_else(|| "could not map KWin window to X11 window ID".to_string())?;
+            matched.id.clone()
+        };
+        let shot = capture_x11_window_by_id(&x11_id)?;
+        let b64 = encode_base64(&shot.png_bytes);
+        Ok((b64, shot.mime, shot.width.zip(shot.height)))
+    }
+
+    fn is_screenshot2_unauthorized_error(err: &str) -> bool {
+        let lc = err.to_ascii_lowercase();
+        lc.contains("noauthorized")
+            || lc.contains("notauthorized")
+            || lc.contains("not authorized")
+            || lc.contains("accessdenied")
+    }
+
+    fn summarize_screenshot2_error(err: &str) -> String {
+        if is_screenshot2_unauthorized_error(err) {
+            return "ScreenShot2 NoAuthorized".to_string();
+        }
+        let trimmed = err.trim();
+        let max_chars = 120;
+        if trimmed.chars().count() <= max_chars {
+            trimmed.to_string()
+        } else {
+            let prefix: String = trimmed.chars().take(max_chars).collect();
+            format!("{prefix}...")
+        }
+    }
+
+    fn extract_meta_u32(
+        meta: &HashMap<String, zbus::OwnedVariant>,
+        key: &str,
+    ) -> Result<u32, String> {
+        let val = meta
+            .get(key)
+            .ok_or_else(|| format!("ScreenShot2 response missing '{key}' metadata"))?;
+        match &**val {
+            zbus::Variant::U32(n) => Ok(*n),
+            zbus::Variant::I32(n) => {
+                u32::try_from(*n).map_err(|_| format!("ScreenShot2 '{key}' negative value: {n}"))
+            }
+            zbus::Variant::U64(n) => {
+                u32::try_from(*n).map_err(|_| format!("ScreenShot2 '{key}' overflow value: {n}"))
+            }
+            zbus::Variant::I64(n) => u32::try_from(*n)
+                .map_err(|_| format!("ScreenShot2 '{key}' out-of-range value: {n}")),
+            other => Err(format!(
+                "ScreenShot2 '{key}' had unexpected variant type: {other:?}"
+            )),
+        }
+    }
+
+    async fn kwin_capture_window_screenshot2_once(
+        conn: &zbus::Connection,
+        window_id: &str,
+    ) -> Result<(String, u32, u32), String> {
+        let (mut reader, writer) = std::io::pipe()
+            .map_err(|e| format!("failed to create OS pipe for ScreenShot2: {e}"))?;
+
+        // CRITICAL: spawn blocking pipe reader BEFORE invoking D-Bus CaptureWindow so KWin
+        // can never deadlock against the 64 KiB OS pipe buffer while writing pixel data.
+        let reader_task = tauri::async_runtime::spawn_blocking(move || {
+            let mut raw = Vec::with_capacity(4 * 1024 * 1024);
+            reader
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("failed reading ScreenShot2 pixel pipe: {e}"))?;
+            Ok::<Vec<u8>, String>(raw)
+        });
+
+        let mut options: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+        options.insert("include-decoration", zbus::Variant::from(true));
+        options.insert("include-cursor", zbus::Variant::from(false));
+        options.insert("native-resolution", zbus::Variant::from(true));
+
+        let call_res = tokio::time::timeout(
+            KWIN_SCREENSHOT2_TIMEOUT,
+            conn.call_method(
+                Some(KWIN_DBUS_DEST),
+                KWIN_SCREENSHOT2_PATH,
+                Some(KWIN_SCREENSHOT2_IFACE),
+                "CaptureWindow",
+                &(window_id, options, zbus::Fd::from(writer.as_fd())),
+            ),
+        )
+        .await;
+
+        // Drop our write end immediately after the D-Bus call finishes so `reader` observes EOF
+        // as soon as KWin closes its duplicated write end (or immediately on D-Bus error).
+        drop(writer);
+
+        let reply = match call_res {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => {
+                let _ = reader_task.await;
+                return Err(format!("KWin ScreenShot2 CaptureWindow failed: {err}"));
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), reader_task).await;
+                return Err("Timed out waiting for KWin ScreenShot2 CaptureWindow".to_string());
+            }
+        };
+
+        let meta: HashMap<String, zbus::OwnedVariant> = reply
+            .body()
+            .deserialize()
+            .map_err(|e| format!("failed to deserialize ScreenShot2 metadata: {e}"))?;
+
+        if let Some(val) = meta.get("type")
+            && let zbus::Variant::Str(kind) = &**val
+            && kind.as_str() != "raw"
+        {
+            let _ = reader_task.await;
+            return Err(format!(
+                "KWin ScreenShot2 returned unsupported buffer type '{kind}'"
+            ));
+        }
+
+        let width = extract_meta_u32(&meta, "width")?;
+        let height = extract_meta_u32(&meta, "height")?;
+        let stride = extract_meta_u32(&meta, "stride")?;
+        let qt_format = extract_meta_u32(&meta, "format")?;
+
+        let raw_bytes = match tokio::time::timeout(KWIN_SCREENSHOT2_TIMEOUT, reader_task).await {
+            Ok(Ok(Ok(bytes))) => bytes,
+            Ok(Ok(Err(err))) => return Err(err),
+            Ok(Err(err)) => return Err(format!("ScreenShot2 reader task panicked: {err}")),
+            Err(_) => {
+                return Err("Timed out reading pixel bytes from KWin ScreenShot2 pipe".to_string());
+            }
+        };
+
+        tauri::async_runtime::spawn_blocking(move || {
+            let rgba = decode_qimage_raw_to_rgba(&raw_bytes, width, height, stride, qt_format)?;
+            let png_bytes = encode_rgba_to_png(&rgba, width, height)?;
+            let b64 = encode_base64(&png_bytes);
+            Ok::<(String, u32, u32), String>((b64, width, height))
+        })
+        .await
+        .map_err(|e| format!("ScreenShot2 PNG encoding task failed: {e}"))?
+    }
+
+    async fn kwin_capture_window_screenshot2(
+        window_id: &str,
+    ) -> Result<(String, u32, u32), String> {
+        let conn = zbus::Connection::session()
+            .await
+            .map_err(|e| format!("D-Bus session connection failed: {e}"))?;
+
+        match kwin_capture_window_screenshot2_once(&conn, window_id).await {
+            Ok(result) => Ok(result),
+            Err(first_err) => {
+                if is_screenshot2_unauthorized_error(&first_err)
+                    && Path::new(KWIN_SCREENSHOT2_DESKTOP_FILE).exists()
+                    && !KBUILDSYCOCA_REFRESHED.swap(true, Ordering::SeqCst)
+                {
+                    info!(
+                        desktop_file = KWIN_SCREENSHOT2_DESKTOP_FILE,
+                        "ScreenShot2 returned NoAuthorized with installed desktop file; running kbuildsycoca6 --noincremental once and retrying"
+                    );
+                    let _ = tauri::async_runtime::spawn_blocking(|| {
+                        let _ = Command::new("kbuildsycoca6")
+                            .arg("--noincremental")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    })
+                    .await;
+                    return kwin_capture_window_screenshot2_once(&conn, window_id).await;
+                }
+                Err(first_err)
+            }
+        }
+    }
+
+    async fn kwin_focus_and_restore_capture(
+        event_id: &str,
+        target: &DesktopWindowInfo,
+        fallback_reason: &str,
+    ) -> WindowActionResult {
+        let label = display_label(target);
+        let focus_payload = match run_kwin_script(&KwinScriptOperation::FocusAndReportPrevious {
+            id: target.id.clone(),
+        })
+        .await
+        {
+            Ok(payload) if payload.ok => payload,
+            Ok(payload) => return WindowActionResult::err(event_id, payload.message),
+            Err(KwinError::ActionFailed(msg)) => return WindowActionResult::err(event_id, msg),
+            Err(KwinError::Unavailable(msg)) => {
+                return WindowActionResult::err(
+                    event_id,
+                    format!("KDE KWin window control unavailable: {msg}"),
+                );
+            }
+        };
+
+        let focus_state = focus_payload.focus_state.unwrap_or_default();
+        let mut focus_confirmed = focus_state.active_id.as_deref() == Some(target.id.as_str());
+
+        if !focus_confirmed {
+            for _ in 0..FOCUS_POLL_MAX_ATTEMPTS {
+                tokio::time::sleep(FOCUS_POLL_INTERVAL).await;
+                if let Ok(poll) = run_kwin_script(&KwinScriptOperation::GetActiveWindowId).await
+                    && poll.ok
+                    && poll
+                        .focus_state
+                        .as_ref()
+                        .and_then(|s| s.active_id.as_deref())
+                        == Some(target.id.as_str())
+                {
+                    focus_confirmed = true;
+                    break;
+                }
+            }
+        }
+
+        let capture_result = if !focus_confirmed {
+            Err(format!(
+                "Target window \"{label}\" ({}) did not become active within {}ms; aborted strict capture to avoid capturing the wrong window",
+                target.id,
+                FOCUS_POLL_INTERVAL.as_millis() * (FOCUS_POLL_MAX_ATTEMPTS as u128)
+            ))
+        } else {
+            tokio::time::sleep(Duration::from_millis(FOCUS_REPAINT_SETTLE_MS)).await;
+            match tauri::async_runtime::spawn_blocking(|| {
+                let shot = capture_screenshot(ScreenshotMode::StrictActiveWindow)?;
+                let b64 = encode_base64(&shot.png_bytes);
+                Ok::<(String, String, Option<u32>, Option<u32>), String>((
+                    b64,
+                    shot.mime,
+                    shot.width,
+                    shot.height,
+                ))
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => Err(format!("screenshot capture task failed: {err}")),
+            }
+        };
+
+        // Always restore minimized state, virtual desktop, and previously active window.
+        let restore_op = KwinScriptOperation::RestoreState {
+            prev_active_id: focus_state
+                .prev_active_id
+                .filter(|prev| prev != &target.id),
+            prev_desktop_id: focus_state.prev_desktop_id,
+            re_minimize_id: if focus_state.target_was_minimized {
+                Some(target.id.clone())
+            } else {
+                None
+            },
+        };
+        if let Err(err) = run_kwin_script(&restore_op).await {
+            let err_msg = match err {
+                KwinError::Unavailable(m) | KwinError::ActionFailed(m) => m,
+            };
+            warn!(error = %err_msg, "Failed to restore previous KWin window state after screenshot fallback");
+        }
+
+        match capture_result {
+            Ok((b64, mime, width, height)) => {
+                let dims_suffix = match (width, height) {
+                    (Some(w), Some(h)) => format!(", {w}x{h}"),
+                    _ => String::new(),
+                };
+                let message = format!(
+                    "Captured screenshot of \"{label}\" ({}) via focus-and-restore fallback ({fallback_reason}{dims_suffix})",
+                    target.id
+                );
+                WindowActionResult::ok_with_screenshot(
+                    event_id,
+                    message,
+                    b64,
+                    mime,
+                    SCREENSHOT_FILENAME,
+                )
+            }
+            Err(err) => WindowActionResult::err(
+                event_id,
+                format!(
+                    "Failed to capture screenshot of \"{label}\" ({}) via focus-and-restore fallback ({fallback_reason}): {err}",
+                    target.id
+                ),
+            ),
+        }
+    }
+
+    fn x11_get_active_window_id() -> Option<String> {
+        Command::new("xprop")
+            .args(["-root", "_NET_ACTIVE_WINDOW"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| parse_xprop_active_window(&String::from_utf8_lossy(&o.stdout)))
+    }
+
+    async fn x11_focus_and_restore_capture(
+        event_id: &str,
+        target: &DesktopWindowInfo,
+        fallback_reason: &str,
+    ) -> WindowActionResult {
+        let label = display_label(target);
+        let target_clone = target.clone();
+        let reason_owned = fallback_reason.to_string();
+
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            let prev_active = x11_get_active_window_id();
+            let target_norm =
+                normalize_x11_window_id(&target_clone.id).unwrap_or_else(|| target_clone.id.clone());
+
+            let st = Command::new("wmctrl")
+                .args(["-ia", &target_clone.id])
+                .stdin(Stdio::null())
+                .status()
+                .map_err(|e| format!("wmctrl -ia failed: {e}"))?;
+            if !st.success() {
+                return Err(format!("wmctrl failed to focus '{}'", target_clone.title));
+            }
+
+            let mut focus_confirmed = false;
+            for _ in 0..FOCUS_POLL_MAX_ATTEMPTS {
+                if x11_get_active_window_id().as_deref() == Some(target_norm.as_str()) {
+                    focus_confirmed = true;
+                    break;
+                }
+                std::thread::sleep(FOCUS_POLL_INTERVAL);
+            }
+
+            let capture_res = if !focus_confirmed {
+                Err(format!(
+                    "Target window \"{}\" ({}) did not become active within {}ms; aborted strict capture",
+                    display_label(&target_clone),
+                    target_clone.id,
+                    FOCUS_POLL_INTERVAL.as_millis() * (FOCUS_POLL_MAX_ATTEMPTS as u128)
+                ))
+            } else {
+                std::thread::sleep(Duration::from_millis(FOCUS_REPAINT_SETTLE_MS));
+                capture_screenshot(ScreenshotMode::StrictActiveWindow).map(|shot| {
+                    let b64 = encode_base64(&shot.png_bytes);
+                    (b64, shot.mime, shot.width, shot.height)
+                })
+            };
+
+            // Restore minimized state and previously active X11 window.
+            if target_clone.minimized {
+                let _ = Command::new("xdotool")
+                    .args(["windowminimize", &target_clone.id])
+                    .stdin(Stdio::null())
+                    .status();
+            }
+            if let Some(prev) = prev_active.filter(|p| p != &target_norm) {
+                let _ = Command::new("wmctrl")
+                    .args(["-ia", &prev])
+                    .stdin(Stdio::null())
+                    .status();
+            }
+
+            capture_res
+        })
+        .await;
+
+        match res {
+            Ok(Ok((b64, mime, width, height))) => {
+                let dims_suffix = match (width, height) {
+                    (Some(w), Some(h)) => format!(", {w}x{h}"),
+                    _ => String::new(),
+                };
+                let message = format!(
+                    "Captured screenshot of \"{label}\" ({}) via focus-and-restore fallback ({reason_owned}{dims_suffix})",
+                    target.id
+                );
+                WindowActionResult::ok_with_screenshot(
+                    event_id,
+                    message,
+                    b64,
+                    mime,
+                    SCREENSHOT_FILENAME,
+                )
+            }
+            Ok(Err(err)) => WindowActionResult::err(
+                event_id,
+                format!(
+                    "Failed to capture screenshot of \"{label}\" ({}) via focus-and-restore fallback ({reason_owned}): {err}",
+                    target.id
+                ),
+            ),
             Err(err) => {
                 WindowActionResult::err(event_id, format!("screenshot capture task failed: {err}"))
             }
@@ -496,6 +1054,7 @@ mod linux {
                     ok: true,
                     message: format!("Listed {count} window(s)"),
                     windows: Some(windows),
+                    focus_state: None,
                 })
             }
             WindowAction::MinimizeAll => {
@@ -530,6 +1089,7 @@ mod linux {
                         ok: true,
                         message: "Showing desktop (wmctrl)".to_string(),
                         windows: None,
+                        focus_state: None,
                     });
                 }
                 Ok(KwinCallbackPayload {
@@ -540,6 +1100,7 @@ mod linux {
                         "All windows are already minimized".to_string()
                     },
                     windows: None,
+                    focus_state: None,
                 })
             }
             WindowAction::RestoreAll => {
@@ -574,6 +1135,7 @@ mod linux {
                         "Restored desktop".to_string()
                     },
                     windows: None,
+                    focus_state: None,
                 })
             }
             WindowAction::Focus { query } => {
@@ -592,6 +1154,7 @@ mod linux {
                     ok: true,
                     message: format!("Focused {}", display_label(target)),
                     windows: None,
+                    focus_state: None,
                 })
             }
             WindowAction::Minimize { query } => {
@@ -624,6 +1187,7 @@ mod linux {
                         "Matching window(s) already minimized".to_string()
                     },
                     windows: None,
+                    focus_state: None,
                 })
             }
             WindowAction::Maximize { query } => {
@@ -654,6 +1218,7 @@ mod linux {
                     ok: true,
                     message: format!("{verb} {label}"),
                     windows: None,
+                    focus_state: None,
                 })
             }
             WindowAction::Close { query } => {
@@ -672,6 +1237,7 @@ mod linux {
                     ok: true,
                     message: format!("Closed {label}"),
                     windows: None,
+                    focus_state: None,
                 })
             }
             WindowAction::Launch { .. } | WindowAction::Screenshot { .. } => {

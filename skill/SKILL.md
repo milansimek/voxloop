@@ -150,35 +150,42 @@ voxloop tv display --contrast 1.1 --warmth 12 --black-level 8 --white-level 245
 voxloop tv home
 ```
 
-## Remote KDE desktop window control (`voxloop window`)
+## Remote desktop window control (`voxloop window`)
 
-When the user asks to list, focus, minimize, maximize, close windows, or launch an app on their KDE Plasma Linux desktop (running the VoxLoop desktop app):
+When the user asks to list, focus, minimize, maximize, close windows, launch an app, or capture a screenshot on their Linux desktop (running the VoxLoop desktop app):
 
 - **Explicit opt-in ONLY** — only run `voxloop window` when the user asks (never close or disrupt windows unsolicited).
 - Target defaults to `--device linux`, or pass `--device <device_id>` / custom device name.
+- **Stable window-ID targeting:** `screenshot <query>`, `focus`, `minimize`, `maximize`, and `close` all accept either a title/app query **or** a stable window ID from `voxloop window list` (e.g. KWin `{uuid}` with or without braces, or X11 `0x...` hex ID). Prefer the stable window ID for browser windows or apps whose tab title changes during navigation.
+- **Background capture without focus stealing & platform limitations:**
+  - **KDE Plasma 6 (Wayland & X11, `.deb`/`.rpm` package):** The packaged desktop app registers `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` and captures targeted windows directly from KWin by window ID in the background with **no focus change or window raising** (even if occluded behind other windows).
+  - **X11 (without KWin `ScreenShot2`):** Captures directly via `import -window <id>` with no focus change.
+  - **Limitations:** Minimized Wayland windows (whose surfaces are unmapped by KWin) or unprivileged dev/non-KDE Wayland binaries fall back to briefly activating the window, capturing strictly active-window mode, and restoring the previously active window, desktop, and minimized state. The result message (and `--json` output) states whether background capture or focus-and-restore fallback was used.
 
 ```bash
-# List open windows on the desktop
+# List open windows on the desktop (prints STATE, APP, TITLE, and stable ID)
 voxloop window list
 
 # Minimize or restore all windows
 voxloop window minimize-all
 voxloop window restore-all
 
-# Focus, minimize, maximize, or gracefully close a window by app name or title
+# Focus, minimize, maximize, or gracefully close by app/title query OR stable window ID
 voxloop window focus firefox
+voxloop window focus '{12345678-1234-5678-9abc-def012345678}'   # KWin {uuid} (braces optional)
 voxloop window minimize konsole
-voxloop window maximize code
+voxloop window maximize 0x04a00007                               # X11 hex window ID
 voxloop window close spotify
 
 # Launch a desktop application
 voxloop window launch dolphin
 
 # Capture a screenshot on the desktop (downloads to local cache and prints its file path)
-voxloop window screenshot                   # current monitor
-voxloop window screenshot --active          # currently active window
-voxloop window screenshot --full            # all monitors
-voxloop window screenshot firefox           # focus matching window, then capture it
+voxloop window screenshot                                        # current monitor
+voxloop window screenshot --active                               # currently active window
+voxloop window screenshot --full                                 # all monitors
+voxloop window screenshot firefox                                # by title/app query (background capture when supported)
+voxloop window screenshot '{12345678-1234-5678-9abc-def012345678}' # by stable window ID (ideal for changing browser tabs)
 ```
 
 ## Common Commands
@@ -205,8 +212,8 @@ voxloop sessions
 # List available voice presets and override a session's voice, speed, or friendly callsign
 voxloop voices
 voxloop notify --voice us_deep_male --speed 1.15 "Switched to a faster baritone voice for this session."
-voxloop listen --name Scotty --timeout 12h --json
-voxloop notify --name Scotty "Got it, I'll go by Scotty from now on."
+voxloop listen --name Atlas --timeout 12h --json
+voxloop notify --name Atlas "Got it, I'll go by Atlas from now on."
 
 # Inspect open prompts or current auto-detected identity & voice
 voxloop list
@@ -228,6 +235,6 @@ voxloop config show
 - `voxloop` automatically detects your harness (`agy`, `claude`, `opencode`, `hermes`), git worktree project name, host, and session title, and assigns a stable voice per agent peer (or uses the server's configured main voice).
 - **Per-session custom voice:** If the user asks you to use a different voice for this session (e.g., *"use a female voice from now on"* or *"switch to Late-Night Baritone"*), run `voxloop voices` to see the live preset IDs, pick the matching preset ID, and pass `--voice <preset_id>` on all subsequent `voxloop ask` and `voxloop notify` calls in this session.
 - **Per-message speech speed:** Pass `--speed <0.75..1.50>` (e.g., `--speed 1.15`) on `voxloop ask` or `voxloop notify` to override the voice's configured speed for that message.
-- **Friendly callsign (`--name <NAME>`):** Optional on `voxloop ask`, `voxloop notify`, and `voxloop listen`. If the user asks you by voice to change your name (e.g., *"Call yourself Scotty from now on"*), pass `--name Scotty` immediately on your reply and re-armed `voxloop listen` so the Sessions tab, intro announcements, and voice routing update right away.
+- **Friendly callsign (`--name <NAME>`):** Optional on `voxloop ask`, `voxloop notify`, and `voxloop listen`. If the user asks you by voice to change your name (e.g., *"Call yourself Atlas from now on"*), pass `--name Atlas` immediately on your reply and re-armed `voxloop listen` so the Sessions tab, intro announcements, and voice routing update right away.
 - Override peer/project only when needed with `--peer <name>` or `--project <name>`.
 - For piped input, pass `-` or `--stdin` (e.g. `printf 'Ready to ship?' | voxloop ask --stdin --wait`).

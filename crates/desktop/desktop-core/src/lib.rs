@@ -38,14 +38,14 @@ pub use monitor::{
 };
 pub use screenshot::{
     CapturedScreenshot, LinuxScreenshotTool, PNG_MIME, PNG_SIGNATURE, ScreenshotMode, bgra_to_rgba,
-    capture_screenshot, crop_rgba, dib_to_rgba, encode_base64, encode_rgba_to_png,
-    is_all_black_rgba, is_png, linux_capture_tool_order, parse_png_dimensions,
-    trim_png_after_iend,
+    capture_screenshot, capture_x11_window_by_id, crop_rgba, decode_qimage_raw_to_rgba,
+    dib_to_rgba, encode_base64, encode_rgba_to_png, is_all_black_rgba, is_png,
+    linux_capture_tool_order, parse_png_dimensions, trim_png_after_iend,
 };
 pub use window_control::{
     ALLOWLISTED_LAUNCH_COMMANDS, DesktopEntryMeta, DesktopWindowInfo, KWIN_CALLBACK_INTERFACE,
     KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH, KwinCallbackPayload, KwinCallbackTarget,
-    KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS, MAX_WINDOW_QUERY_CHARS,
+    KwinFocusState, KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS, MAX_WINDOW_QUERY_CHARS,
     WINDOW_ACTION_RESULT_PATH, WINDOW_ACTION_SSE_EVENT, WindowAction, WindowActionEvent,
     WindowActionKind, WindowActionResult, WindowScreenshotTarget, X11WindowState,
     build_kwin_script, classify_screenshot_target, escape_js_string, is_voxloop_window,

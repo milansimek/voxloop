@@ -125,7 +125,7 @@ pub struct AskArgs {
     #[arg(long)]
     pub project: Option<String>,
 
-    /// Set or update this session's friendly callsign name (e.g. "Maya", "Scotty")
+    /// Set or update this session's friendly callsign name (e.g. "Maya", "Atlas")
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
@@ -167,7 +167,7 @@ pub struct NotifyArgs {
     #[arg(long)]
     pub project: Option<String>,
 
-    /// Set or update this session's friendly callsign name (e.g. "Maya", "Scotty")
+    /// Set or update this session's friendly callsign name (e.g. "Maya", "Atlas")
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
@@ -224,7 +224,7 @@ pub struct ListenArgs {
     #[arg(long)]
     pub project: Option<String>,
 
-    /// Set or update this session's friendly callsign name (e.g. "Maya", "Scotty")
+    /// Set or update this session's friendly callsign name (e.g. "Maya", "Atlas")
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
@@ -528,7 +528,7 @@ pub struct WindowArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum WindowCommand {
-    /// List open user windows on the target desktop
+    /// List open user windows (with stable IDs for targeting) on the target desktop
     List,
     /// Minimize all open windows on the target desktop
     #[command(name = "minimize-all")]
@@ -536,23 +536,35 @@ pub enum WindowCommand {
     /// Restore all minimized windows on the target desktop
     #[command(name = "restore-all")]
     RestoreAll,
-    /// Focus/activate a window matching the query
+    /// Focus/activate a window by title/app query or stable window ID from `window list`
     Focus(WindowQueryArgs),
-    /// Minimize window(s) matching the query
+    /// Minimize window(s) by title/app query or stable window ID from `window list`
     Minimize(WindowQueryArgs),
-    /// Toggle maximize on a window matching the query
+    /// Toggle maximize on a window by title/app query or stable window ID from `window list`
     Maximize(WindowQueryArgs),
-    /// Gracefully close a window matching the query
+    /// Gracefully close a window by title/app query or stable window ID from `window list`
     Close(WindowQueryArgs),
     /// Launch an application on the target desktop
     Launch(WindowLaunchArgs),
-    /// Capture a screenshot of the desktop, active window, full screen, or a matching window
+    /// Capture a screenshot of the current monitor, active window, full desktop, or a specific window
+    ///
+    /// Targeted window captures accept a title/app query or a stable window ID from
+    /// `voxloop window list` (e.g. KWin `{uuid}` with or without braces, or X11 `0x...` hex ID).
+    /// On KDE Plasma 6 (Wayland & X11) installed via the `.deb`/`.rpm` package (which registers
+    /// `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`), targeted windows are captured
+    /// directly from KWin by window ID in the background with no focus change or window raising
+    /// (even when occluded). On X11 without KWin `ScreenShot2`, captures run directly via
+    /// `import -window <id>` with no focus change. Minimized Wayland windows (unmapped by KWin)
+    /// or unprivileged dev/non-KDE Wayland binaries fall back to briefly activating the window,
+    /// capturing strictly active-window mode, and restoring the previous focus/desktop/minimized
+    /// state; the result message states whether background capture or focus-and-restore fallback
+    /// was used.
     Screenshot(WindowScreenshotArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct WindowQueryArgs {
-    /// Window title or application query
+    /// Window title/app query or stable window ID from `window list` (e.g. KWin `{uuid}` or X11 `0x...`)
     #[arg(required = true, value_name = "QUERY")]
     pub query: Vec<String>,
 }
@@ -566,7 +578,7 @@ pub struct WindowLaunchArgs {
 
 #[derive(Debug, Args)]
 pub struct WindowScreenshotArgs {
-    /// Optional target: active, monitor, full, or a window title/app query (defaults to current monitor)
+    /// Optional target: active, monitor, full, a window title/app query, or a stable window ID from `window list` (defaults to current monitor)
     #[arg(value_name = "QUERY", conflicts_with_all = ["active", "monitor", "full"])]
     pub query: Vec<String>,
 
@@ -2550,6 +2562,33 @@ mod tests {
                 }
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Stable window IDs (KWin {uuid}, bare uuid, and X11 0x... hex ID) parse as queries
+        for id in [
+            "{12345678-1234-5678-9abc-def012345678}",
+            "12345678-1234-5678-9abc-def012345678",
+            "0x04a00007",
+        ] {
+            let parsed_focus = Cli::try_parse_from(["voxloop", "window", "focus", id])
+                .unwrap_or_else(|e| panic!("failed parsing window focus {id}: {e}"));
+            match parsed_focus.command {
+                Command::Window(WindowArgs {
+                    action: WindowCommand::Focus(q),
+                    ..
+                }) => assert_eq!(q.query, vec![id]),
+                other => panic!("unexpected command: {other:?}"),
+            }
+
+            let parsed_shot = Cli::try_parse_from(["voxloop", "window", "screenshot", id])
+                .unwrap_or_else(|e| panic!("failed parsing window screenshot {id}: {e}"));
+            match parsed_shot.command {
+                Command::Window(WindowArgs {
+                    action: WindowCommand::Screenshot(s),
+                    ..
+                }) => assert_eq!(s.query, vec![id]),
+                other => panic!("unexpected command: {other:?}"),
+            }
         }
 
         // Conflicting screenshot mode flags / query must fail clap parsing

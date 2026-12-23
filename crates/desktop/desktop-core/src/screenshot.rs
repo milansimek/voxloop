@@ -19,6 +19,9 @@ const MAX_CAPTURE_DIMENSION: u32 = 32_768;
 #[serde(rename_all = "snake_case")]
 pub enum ScreenshotMode {
     ActiveWindow,
+    /// Capture strictly the currently focused window; never silently fall back to
+    /// current monitor (`-m`) or full desktop (`-f`) captures.
+    StrictActiveWindow,
     CurrentMonitor,
     FullDesktop,
     Region,
@@ -29,6 +32,7 @@ impl ScreenshotMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ActiveWindow => "active_window",
+            Self::StrictActiveWindow => "strict_active_window",
             Self::CurrentMonitor => "current_monitor",
             Self::FullDesktop => "full_desktop",
             Self::Region => "region",
@@ -49,12 +53,13 @@ impl FromStr for ScreenshotMode {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "active_window" => Ok(Self::ActiveWindow),
+            "strict_active_window" => Ok(Self::StrictActiveWindow),
             "current_monitor" => Ok(Self::CurrentMonitor),
             "full_desktop" => Ok(Self::FullDesktop),
             "region" => Ok(Self::Region),
             "clipboard" => Ok(Self::Clipboard),
             other => Err(format!(
-                "invalid screenshot mode '{other}' (expected active_window, current_monitor, full_desktop, region, or clipboard)"
+                "invalid screenshot mode '{other}' (expected active_window, strict_active_window, current_monitor, full_desktop, region, or clipboard)"
             )),
         }
     }
@@ -76,6 +81,262 @@ pub struct CapturedScreenshot {
 /// so callers in async/UI runtimes should run it on a blocking worker thread.
 pub fn capture_screenshot(mode: ScreenshotMode) -> Result<CapturedScreenshot, String> {
     platform::capture_screenshot(mode)
+}
+
+/// Capture a specific mapped X11 window by hex window ID (`0x...`) using ImageMagick `import`
+/// without focusing or raising the target window.
+///
+/// Always fails on Wayland and non-Linux platforms.
+pub fn capture_x11_window_by_id(window_id: &str) -> Result<CapturedScreenshot, String> {
+    platform::capture_x11_window_by_id(window_id)
+}
+
+#[inline]
+fn unpremultiply_u8(c: u8, a: u8) -> u8 {
+    if a == 0 {
+        0
+    } else if a == 255 {
+        c
+    } else {
+        ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+    }
+}
+
+#[inline]
+fn scale_10bit_to_u8(c10: u32) -> u8 {
+    ((c10 * 255 + 511) / 1023).min(255) as u8
+}
+
+#[inline]
+fn unpremultiply_10bit_a2_to_u8(c10: u32, a2: u32) -> u8 {
+    if a2 == 0 {
+        0
+    } else if a2 == 3 {
+        scale_10bit_to_u8(c10)
+    } else {
+        let denom = a2 * 1023;
+        ((c10 * 3 * 255 + denom / 2) / denom).min(255) as u8
+    }
+}
+
+/// Decode raw pixel bytes produced by KDE KWin `org.kde.KWin.ScreenShot2` (`QImage::constBits()`)
+/// into tightly-packed 8-bit RGBA (`width * height * 4` bytes).
+///
+/// Supports Qt 6 `QImage::Format` values:
+/// - `4`: `Format_RGB32` (little-endian `[B, G, R, _]`)
+/// - `5`: `Format_ARGB32` (little-endian `[B, G, R, A]`)
+/// - `6`: `Format_ARGB32_Premultiplied`
+/// - `13`: `Format_RGB888` (`[R, G, B]`)
+/// - `16`: `Format_RGBX8888` (`[R, G, B, _]`)
+/// - `17`: `Format_RGBA8888` (`[R, G, B, A]`)
+/// - `18`: `Format_RGBA8888_Premultiplied`
+/// - `24`: `Format_BGR30` (32-bit LE packed `x2 B10 G10 R10`)
+/// - `25`: `Format_A2BGR30_Premultiplied`
+/// - `26`: `Format_RGB30` (32-bit LE packed `x2 R10 G10 B10`)
+/// - `27`: `Format_A2RGB30_Premultiplied`
+pub fn decode_qimage_raw_to_rgba(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    qt_format: u32,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "invalid QImage dimensions ({width}x{height}): must be non-zero"
+        ));
+    }
+    if width > MAX_CAPTURE_DIMENSION || height > MAX_CAPTURE_DIMENSION {
+        return Err(format!(
+            "QImage dimensions exceed supported limit ({width}x{height})"
+        ));
+    }
+
+    let bpp: usize = match qt_format {
+        13 => 3,
+        4 | 5 | 6 | 16 | 17 | 18 | 24 | 25 | 26 | 27 => 4,
+        other => return Err(format!("unsupported Qt QImage::Format ({other})")),
+    };
+
+    let w = width as usize;
+    let h = height as usize;
+    let stride_usize = stride as usize;
+    let min_stride = w
+        .checked_mul(bpp)
+        .ok_or_else(|| "QImage row stride overflow".to_string())?;
+    if stride_usize < min_stride {
+        return Err(format!(
+            "invalid QImage stride ({stride_usize} < minimum {min_stride} for width {width} at {bpp} Bpp)"
+        ));
+    }
+    let needed = stride_usize
+        .checked_mul(h)
+        .ok_or_else(|| "QImage buffer size overflow".to_string())?;
+    if raw.len() < needed {
+        return Err(format!(
+            "truncated QImage raw buffer: expected at least {needed} bytes ({height} rows * stride {stride}), got {}",
+            raw.len()
+        ));
+    }
+
+    let out_len = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "RGBA output buffer size overflow".to_string())?;
+    let mut out = vec![0u8; out_len];
+
+    for y in 0..h {
+        let src_row = &raw[y * stride_usize..y * stride_usize + min_stride];
+        let dst_row = &mut out[y * w * 4..(y + 1) * w * 4];
+
+        match qt_format {
+            // Format_RGB32: LE [B, G, R, _] -> [R, G, B, 255]
+            4 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                    dst_row[d + 3] = 255;
+                }
+            }
+            // Format_ARGB32: LE [B, G, R, A] -> [R, G, B, A]
+            5 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s + 2];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s];
+                    dst_row[d + 3] = src_row[s + 3];
+                }
+            }
+            // Format_ARGB32_Premultiplied: LE [B, G, R, A] -> unpremultiplied [R, G, B, A]
+            6 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let a = src_row[s + 3];
+                    dst_row[d] = unpremultiply_u8(src_row[s + 2], a);
+                    dst_row[d + 1] = unpremultiply_u8(src_row[s + 1], a);
+                    dst_row[d + 2] = unpremultiply_u8(src_row[s], a);
+                    dst_row[d + 3] = a;
+                }
+            }
+            // Format_RGB888: [R, G, B] -> [R, G, B, 255]
+            13 => {
+                for x in 0..w {
+                    let s = x * 3;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s + 2];
+                    dst_row[d + 3] = 255;
+                }
+            }
+            // Format_RGBX8888: [R, G, B, _] -> [R, G, B, 255]
+            16 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    dst_row[d] = src_row[s];
+                    dst_row[d + 1] = src_row[s + 1];
+                    dst_row[d + 2] = src_row[s + 2];
+                    dst_row[d + 3] = 255;
+                }
+            }
+            // Format_RGBA8888: [R, G, B, A]
+            17 => {
+                dst_row.copy_from_slice(src_row);
+            }
+            // Format_RGBA8888_Premultiplied: unpremultiply [R, G, B, A]
+            18 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let a = src_row[s + 3];
+                    dst_row[d] = unpremultiply_u8(src_row[s], a);
+                    dst_row[d + 1] = unpremultiply_u8(src_row[s + 1], a);
+                    dst_row[d + 2] = unpremultiply_u8(src_row[s + 2], a);
+                    dst_row[d + 3] = a;
+                }
+            }
+            // Format_BGR30: 32-bit LE packed x2 B10 G10 R10
+            24 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let px = u32::from_le_bytes([
+                        src_row[s],
+                        src_row[s + 1],
+                        src_row[s + 2],
+                        src_row[s + 3],
+                    ]);
+                    dst_row[d] = scale_10bit_to_u8(px & 0x3FF);
+                    dst_row[d + 1] = scale_10bit_to_u8((px >> 10) & 0x3FF);
+                    dst_row[d + 2] = scale_10bit_to_u8((px >> 20) & 0x3FF);
+                    dst_row[d + 3] = 255;
+                }
+            }
+            // Format_A2BGR30_Premultiplied: 32-bit LE packed A2 B10 G10 R10
+            25 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let px = u32::from_le_bytes([
+                        src_row[s],
+                        src_row[s + 1],
+                        src_row[s + 2],
+                        src_row[s + 3],
+                    ]);
+                    let a2 = (px >> 30) & 0x3;
+                    dst_row[d] = unpremultiply_10bit_a2_to_u8(px & 0x3FF, a2);
+                    dst_row[d + 1] = unpremultiply_10bit_a2_to_u8((px >> 10) & 0x3FF, a2);
+                    dst_row[d + 2] = unpremultiply_10bit_a2_to_u8((px >> 20) & 0x3FF, a2);
+                    dst_row[d + 3] = (a2 * 85) as u8;
+                }
+            }
+            // Format_RGB30: 32-bit LE packed x2 R10 G10 B10
+            26 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let px = u32::from_le_bytes([
+                        src_row[s],
+                        src_row[s + 1],
+                        src_row[s + 2],
+                        src_row[s + 3],
+                    ]);
+                    dst_row[d] = scale_10bit_to_u8((px >> 20) & 0x3FF);
+                    dst_row[d + 1] = scale_10bit_to_u8((px >> 10) & 0x3FF);
+                    dst_row[d + 2] = scale_10bit_to_u8(px & 0x3FF);
+                    dst_row[d + 3] = 255;
+                }
+            }
+            // Format_A2RGB30_Premultiplied: 32-bit LE packed A2 R10 G10 B10
+            27 => {
+                for x in 0..w {
+                    let s = x * 4;
+                    let d = x * 4;
+                    let px = u32::from_le_bytes([
+                        src_row[s],
+                        src_row[s + 1],
+                        src_row[s + 2],
+                        src_row[s + 3],
+                    ]);
+                    let a2 = (px >> 30) & 0x3;
+                    dst_row[d] = unpremultiply_10bit_a2_to_u8((px >> 20) & 0x3FF, a2);
+                    dst_row[d + 1] = unpremultiply_10bit_a2_to_u8((px >> 10) & 0x3FF, a2);
+                    dst_row[d + 2] = unpremultiply_10bit_a2_to_u8(px & 0x3FF, a2);
+                    dst_row[d + 3] = (a2 * 85) as u8;
+                }
+            }
+            _ => unreachable!("validated above"),
+        }
+    }
+
+    Ok(out)
 }
 
 /// Returns `true` when `bytes` begins with the 8-byte PNG signature.
@@ -595,6 +856,7 @@ pub fn linux_capture_tool_order(
 fn spectacle_flag_sequence(mode: ScreenshotMode) -> &'static [&'static str] {
     match mode {
         ScreenshotMode::ActiveWindow => &["-a", "-m", "-f"],
+        ScreenshotMode::StrictActiveWindow => &["-a"],
         ScreenshotMode::CurrentMonitor => &["-m", "-f"],
         ScreenshotMode::FullDesktop => &["-f"],
         ScreenshotMode::Region => &["-r"],
@@ -1055,7 +1317,9 @@ mod platform {
         };
 
         let run = match mode {
-            ScreenshotMode::ActiveWindow => run_command("gnome-screenshot", &["-w", "-f", path_str]),
+            ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow => {
+                run_command("gnome-screenshot", &["-w", "-f", path_str])
+            }
             ScreenshotMode::Region => run_command("gnome-screenshot", &["-a", "-f", path_str]),
             ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
                 run_command("gnome-screenshot", &["-f", path_str])
@@ -1103,7 +1367,7 @@ mod platform {
         ];
 
         let run = match mode {
-            ScreenshotMode::ActiveWindow => {
+            ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow => {
                 let mut args = base_args.to_vec();
                 args.extend_from_slice(&[
                     "org.gnome.Shell.Screenshot.ScreenshotWindow",
@@ -1174,7 +1438,9 @@ mod platform {
             ScreenshotMode::ActiveWindow
             | ScreenshotMode::CurrentMonitor
             | ScreenshotMode::FullDesktop => "0",
-            ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
+            ScreenshotMode::StrictActiveWindow | ScreenshotMode::Clipboard => {
+                return ToolAttempt::Unavailable;
+            }
         };
 
         const PORTAL_SCRIPT: &str = r#"
@@ -1302,6 +1568,14 @@ else:
                 Some(geom) => run_command("grim", &["-g", &geom, path_str]),
                 None => run_command("grim", &[path_str]),
             },
+            ScreenshotMode::StrictActiveWindow => match query_wlroots_active_window_geometry() {
+                Some(geom) => run_command("grim", &["-g", &geom, path_str]),
+                None => {
+                    return ToolAttempt::Failed(
+                        "cannot determine active window geometry on wlroots".to_string(),
+                    );
+                }
+            },
             ScreenshotMode::CurrentMonitor => match query_hyprland_focused_monitor() {
                 Some(output_name) => run_command("grim", &["-o", &output_name, path_str]),
                 None => run_command("grim", &[path_str]),
@@ -1319,7 +1593,7 @@ else:
 
     fn capture_with_xfce4_screenshooter(mode: ScreenshotMode) -> ToolAttempt {
         let flag = match mode {
-            ScreenshotMode::ActiveWindow => "-w",
+            ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow => "-w",
             ScreenshotMode::Region => "-r",
             ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => "-f",
             ScreenshotMode::Clipboard => return ToolAttempt::Unavailable,
@@ -1352,6 +1626,14 @@ else:
                     &["-window", target.as_deref().unwrap_or("root"), path_str],
                 )
             }
+            ScreenshotMode::StrictActiveWindow => {
+                let Some(target) = query_x11_active_window_id() else {
+                    return ToolAttempt::Failed(
+                        "cannot determine active X11 window ID for strict capture".to_string(),
+                    );
+                };
+                run_command("import", &["-window", &target, path_str])
+            }
             ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
                 run_command("import", &["-window", "root", path_str])
             }
@@ -1373,7 +1655,9 @@ else:
         };
 
         let run = match mode {
-            ScreenshotMode::ActiveWindow => run_command("scrot", &["-u", path_str]),
+            ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow => {
+                run_command("scrot", &["-u", path_str])
+            }
             ScreenshotMode::CurrentMonitor | ScreenshotMode::FullDesktop => {
                 run_command("scrot", &[path_str])
             }
@@ -1478,10 +1762,44 @@ else:
     pub fn capture_screenshot(mode: ScreenshotMode) -> Result<CapturedScreenshot, String> {
         match mode {
             ScreenshotMode::ActiveWindow
+            | ScreenshotMode::StrictActiveWindow
             | ScreenshotMode::CurrentMonitor
             | ScreenshotMode::FullDesktop
             | ScreenshotMode::Region => capture_screen_mode(mode),
             ScreenshotMode::Clipboard => capture_clipboard(),
+        }
+    }
+
+    pub fn capture_x11_window_by_id(window_id: &str) -> Result<CapturedScreenshot, String> {
+        if is_wayland_session() {
+            return Err("X11 window-ID capture is unavailable on Wayland".to_string());
+        }
+        let norm_id = crate::window_control::normalize_x11_window_id(window_id)
+            .ok_or_else(|| format!("invalid X11 window ID '{}'", window_id.trim()))?;
+        let tmp = TempPngFile::new();
+        let path_str = tmp
+            .path()
+            .to_str()
+            .ok_or_else(|| "temporary screenshot path is not valid UTF-8".to_string())?;
+        match run_command("import", &["-window", &norm_id, path_str]) {
+            ToolRun::NotFound => Err("ImageMagick 'import' is not installed".to_string()),
+            ToolRun::Failed(err) => Err(err),
+            ToolRun::Ran(out) => {
+                match finalize_temp_capture(
+                    "import",
+                    &tmp,
+                    &out,
+                    ScreenshotMode::StrictActiveWindow,
+                    false,
+                ) {
+                    ToolAttempt::Captured(shot) => Ok(shot),
+                    ToolAttempt::Failed(err) => Err(err),
+                    ToolAttempt::Unavailable => {
+                        Err("ImageMagick 'import' is unavailable".to_string())
+                    }
+                    ToolAttempt::Cancelled => Err("Screenshot cancelled".to_string()),
+                }
+            }
         }
     }
 }
@@ -2054,12 +2372,18 @@ mod platform {
 
     pub fn capture_screenshot(mode: ScreenshotMode) -> Result<CapturedScreenshot, String> {
         match mode {
-            ScreenshotMode::ActiveWindow => capture_active_window(),
+            ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow => {
+                capture_active_window()
+            }
             ScreenshotMode::CurrentMonitor => capture_current_monitor(),
             ScreenshotMode::FullDesktop => capture_full_desktop(),
             ScreenshotMode::Region => capture_region(),
             ScreenshotMode::Clipboard => capture_clipboard(),
         }
+    }
+
+    pub fn capture_x11_window_by_id(_window_id: &str) -> Result<CapturedScreenshot, String> {
+        Err("X11 window-ID capture is only supported on Linux X11".to_string())
     }
 }
 
@@ -2222,12 +2546,18 @@ mod platform {
 
     pub fn capture_screenshot(mode: ScreenshotMode) -> Result<CapturedScreenshot, String> {
         match mode {
-            ScreenshotMode::ActiveWindow => capture_active_window(),
+            ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow => {
+                capture_active_window()
+            }
             ScreenshotMode::CurrentMonitor => capture_current_monitor(),
             ScreenshotMode::FullDesktop => capture_full_desktop(),
             ScreenshotMode::Region => capture_region(),
             ScreenshotMode::Clipboard => capture_clipboard(),
         }
+    }
+
+    pub fn capture_x11_window_by_id(_window_id: &str) -> Result<CapturedScreenshot, String> {
+        Err("X11 window-ID capture is only supported on Linux X11".to_string())
     }
 }
 
@@ -2237,6 +2567,10 @@ mod platform {
 
     pub fn capture_screenshot(_mode: ScreenshotMode) -> Result<CapturedScreenshot, String> {
         Err("Desktop screenshot capture is not supported on this platform".to_string())
+    }
+
+    pub fn capture_x11_window_by_id(_window_id: &str) -> Result<CapturedScreenshot, String> {
+        Err("X11 window-ID capture is only supported on Linux X11".to_string())
     }
 }
 
@@ -2249,6 +2583,7 @@ mod tests {
         for (raw, expected) in [
             ("active_window", ScreenshotMode::ActiveWindow),
             ("  ACTIVE_WINDOW  ", ScreenshotMode::ActiveWindow),
+            ("strict_active_window", ScreenshotMode::StrictActiveWindow),
             ("current_monitor", ScreenshotMode::CurrentMonitor),
             ("full_desktop", ScreenshotMode::FullDesktop),
             ("region", ScreenshotMode::Region),
@@ -2514,6 +2849,10 @@ mod tests {
             &["-a", "-m", "-f"]
         );
         assert_eq!(
+            spectacle_flag_sequence(ScreenshotMode::StrictActiveWindow),
+            &["-a"]
+        );
+        assert_eq!(
             spectacle_flag_sequence(ScreenshotMode::CurrentMonitor),
             &["-m", "-f"]
         );
@@ -2523,6 +2862,94 @@ mod tests {
         );
         assert_eq!(spectacle_flag_sequence(ScreenshotMode::Region), &["-r"]);
         assert!(spectacle_flag_sequence(ScreenshotMode::Clipboard).is_empty());
+    }
+
+    #[test]
+    fn decodes_qimage_raw_formats_and_handles_stride_and_bounds() {
+        // Format 4 (RGB32): LE [B, G, R, _] -> [R, G, B, 255] with padded stride (12 bytes > 2*4)
+        let rgb32_padded = vec![
+            10, 20, 30, 0, 40, 50, 60, 0, 0xAA, 0xBB, 0xCC, 0xDD, // row 0 + 4 pad bytes
+            70, 80, 90, 0, 100, 110, 120, 0, 0xEE, 0xFF, 0x11, 0x22, // row 1 + 4 pad bytes
+        ];
+        let rgba4 = decode_qimage_raw_to_rgba(&rgb32_padded, 2, 2, 12, 4).unwrap();
+        assert_eq!(
+            rgba4,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, // row 0
+                90, 80, 70, 255, 120, 110, 100, 255, // row 1
+            ]
+        );
+
+        // Format 5 (ARGB32): LE [B, G, R, A] -> [R, G, B, A]
+        let argb32 = vec![10, 20, 30, 128];
+        let rgba5 = decode_qimage_raw_to_rgba(&argb32, 1, 1, 4, 5).unwrap();
+        assert_eq!(rgba5, vec![30, 20, 10, 128]);
+
+        // Format 6 (ARGB32_Premultiplied): un-premultiply [B, G, R, A]
+        // True (255, 128, 0, 128) premultiplied -> R=128, G=64, B=0, A=128 -> LE [0, 64, 128, 128]
+        // Plus transparent pixel (A=0) -> [0, 0, 0, 0]
+        let argb32_premul = vec![0, 64, 128, 128, 50, 50, 50, 0];
+        let rgba6 = decode_qimage_raw_to_rgba(&argb32_premul, 2, 1, 8, 6).unwrap();
+        assert_eq!(rgba6, vec![255, 128, 0, 128, 0, 0, 0, 0]);
+
+        // Format 13 (RGB888): [R, G, B] -> [R, G, B, 255] with padded 4-byte stride
+        let rgb888 = vec![12, 34, 56, 0xFF, 78, 90, 123, 0xFF];
+        let rgba13 = decode_qimage_raw_to_rgba(&rgb888, 1, 2, 4, 13).unwrap();
+        assert_eq!(rgba13, vec![12, 34, 56, 255, 78, 90, 123, 255]);
+
+        // Format 16 (RGBX8888) and Format 17 (RGBA8888)
+        let rgbx = vec![11, 22, 33, 0];
+        assert_eq!(
+            decode_qimage_raw_to_rgba(&rgbx, 1, 1, 4, 16).unwrap(),
+            vec![11, 22, 33, 255]
+        );
+        let rgba_raw = vec![11, 22, 33, 44];
+        assert_eq!(
+            decode_qimage_raw_to_rgba(&rgba_raw, 1, 1, 4, 17).unwrap(),
+            vec![11, 22, 33, 44]
+        );
+
+        // Format 18 (RGBA8888_Premultiplied)
+        let rgba_premul = vec![128, 64, 0, 128];
+        assert_eq!(
+            decode_qimage_raw_to_rgba(&rgba_premul, 1, 1, 4, 18).unwrap(),
+            vec![255, 128, 0, 128]
+        );
+
+        // Format 25 (A2BGR30_Premultiplied): a2=3 (opaque), B=1023, G=512, R=0 -> RGBA (0, 128, 255, 255)
+        // Plus semi-transparent a2=1 (85/255), premul R=341 (true 1023 -> 255), G=0, B=0
+        let px_opaque: u32 = (3 << 30) | (1023 << 20) | (512 << 10) | 0;
+        let px_semi: u32 = (1 << 30) | 341;
+        let mut bgr30 = Vec::new();
+        bgr30.extend_from_slice(&px_opaque.to_le_bytes());
+        bgr30.extend_from_slice(&px_semi.to_le_bytes());
+        let rgba25 = decode_qimage_raw_to_rgba(&bgr30, 2, 1, 8, 25).unwrap();
+        assert_eq!(rgba25, vec![0, 128, 255, 255, 255, 0, 0, 85]);
+
+        // Format 24 (BGR30) ignores top 2 bits and forces alpha 255
+        let px_bgr30: u32 = (0 << 30) | (0 << 20) | (1023 << 10) | 1023;
+        assert_eq!(
+            decode_qimage_raw_to_rgba(&px_bgr30.to_le_bytes(), 1, 1, 4, 24).unwrap(),
+            vec![255, 255, 0, 255]
+        );
+
+        // Format 26 (RGB30) and 27 (A2RGB30_Premultiplied): R in bits 29..20, G in 19..10, B in 9..0
+        let px_rgb30: u32 = (3 << 30) | (1023 << 20) | (0 << 10) | 512;
+        assert_eq!(
+            decode_qimage_raw_to_rgba(&px_rgb30.to_le_bytes(), 1, 1, 4, 26).unwrap(),
+            vec![255, 0, 128, 255]
+        );
+        assert_eq!(
+            decode_qimage_raw_to_rgba(&px_rgb30.to_le_bytes(), 1, 1, 4, 27).unwrap(),
+            vec![255, 0, 128, 255]
+        );
+
+        // Bounds & validation errors
+        assert!(decode_qimage_raw_to_rgba(&[], 0, 1, 4, 4).is_err());
+        assert!(decode_qimage_raw_to_rgba(&[], 1, 0, 4, 4).is_err());
+        assert!(decode_qimage_raw_to_rgba(&[0u8; 8], 2, 1, 4, 4).is_err()); // stride < width * 4
+        assert!(decode_qimage_raw_to_rgba(&[0u8; 7], 2, 1, 8, 4).is_err()); // truncated raw
+        assert!(decode_qimage_raw_to_rgba(&[0u8; 8], 1, 1, 4, 999).is_err()); // unsupported format
     }
 
     #[test]

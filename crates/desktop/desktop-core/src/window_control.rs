@@ -147,8 +147,7 @@ pub enum WindowScreenshotTarget {
     FullDesktop,
     /// Capture the currently active window (`"active"` or `"current"`).
     ActiveWindow,
-    /// Focus the matching window first, wait briefly for the compositor to paint it,
-    /// then capture the active window.
+    /// Capture a specific window matched by stable window ID, app name, or title.
     Window { query: String },
 }
 
@@ -375,25 +374,75 @@ fn app_short_name(normalized_app: &str) -> &str {
         .unwrap_or(normalized_app)
 }
 
+fn looks_like_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn strip_optional_braces(s: &str) -> &str {
+    s.strip_prefix('{')
+        .and_then(|inner| inner.strip_suffix('}'))
+        .unwrap_or(s)
+}
+
+fn window_id_matches(window_id: &str, query_lc: &str) -> bool {
+    let id_lc = window_id.trim().to_ascii_lowercase();
+    if id_lc.is_empty() || query_lc.is_empty() {
+        return false;
+    }
+    if id_lc == query_lc {
+        return true;
+    }
+
+    let id_unbraced = strip_optional_braces(&id_lc);
+    let q_unbraced = strip_optional_braces(query_lc);
+    if looks_like_uuid(id_unbraced) && id_unbraced == q_unbraced {
+        return true;
+    }
+
+    if let (Some(id_hex), Some(q_hex)) = (
+        normalize_x11_window_id(&id_lc),
+        normalize_x11_window_id(query_lc),
+    ) && id_hex == q_hex
+    {
+        return true;
+    }
+
+    false
+}
+
 fn match_tier(window: &DesktopWindowInfo, query_lc: &str) -> Option<u8> {
+    if window_id_matches(&window.id, query_lc) {
+        return Some(0);
+    }
+
     let app_norm = normalize_app_token(&window.app);
     let short_app = app_short_name(&app_norm);
     let title_lc = window.title.trim().to_ascii_lowercase();
 
     if !app_norm.is_empty() && (app_norm == query_lc || short_app == query_lc) {
-        return Some(0);
-    }
-    if !app_norm.is_empty() && (app_norm.starts_with(query_lc) || short_app.starts_with(query_lc)) {
         return Some(1);
     }
-    if !app_norm.is_empty() && app_norm.contains(query_lc) {
+    if !app_norm.is_empty() && (app_norm.starts_with(query_lc) || short_app.starts_with(query_lc)) {
         return Some(2);
     }
-    if !title_lc.is_empty() && title_lc == query_lc {
+    if !app_norm.is_empty() && app_norm.contains(query_lc) {
         return Some(3);
     }
-    if !title_lc.is_empty() && title_lc.contains(query_lc) {
+    if !title_lc.is_empty() && title_lc == query_lc {
         return Some(4);
+    }
+    if !title_lc.is_empty() && title_lc.contains(query_lc) {
+        return Some(5);
     }
     None
 }
@@ -506,9 +555,31 @@ pub enum KwinScriptOperation {
     MinimizeAll,
     RestoreAll,
     FocusById(String),
+    FocusAndReportPrevious {
+        id: String,
+    },
+    GetActiveWindowId,
+    RestoreState {
+        prev_active_id: Option<String>,
+        prev_desktop_id: Option<String>,
+        re_minimize_id: Option<String>,
+    },
     MinimizeByIds(Vec<String>),
     MaximizeToggleById(String),
     CloseById(String),
+}
+
+/// Focus/desktop state snapshot returned by KWin scripts during focus-and-restore operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KwinFocusState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_active_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_desktop_id: Option<String>,
+    #[serde(default)]
+    pub target_was_minimized: bool,
 }
 
 /// Parsed JSON payload delivered back from a KWin script via `callDBus(...)`.
@@ -518,6 +589,8 @@ pub struct KwinCallbackPayload {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_state: Option<KwinFocusState>,
 }
 
 /// Parse the JSON payload string passed by a KWin script to our `callDBus` callback method.
@@ -566,6 +639,34 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
         for (var i = 0; i < list.length; i++) {
             if (String(list[i].internalId) === targetId) return list[i];
         }
+        return null;
+    }
+    function currentDesktopId() {
+        try {
+            var d = workspace.currentDesktop;
+            if (d && d.id !== undefined && d.id !== null) return String(d.id);
+        } catch (_) {}
+        return null;
+    }
+    function findDesktopById(desktopId) {
+        if (!desktopId) return null;
+        try {
+            var desktops = workspace.desktops;
+            if (desktops) {
+                for (var i = 0; i < desktops.length; i++) {
+                    if (String(desktops[i].id) === desktopId) return desktops[i];
+                }
+            }
+        } catch (_) {}
+        return null;
+    }
+    function activeWindowId() {
+        try {
+            var aw = workspace.activeWindow;
+            if (aw && aw.internalId !== undefined && aw.internalId !== null) {
+                return String(aw.internalId);
+            }
+        } catch (_) {}
         return null;
     }
     function activateWindow(w) {
@@ -638,6 +739,90 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
             activateWindow(w);
             result = {{ ok: true, message: "Focused " + (String(w.caption || "").trim() || windowApp(w) || "window") }};
         }}
+"#
+            )
+        }
+        KwinScriptOperation::FocusAndReportPrevious { id } => {
+            let lit = js_literal(id);
+            format!(
+                r#"        var prevActiveId = activeWindowId();
+        var prevDesktopId = currentDesktopId();
+        var w = findById({lit});
+        if (!w) {{
+            result = {{ ok: false, message: "Target window is no longer open" }};
+        }} else {{
+            var targetWasMinimized = Boolean(w.minimized);
+            activateWindow(w);
+            var focusState = {{
+                active_id: activeWindowId(),
+                prev_active_id: prevActiveId,
+                prev_desktop_id: prevDesktopId,
+                target_was_minimized: targetWasMinimized
+            }};
+            result = {{
+                ok: true,
+                message: "Focused " + (String(w.caption || "").trim() || windowApp(w) || "window"),
+                focus_state: focusState
+            }};
+        }}
+"#
+            )
+        }
+        KwinScriptOperation::GetActiveWindowId => r#"        var curActiveId = activeWindowId();
+        result = {
+            ok: true,
+            message: curActiveId ? ("Active window " + curActiveId) : "No active window",
+            focus_state: {
+                active_id: curActiveId,
+                prev_active_id: null,
+                prev_desktop_id: currentDesktopId(),
+                target_was_minimized: false
+            }
+        };
+"#
+        .to_string(),
+        KwinScriptOperation::RestoreState {
+            prev_active_id,
+            prev_desktop_id,
+            re_minimize_id,
+        } => {
+            let prev_active_js = prev_active_id
+                .as_deref()
+                .map(js_literal)
+                .unwrap_or_else(|| "null".to_string());
+            let prev_desktop_js = prev_desktop_id
+                .as_deref()
+                .map(js_literal)
+                .unwrap_or_else(|| "null".to_string());
+            let re_minimize_js = re_minimize_id
+                .as_deref()
+                .map(js_literal)
+                .unwrap_or_else(|| "null".to_string());
+            format!(
+                r#"        var reMinimizeId = {re_minimize_js};
+        var prevDesktopId = {prev_desktop_js};
+        var prevActiveId = {prev_active_js};
+        if (reMinimizeId) {{
+            var rm = findById(reMinimizeId);
+            if (rm && !rm.minimized && rm.minimizable !== false) {{
+                rm.minimized = true;
+            }}
+        }}
+        if (prevDesktopId) {{
+            var desk = findDesktopById(prevDesktopId);
+            if (desk) {{
+                try {{
+                    workspace.currentDesktop = desk;
+                }} catch (_) {{}}
+            }}
+        }}
+        if (prevActiveId && prevActiveId !== reMinimizeId) {{
+            var prev = findById(prevActiveId);
+            if (prev) {{
+                activateWindow(prev);
+            }}
+        }}
+        result = {{ ok: true, message: "Restored previous window state" }};
 "#
             )
         }
@@ -1644,5 +1829,121 @@ mod tests {
         assert!(!wins[1].active);
         assert!(wins[1].minimized);
         assert!(!wins[1].maximized);
+    }
+
+    #[test]
+    fn matches_windows_by_stable_id_uuid_and_x11_hex_ahead_of_title_and_app() {
+        let uuid = "f7d95672-c0e6-40d3-9215-8a0b6f706b70";
+        let wins = vec![
+            DesktopWindowInfo {
+                id: "{11111111-1111-1111-1111-111111111111}".to_string(),
+                // Active window whose title literally mentions the other window's UUID/app
+                title: format!("Docs about {uuid} — Chrome"),
+                app: "google-chrome".to_string(),
+                active: true,
+                minimized: false,
+                maximized: true,
+            },
+            DesktopWindowInfo {
+                id: format!("{{{uuid}}}"),
+                // Completely different title and minimized
+                title: "Blank New Tab".to_string(),
+                app: "google-chrome".to_string(),
+                active: false,
+                minimized: true,
+                maximized: false,
+            },
+            DesktopWindowInfo {
+                id: "0x4a00007".to_string(),
+                title: "Terminal".to_string(),
+                app: "0x04a00007-helper".to_string(),
+                active: false,
+                minimized: false,
+                maximized: false,
+            },
+            DesktopWindowInfo {
+                id: "0x9999999".to_string(),
+                title: "Log viewer 0x04a00007".to_string(),
+                app: "0x04a00007".to_string(),
+                active: true,
+                minimized: false,
+                maximized: false,
+            },
+        ];
+
+        // Exact braced UUID match beats active title substring match even when title changed.
+        let braced = select_best_window(&wins, &format!("{{{uuid}}}"), false).unwrap();
+        assert_eq!(braced.id, format!("{{{uuid}}}"));
+
+        // Bare UUID without braces matches braced KWin internalId.
+        let bare = select_best_window(&wins, uuid, false).unwrap();
+        assert_eq!(bare.id, format!("{{{uuid}}}"));
+
+        // Case-insensitive UUID match (uppercase with and without braces).
+        let upper = select_best_window(&wins, &uuid.to_ascii_uppercase(), false).unwrap();
+        assert_eq!(upper.id, format!("{{{uuid}}}"));
+        let upper_braced =
+            select_best_window(&wins, &format!("{{{}}}", uuid.to_ascii_uppercase()), false)
+                .unwrap();
+        assert_eq!(upper_braced.id, format!("{{{uuid}}}"));
+
+        // X11 hex ID match normalizes leading zeroes and case, beating exact app-name match on another window!
+        let x11_padded = select_best_window(&wins, "0x04a00007", false).unwrap();
+        assert_eq!(x11_padded.id, "0x4a00007");
+        let x11_upper = select_best_window(&wins, "0X004A00007", false).unwrap();
+        assert_eq!(x11_upper.id, "0x4a00007");
+    }
+
+    #[test]
+    fn builds_focus_and_restore_kwin_scripts_and_parses_focus_state() {
+        let cb = KwinCallbackTarget {
+            bus_name: ":1.99",
+            object_path: KWIN_CALLBACK_PATH,
+            interface: KWIN_CALLBACK_INTERFACE,
+            method: KWIN_CALLBACK_METHOD,
+            token: "tok-fr",
+        };
+
+        let focus_js = build_kwin_script(
+            &KwinScriptOperation::FocusAndReportPrevious {
+                id: "{f7d95672-c0e6-40d3-9215-8a0b6f706b70}".to_string(),
+            },
+            &cb,
+        );
+        assert!(focus_js.contains("prev_active_id"));
+        assert!(focus_js.contains("prev_desktop_id"));
+        assert!(focus_js.contains("target_was_minimized"));
+        assert!(focus_js.contains("active_id"));
+
+        let poll_js = build_kwin_script(&KwinScriptOperation::GetActiveWindowId, &cb);
+        assert!(poll_js.contains("activeWindowId()"));
+        assert!(poll_js.contains("focus_state"));
+
+        let restore_js = build_kwin_script(
+            &KwinScriptOperation::RestoreState {
+                prev_active_id: Some("{prev-1}".to_string()),
+                prev_desktop_id: Some("desk-2".to_string()),
+                re_minimize_id: Some("{target-3}".to_string()),
+            },
+            &cb,
+        );
+        assert!(restore_js.contains("\"{prev-1}\""));
+        assert!(restore_js.contains("\"desk-2\""));
+        assert!(restore_js.contains("\"{target-3}\""));
+        assert!(restore_js.contains("workspace.currentDesktop = desk"));
+
+        let payload = parse_kwin_callback_payload(
+            r#"{"ok":true,"message":"Focused Tab","focus_state":{"active_id":"{a}","prev_active_id":"{p}","prev_desktop_id":"d1","target_was_minimized":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            payload.focus_state,
+            Some(KwinFocusState {
+                active_id: Some("{a}".to_string()),
+                prev_active_id: Some("{p}".to_string()),
+                prev_desktop_id: Some("d1".to_string()),
+                target_was_minimized: true,
+            })
+        );
     }
 }

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=VoxLoop Desktop Service
+Exec=/usr/bin/voxloop-desktop
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+NoDisplay=true

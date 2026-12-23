@@ -24,8 +24,8 @@ use tracing::{info, warn};
 use voxloop_desktop_core::{
     DEFAULT_TRANSITION_SUPPRESS_MS, DesktopConfig, HUD_ACTION_EVENT, HUD_STATE_EVENT, HotkeyConfig,
     MIN_FLOATING_HEIGHT, MIN_FLOATING_WIDTH, MonitorInfo, PopoverSize, RecordingIndicatorMode,
-    ScreenshotMode, WINDOW_MODE_CHANGED_EVENT, WindowActionEvent, WindowActionResult, WindowMode,
-    clamp_ui_zoom, encode_base64,
+    ScreenshotMode, ScreenshotNoticePayload, WINDOW_MODE_CHANGED_EVENT, WindowActionEvent,
+    WindowActionResult, WindowMode, clamp_ui_zoom, encode_base64,
 };
 
 const HOTKEY_CONFIG_FILENAME: &str = "hotkey.json";
@@ -36,6 +36,7 @@ pub struct AppState {
     pub tray: Mutex<TrayState>,
     pub hotkeys: Mutex<HotkeyManager>,
     pub audio: NativeAudioCapture,
+    pub screenshot_notice: Mutex<Option<ScreenshotNoticePayload>>,
 }
 
 impl AppState {
@@ -44,6 +45,7 @@ impl AppState {
             tray: Mutex::new(TrayState::new(initial_desktop_cfg)),
             hotkeys: Mutex::new(HotkeyManager::new(initial_config)),
             audio: NativeAudioCapture::new(),
+            screenshot_notice: Mutex::new(None),
         }
     }
 }
@@ -849,6 +851,17 @@ fn set_remote_window_control(
     Ok(enabled)
 }
 
+/// Return the latest screenshot notice overlay payload so the `"screenshot-notice"` WebView
+/// can hydrate immediately on first mount without missing an earlier `emit_to`.
+#[tauri::command]
+fn get_screenshot_notice_state(state: State<'_, AppState>) -> Option<ScreenshotNoticePayload> {
+    state
+        .screenshot_notice
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
 /// Execute a remote `window_action` SSE event on the local desktop and return the structured
 /// `WindowActionResult` payload ready to post to `POST /api/v1/voice/desktop/window/result`.
 #[tauri::command]
@@ -998,7 +1011,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn disable_webkit_hidden_window_blockers(settings: &webkit2gtk::Settings) {
+fn disable_webkit_hidden_window_blockers(settings: &webkit2gtk::Settings, window_label: &str) {
     use glib::translate::ToGlibPtr;
     use std::ffi::{CStr, c_char, c_void};
 
@@ -1085,11 +1098,13 @@ fn disable_webkit_hidden_window_blockers(settings: &webkit2gtk::Settings) {
 
         if disabled.iter().any(|f| f == "GetUserMediaRequiresFocus") {
             info!(
+                window = window_label,
                 features = ?disabled,
-                "Disabled WebKitGTK hidden-window media/timer restrictions on main WebView"
+                "Disabled WebKitGTK hidden-window media/timer restrictions on WebView"
             );
         } else {
             warn!(
+                window = window_label,
                 features = ?disabled,
                 "WebKitGTK GetUserMediaRequiresFocus feature not found in feature list"
             );
@@ -1102,27 +1117,40 @@ fn configure_linux_webview_media(app: &AppHandle) {
     use glib::object::ObjectExt;
     use webkit2gtk::{PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt};
 
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    let result = window.with_webview(|webview| {
-        let wv = webview.inner();
-        if let Some(settings) = WebViewExt::settings(&wv) {
-            settings.set_enable_media_stream(true);
-            settings.set_enable_webaudio(true);
-            settings.set_media_playback_requires_user_gesture(false);
-            disable_webkit_hidden_window_blockers(&settings);
-        }
-        wv.connect_permission_request(|_, req| {
-            if req.is::<UserMediaPermissionRequest>() {
-                req.allow();
-                return true;
+    if let Some(window) = app.get_webview_window("main") {
+        let result = window.with_webview(|webview| {
+            let wv = webview.inner();
+            if let Some(settings) = WebViewExt::settings(&wv) {
+                settings.set_enable_media_stream(true);
+                settings.set_enable_webaudio(true);
+                settings.set_media_playback_requires_user_gesture(false);
+                disable_webkit_hidden_window_blockers(&settings, tray::MAIN_WINDOW_LABEL);
             }
-            false
+            wv.connect_permission_request(|_, req| {
+                if req.is::<UserMediaPermissionRequest>() {
+                    req.allow();
+                    return true;
+                }
+                false
+            });
         });
-    });
-    if let Err(err) = result {
-        warn!("Failed to configure WebKitGTK microphone permissions: {err}");
+        if let Err(err) = result {
+            warn!("Failed to configure WebKitGTK microphone permissions: {err}");
+        }
+    }
+
+    if let Some(notice_window) = app.get_webview_window(tray::SCREENSHOT_NOTICE_WINDOW_LABEL) {
+        if let Err(err) = notice_window.with_webview(|webview| {
+            let wv = webview.inner();
+            if let Some(settings) = WebViewExt::settings(&wv) {
+                disable_webkit_hidden_window_blockers(
+                    &settings,
+                    tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
+                );
+            }
+        }) {
+            warn!("Failed to configure WebKitGTK settings for screenshot-notice: {err}");
+        }
     }
 }
 
@@ -1353,6 +1381,7 @@ pub fn run() {
             open_external_url,
             get_remote_window_control,
             set_remote_window_control,
+            get_screenshot_notice_state,
             execute_window_action,
         ])
         .run(tauri::generate_context!())

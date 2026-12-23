@@ -306,8 +306,8 @@ pub struct DesktopWindowInfo {
 /// Compute the top-left `(x, y)` coordinates for the screenshot notice bubble anchored to
 /// `target_rect = (x, y, width, height)`.
 ///
-/// Places the bubble at the top-right corner of `target_rect` inset by `16px`, falling back to
-/// horizontally centered when `target_rect.width < bubble_w + 32`. When `bounds_rect` (the
+/// Places the bubble at the top-right corner of `target_rect` inset by `24px`, falling back to
+/// horizontally centered when `target_rect.width < bubble_w + 48`. When `bounds_rect` (the
 /// containing monitor rect) is provided, clamps `(x, y)` inside `bounds_rect` inset by `12px` so
 /// the bubble never clips off-screen.
 pub fn compute_screenshot_notice_rect(
@@ -316,7 +316,7 @@ pub fn compute_screenshot_notice_rect(
     bubble_w: u32,
     bubble_h: u32,
 ) -> (i32, i32) {
-    const TARGET_INSET: i64 = 16;
+    const TARGET_INSET: i64 = 24;
     const BOUNDS_INSET: i64 = 12;
 
     let (tx, ty, tw, _th) = target_rect;
@@ -1335,7 +1335,7 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
         for (var i = 0; i < list.length; i++) {{
             var w = list[i];
             if (!w) continue;
-            if (String(w.caption || "") === targetTitle && windowApp(w).toLowerCase().indexOf("voxloop") !== -1) {{
+            if (String(w.caption || "") === targetTitle) {{
                 matched = w;
                 break;
             }}
@@ -1348,8 +1348,17 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
             matched.skipPager = true;
             matched.skipSwitcher = true;
             matched.onAllDesktops = true;
-            matched.frameGeometry = {{ x: targetX, y: targetY, width: targetW, height: targetH }};
-            result = {{ ok: true, message: "Positioned " + targetTitle }};
+            var g = Object.assign({{}}, matched.frameGeometry);
+            g.x = targetX;
+            g.y = targetY;
+            g.width = targetW;
+            g.height = targetH;
+            matched.frameGeometry = g;
+            var after = matched.frameGeometry || g;
+            result = {{
+                ok: true,
+                message: "Positioned " + targetTitle + " at " + Math.round(Number(after.x || 0)) + "," + Math.round(Number(after.y || 0)) + " " + Math.round(Number(after.width || 0)) + "x" + Math.round(Number(after.height || 0))
+            }};
         }}
 "#
             )
@@ -2796,41 +2805,41 @@ DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 
 
     #[test]
     fn computes_screenshot_notice_rect_for_standard_narrow_and_clamped_monitors() {
-        // Standard window: top-right inset by 16px inside target rect.
+        // Standard window: top-right inset by 24px inside target rect.
         assert_eq!(
-            compute_screenshot_notice_rect((100, 200, 1200, 800), Some((0, 0, 1920, 1080)), 320, 64),
-            (100 + 1200 - 320 - 16, 200 + 16)
+            compute_screenshot_notice_rect((100, 200, 1200, 800), Some((0, 0, 1920, 1080)), 360, 74),
+            (100 + 1200 - 360 - 24, 200 + 24)
         );
 
-        // Narrow window (< bubble_w + 32): horizontally centered on target rect.
+        // Narrow window (< bubble_w + 48): horizontally centered on target rect.
         assert_eq!(
-            compute_screenshot_notice_rect((500, 300, 200, 400), Some((0, 0, 1920, 1080)), 320, 64),
-            (500 + (200 - 320) / 2, 316)
+            compute_screenshot_notice_rect((500, 300, 200, 400), Some((0, 0, 1920, 1080)), 360, 74),
+            (500 + (200 - 360) / 2, 324)
         );
 
-        // Portrait 2160x3840 monitor at x=3840, y=0: full-monitor target places at top-right inset.
+        // Portrait 2160x3840 monitor at x=3840, y=0: full-monitor target places at top-right inset 24px.
         let portrait_bounds = (3840, 0, 2160, 3840);
         assert_eq!(
-            compute_screenshot_notice_rect(portrait_bounds, Some(portrait_bounds), 320, 64),
-            (3840 + 2160 - 320 - 16, 16)
+            compute_screenshot_notice_rect(portrait_bounds, Some(portrait_bounds), 360, 74),
+            (3840 + 2160 - 360 - 24, 24)
         );
 
         // Window extending off right/top edge of portrait 2160x3840 monitor at x=3840, y=0 gets clamped inset by 12px.
         assert_eq!(
-            compute_screenshot_notice_rect((5800, -40, 600, 400), Some(portrait_bounds), 320, 64),
-            (3840 + 2160 - 320 - 12, 12)
+            compute_screenshot_notice_rect((5800, -40, 600, 400), Some(portrait_bounds), 360, 74),
+            (3840 + 2160 - 360 - 12, 12)
         );
 
         // Window extending off left/bottom edge of portrait monitor gets clamped inset by 12px.
         assert_eq!(
-            compute_screenshot_notice_rect((3700, 3820, 200, 200), Some(portrait_bounds), 320, 64),
-            (3840 + 12, 3840 - 64 - 12)
+            compute_screenshot_notice_rect((3700, 3820, 200, 200), Some(portrait_bounds), 360, 74),
+            (3840 + 12, 3840 - 74 - 12)
         );
 
         // Without monitor bounds, raw placement is preserved without clamping.
         assert_eq!(
-            compute_screenshot_notice_rect((-50, -30, 600, 400), None, 320, 64),
-            (-50 + 600 - 320 - 16, -30 + 16)
+            compute_screenshot_notice_rect((-50, -30, 600, 400), None, 360, 74),
+            (-50 + 600 - 360 - 24, -30 + 24)
         );
     }
 
@@ -2870,26 +2879,31 @@ DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 
         let pos_js = build_kwin_script(
             &KwinScriptOperation::PositionWindowByTitle {
                 title: "VoxLoop Screenshot Notice".to_string(),
-                x: 5664,
-                y: 16,
-                width: 320,
-                height: 64,
+                x: 5616,
+                y: 24,
+                width: 360,
+                height: 74,
             },
             &cb,
         );
         assert!(pos_js.contains("var targetTitle = \"VoxLoop Screenshot Notice\";"));
-        assert!(pos_js.contains("var targetX = 5664;"));
-        assert!(pos_js.contains("var targetY = 16;"));
-        assert!(pos_js.contains("var targetW = 320;"));
-        assert!(pos_js.contains("var targetH = 64;"));
+        assert!(pos_js.contains("var targetX = 5616;"));
+        assert!(pos_js.contains("var targetY = 24;"));
+        assert!(pos_js.contains("var targetW = 360;"));
+        assert!(pos_js.contains("var targetH = 74;"));
         assert!(pos_js.contains("String(w.caption || \"\") === targetTitle"));
-        assert!(pos_js.contains("windowApp(w).toLowerCase().indexOf(\"voxloop\") !== -1"));
+        assert!(!pos_js.contains("indexOf(\"voxloop\")"));
         assert!(pos_js.contains("matched.keepAbove = true;"));
         assert!(pos_js.contains("matched.skipTaskbar = true;"));
         assert!(pos_js.contains("matched.skipPager = true;"));
         assert!(pos_js.contains("matched.skipSwitcher = true;"));
         assert!(pos_js.contains("matched.onAllDesktops = true;"));
-        assert!(pos_js.contains("matched.frameGeometry = { x: targetX, y: targetY, width: targetW, height: targetH };"));
+        assert!(pos_js.contains("var g = Object.assign({}, matched.frameGeometry);"));
+        assert!(pos_js.contains("g.x = targetX;"));
+        assert!(pos_js.contains("g.y = targetY;"));
+        assert!(pos_js.contains("g.width = targetW;"));
+        assert!(pos_js.contains("g.height = targetH;"));
+        assert!(pos_js.contains("matched.frameGeometry = g;"));
         assert!(pos_js.contains("callDBus(\":1.88\""));
 
         // Verify from_label deserializes cleanly on WindowActionEvent.

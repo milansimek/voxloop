@@ -43,8 +43,8 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const RECORDING_HUD_WINDOW_LABEL: &str = "recording-hud";
 pub const SCREENSHOT_NOTICE_WINDOW_LABEL: &str = "screenshot-notice";
 pub const SCREENSHOT_NOTICE_WINDOW_TITLE: &str = "VoxLoop Screenshot Notice";
-pub const SCREENSHOT_NOTICE_WIDTH: u32 = 320;
-pub const SCREENSHOT_NOTICE_HEIGHT: u32 = 64;
+pub const SCREENSHOT_NOTICE_WIDTH: u32 = 360;
+pub const SCREENSHOT_NOTICE_HEIGHT: u32 = 74;
 const RECORDING_HUD_PILL_TITLE: &str = "VoxLoop HUD — Pill";
 const RECORDING_HUD_COMPACT_TITLE: &str = "VoxLoop HUD — Compact";
 
@@ -1936,8 +1936,8 @@ pub fn init_recording_hud_window(app: &AppHandle, initial_mode: RecordingIndicat
     apply_hud_window_size(&hud, w, h);
 }
 
-/// Initialize the hidden `"screenshot-notice"` overlay window as non-focusable, click-through,
-/// and sized to `320×64` so its first map never hits GTK3's `200×200` empty-child fallback.
+/// Initialize the hidden `"screenshot-notice"` overlay window as non-focusable
+/// and sized to `360×74` so its first map never hits GTK3's `200×200` empty-child fallback.
 pub fn init_screenshot_notice_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window(SCREENSHOT_NOTICE_WINDOW_LABEL) else {
         return;
@@ -1951,7 +1951,14 @@ pub fn init_screenshot_notice_window(app: &AppHandle) {
             gtk_win.set_focus_on_map(false);
         }
     }
-    let _ = win.set_ignore_cursor_events(true);
+    // On Linux GTK3/Wayland, tao's CursorIgnoreEvents(true) calls
+    // `window.window().unwrap().input_shape_combine_region(1x1)`, which panics on unrealized
+    // windows and can interfere with Wayland surface mapping. Linux relies on GTK
+    // `accept_focus=false` + KWin `acceptfocus=false`/`fsplevel=4` instead.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = win.set_ignore_cursor_events(true);
+    }
     apply_hud_window_size(&win, SCREENSHOT_NOTICE_WIDTH, SCREENSHOT_NOTICE_HEIGHT);
 }
 

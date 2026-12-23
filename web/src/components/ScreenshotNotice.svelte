@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { invoke } from '@tauri-apps/api/core';
+  import { listen } from '@tauri-apps/api/event';
   import { isTauri } from '../lib/tauri';
 
   interface ScreenshotNoticePayload {
@@ -25,6 +27,22 @@
 
   const byLabel = $derived(by?.trim() || null);
 
+  function applyPayload(payload: ScreenshotNoticePayload | null | undefined): void {
+    if (!payload || typeof payload !== 'object') return;
+    if (typeof payload.generation === 'number') {
+      if (payload.generation < latestGeneration) return;
+      latestGeneration = payload.generation;
+    }
+    if (payload.visible) {
+      target = typeof payload.target === 'string' ? payload.target : '';
+      by = typeof payload.by === 'string' ? payload.by : null;
+      detail = typeof payload.detail === 'string' ? payload.detail : null;
+      visible = true;
+    } else {
+      visible = false;
+    }
+  }
+
   onMount(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.overlay = 'true';
@@ -34,26 +52,10 @@
     let unlisten: (() => void) | null = null;
 
     if (isTauri()) {
-      void import('@tauri-apps/api/event')
-        .then(({ listen }) =>
-          listen<ScreenshotNoticePayload>('voxloop:screenshot-notice', (ev) => {
-            if (unmounted) return;
-            const payload = ev.payload;
-            if (!payload || typeof payload !== 'object') return;
-            if (typeof payload.generation === 'number') {
-              if (payload.generation < latestGeneration) return;
-              latestGeneration = payload.generation;
-            }
-            if (payload.visible) {
-              target = typeof payload.target === 'string' ? payload.target : '';
-              by = typeof payload.by === 'string' ? payload.by : null;
-              detail = typeof payload.detail === 'string' ? payload.detail : null;
-              visible = true;
-            } else {
-              visible = false;
-            }
-          }),
-        )
+      void listen<ScreenshotNoticePayload>('voxloop:screenshot-notice', (ev) => {
+        if (unmounted) return;
+        applyPayload(ev.payload);
+      })
         .then((fn) => {
           if (unmounted) {
             fn();
@@ -63,6 +65,15 @@
         })
         .catch(() => {
           // Ignore outside desktop shell or if event plugin is unavailable
+        });
+
+      void invoke<ScreenshotNoticePayload | null>('get_screenshot_notice_state')
+        .then((initial) => {
+          if (unmounted || !initial) return;
+          applyPayload(initial);
+        })
+        .catch(() => {
+          // Ignore outside desktop shell or if IPC is unavailable
         });
     }
 
@@ -81,12 +92,12 @@
   <div class="vi-shot-pill" class:visible role="status">
     <div class="vi-shot-badge" aria-hidden="true">
       <svg
-        width="16"
-        height="16"
+        width="18"
+        height="18"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
-        stroke-width="2"
+        stroke-width="2.1"
         stroke-linecap="round"
         stroke-linejoin="round"
       >
@@ -130,18 +141,18 @@
     width: 100%;
     height: 100%;
     box-sizing: border-box;
-    padding: 8px 14px;
-    border-radius: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(20, 22, 27, 0.92);
+    padding: 10px 16px;
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(18, 20, 26, 0.94);
     box-shadow:
-      0 6px 20px rgba(0, 0, 0, 0.32),
-      0 1px 4px rgba(0, 0, 0, 0.22);
-    backdrop-filter: blur(16px) saturate(1.15);
-    -webkit-backdrop-filter: blur(16px) saturate(1.15);
+      0 8px 24px rgba(0, 0, 0, 0.38),
+      0 2px 6px rgba(0, 0, 0, 0.26);
+    backdrop-filter: blur(18px) saturate(1.2);
+    -webkit-backdrop-filter: blur(18px) saturate(1.2);
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 12px;
     overflow: hidden;
     pointer-events: none;
     opacity: 0;
@@ -162,11 +173,11 @@
 
   .vi-shot-badge {
     position: relative;
-    width: 32px;
-    height: 32px;
+    width: 36px;
+    height: 36px;
     border-radius: 9999px;
-    background: rgba(249, 115, 22, 0.16);
-    color: #f97316;
+    background: rgba(249, 115, 22, 0.22);
+    color: #fb923c;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -177,11 +188,11 @@
     position: absolute;
     top: 0;
     right: 0;
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
     border-radius: 9999px;
     background: #f97316;
-    box-shadow: 0 0 0 1.5px rgba(20, 22, 27, 0.92);
+    box-shadow: 0 0 0 2px rgba(18, 20, 26, 0.94);
   }
 
   .vi-shot-dot.pulsing {
@@ -194,35 +205,35 @@
     display: flex;
     flex-direction: column;
     justify-content: center;
-    gap: 2px;
+    gap: 3px;
   }
 
   .vi-shot-line1 {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
   }
 
   .vi-shot-title {
-    font-size: 12.5px;
+    font-size: 13.5px;
     font-weight: 650;
     line-height: 1.25;
     letter-spacing: -0.01em;
-    color: rgba(248, 250, 252, 0.96);
+    color: rgba(248, 250, 252, 0.98);
     white-space: nowrap;
     flex-shrink: 0;
   }
 
   .vi-shot-by {
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 550;
     line-height: 1.2;
-    padding: 1.5px 6px;
+    padding: 2px 7px;
     border-radius: 9999px;
-    background: rgba(255, 255, 255, 0.09);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: rgba(226, 232, 240, 0.9);
+    background: rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: rgba(241, 245, 249, 0.94);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -230,10 +241,10 @@
   }
 
   .vi-shot-line2 {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 450;
     line-height: 1.25;
-    color: rgba(203, 213, 225, 0.78);
+    color: rgba(203, 213, 225, 0.86);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

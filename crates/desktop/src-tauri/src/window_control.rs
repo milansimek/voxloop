@@ -17,11 +17,18 @@ use voxloop_desktop_core::{
 static SCREENSHOT_NOTICE_GEN: AtomicU64 = AtomicU64::new(0);
 
 const SCREENSHOT_NOTICE_HOLD_MS: u64 = 2600;
+const SCREENSHOT_NOTICE_REEMIT_DELAY_MS: u64 = 120;
 const SCREENSHOT_NOTICE_FADE_MS: u64 = 280;
 #[cfg(target_os = "linux")]
-const KWIN_POSITION_MAX_ATTEMPTS: usize = 5;
+const KWIN_POSITION_MAX_ATTEMPTS: usize = 15;
 #[cfg(target_os = "linux")]
-const KWIN_POSITION_RETRY_MS: u64 = 20;
+const KWIN_POSITION_RETRY_MS: u64 = 25;
+
+fn store_screenshot_notice_state(app: &AppHandle, payload: &ScreenshotNoticePayload) {
+    if let Ok(mut guard) = app.state::<crate::AppState>().screenshot_notice.lock() {
+        *guard = Some(payload.clone());
+    }
+}
 
 fn next_screenshot_notice_generation() -> u64 {
     SCREENSHOT_NOTICE_GEN.fetch_add(1, Ordering::SeqCst) + 1
@@ -165,6 +172,7 @@ async fn run_screenshot_notice(
         detail: detail.clone(),
         generation,
     };
+    store_screenshot_notice_state(&app, &hidden_payload);
     let _ = app.emit_to(
         crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
         SCREENSHOT_NOTICE_EVENT,
@@ -175,6 +183,10 @@ async fn run_screenshot_notice(
     let is_wayland = crate::tray::is_wayland_session();
     #[cfg(not(target_os = "linux"))]
     let is_wayland = false;
+
+    let mut positioned_ok = !is_wayland;
+    let mut position_detail: Option<String> = None;
+    let mut position_error: Option<String> = None;
 
     if is_wayland {
         let app_show = app.clone();
@@ -189,7 +201,6 @@ async fn run_screenshot_notice(
                 crate::tray::SCREENSHOT_NOTICE_WIDTH,
                 crate::tray::SCREENSHOT_NOTICE_HEIGHT,
             );
-            let _ = win.set_ignore_cursor_events(true);
             let _ = win.show();
             true
         })
@@ -214,17 +225,19 @@ async fn run_screenshot_notice(
                 )
                 .await
                 {
-                    Ok(true) => break,
-                    Ok(false) => {
+                    Ok((true, msg)) => {
+                        positioned_ok = true;
+                        position_detail = Some(msg);
+                        break;
+                    }
+                    Ok((false, msg)) => {
+                        position_detail = Some(msg);
                         if attempt + 1 < KWIN_POSITION_MAX_ATTEMPTS {
                             tokio::time::sleep(Duration::from_millis(KWIN_POSITION_RETRY_MS)).await;
                         }
                     }
                     Err(err) => {
-                        tracing::debug!(
-                            error = %err,
-                            "KWin PositionWindowByTitle unavailable for screenshot notice"
-                        );
+                        position_error = Some(err);
                         break;
                     }
                 }
@@ -243,7 +256,10 @@ async fn run_screenshot_notice(
                 crate::tray::SCREENSHOT_NOTICE_WIDTH,
                 crate::tray::SCREENSHOT_NOTICE_HEIGHT,
             );
-            let _ = win.set_ignore_cursor_events(true);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = win.set_ignore_cursor_events(true);
+            }
             let _ = win.set_position(LogicalPosition::new(x as f64, y as f64));
             let _ = win.show();
             true
@@ -259,6 +275,21 @@ async fn run_screenshot_notice(
         return;
     }
 
+    tracing::info!(
+        target = %target_label,
+        by = ?by_label,
+        detail = ?detail,
+        x,
+        y,
+        width = crate::tray::SCREENSHOT_NOTICE_WIDTH,
+        height = crate::tray::SCREENSHOT_NOTICE_HEIGHT,
+        is_wayland,
+        positioned_ok,
+        position_detail = ?position_detail,
+        position_error = ?position_error,
+        "Showing screenshot notice"
+    );
+
     let visible_payload = ScreenshotNoticePayload {
         visible: true,
         target: target_label.clone(),
@@ -266,13 +297,27 @@ async fn run_screenshot_notice(
         detail: detail.clone(),
         generation,
     };
+    store_screenshot_notice_state(&app, &visible_payload);
     let _ = app.emit_to(
         crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
         SCREENSHOT_NOTICE_EVENT,
         &visible_payload,
     );
 
-    tokio::time::sleep(Duration::from_millis(SCREENSHOT_NOTICE_HOLD_MS)).await;
+    tokio::time::sleep(Duration::from_millis(SCREENSHOT_NOTICE_REEMIT_DELAY_MS)).await;
+    if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    let _ = app.emit_to(
+        crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
+        SCREENSHOT_NOTICE_EVENT,
+        &visible_payload,
+    );
+
+    tokio::time::sleep(Duration::from_millis(
+        SCREENSHOT_NOTICE_HOLD_MS.saturating_sub(SCREENSHOT_NOTICE_REEMIT_DELAY_MS),
+    ))
+    .await;
     if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
         return;
     }
@@ -284,6 +329,7 @@ async fn run_screenshot_notice(
         detail,
         generation,
     };
+    store_screenshot_notice_state(&app, &fade_payload);
     let _ = app.emit_to(
         crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
         SCREENSHOT_NOTICE_EVENT,
@@ -536,7 +582,7 @@ mod linux {
         y: i32,
         width: u32,
         height: u32,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, String), String> {
         match run_kwin_script(&KwinScriptOperation::PositionWindowByTitle {
             title: title.to_string(),
             x,
@@ -546,7 +592,7 @@ mod linux {
         })
         .await
         {
-            Ok(payload) => Ok(payload.ok),
+            Ok(payload) => Ok((payload.ok, payload.message)),
             Err(KwinError::ActionFailed(msg)) | Err(KwinError::Unavailable(msg)) => Err(msg),
         }
     }

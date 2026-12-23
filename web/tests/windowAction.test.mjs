@@ -196,6 +196,7 @@ describe('Desktop remote window_action SSE bridge & settings toggle', () => {
         target_device: 'linux-desktop-1',
         query: null,
         from_peer: 'claude-main',
+        from_label: 'claude-main',
         created_at: '2026-12-20T23:00:01Z',
       },
     });
@@ -573,6 +574,87 @@ describe('Desktop remote window_action SSE bridge & settings toggle', () => {
       message: 'Listed 2 monitors',
       monitors,
     });
+
+    store.destroy();
+  });
+
+  it('resolves friendly from_label from sessionNicknames or sessions when executing window_action', async () => {
+    const invokeCalls = [];
+    const postedResults = [];
+
+    globalThis.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        invokeCalls.push({ cmd, args });
+        if (cmd === 'execute_window_action') {
+          return {
+            id: args.event.id,
+            ok: true,
+            message: 'Captured screenshot',
+          };
+        }
+        return null;
+      },
+    };
+
+    globalThis.fetch = async (url, init = {}) => {
+      if (String(url).endsWith('/api/v1/voice/desktop/window/result')) {
+        postedResults.push(JSON.parse(String(init.body)));
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    };
+
+    memoryStorage.set('voxloop.device_id', 'linux-desktop-lbl');
+    const store = new VoxLoopStore();
+    store.settings = { ...store.settings, serverUrl: 'http://127.0.0.1:8787' };
+    store.sessionNicknames = { 'claude-nick': 'Frontend Assistant' };
+    store.sessions = [
+      {
+        id: 'sess-1',
+        peer: 'claude-sess',
+        harness: 'claude',
+        host: 'dev-host',
+        project: 'voxloop',
+        title: 'Voice Inbox Dev',
+        source: 'voxloop',
+        listening: true,
+        last_seen_at: '2026-12-23T23:00:00Z',
+      },
+    ];
+    store.connectStream();
+
+    const es = FakeEventSource.instances[0];
+    es.emit('window_action', {
+      type: 'window_action',
+      id: 'wact-lbl-1',
+      action: 'screenshot',
+      target_device: 'linux-desktop-lbl',
+      from_peer: 'claude-nick',
+      created_at: '2026-12-23T23:00:01Z',
+    });
+    es.emit('window_action', {
+      type: 'window_action',
+      id: 'wact-lbl-2',
+      action: 'screenshot',
+      target_device: 'linux-desktop-lbl',
+      from_peer: 'claude-sess',
+      created_at: '2026-12-23T23:00:02Z',
+    });
+    es.emit('window_action', {
+      type: 'window_action',
+      id: 'wact-lbl-3',
+      action: 'screenshot',
+      target_device: 'linux-desktop-lbl',
+      from_peer: null,
+      created_at: '2026-12-23T23:00:03Z',
+    });
+
+    await waitFor(() => postedResults.length === 3);
+
+    assert.equal(invokeCalls.length, 3);
+    assert.equal(invokeCalls[0].args.event.from_label, 'Frontend Assistant');
+    assert.equal(invokeCalls[1].args.event.from_label, 'Voice Inbox Dev');
+    assert.equal(invokeCalls[2].args.event.from_label, null);
 
     store.destroy();
   });

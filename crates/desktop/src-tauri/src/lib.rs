@@ -853,6 +853,7 @@ fn set_remote_window_control(
 /// `WindowActionResult` payload ready to post to `POST /api/v1/voice/desktop/window/result`.
 #[tauri::command]
 async fn execute_window_action(
+    app: AppHandle,
     state: State<'_, AppState>,
     event: WindowActionEvent,
 ) -> Result<WindowActionResult, String> {
@@ -861,7 +862,7 @@ async fn execute_window_action(
         .lock()
         .map(|t| t.remote_window_control)
         .unwrap_or(true);
-    Ok(window_control::execute_window_action(event, enabled).await)
+    Ok(window_control::execute_window_action(Some(app), event, enabled).await)
 }
 
 const MAX_EXTERNAL_URL_CHARS: usize = 4096;
@@ -1266,8 +1267,12 @@ pub fn run() {
                 {
                     warn!("Failed to sync KDE KWin recording HUD rules on startup: {err}");
                 }
+                if let Err(err) = tray::sync_kde_kwin_screenshot_notice_rule() {
+                    warn!("Failed to sync KDE KWin screenshot notice rule on startup: {err}");
+                }
             }
             tray::init_recording_hud_window(handle, startup_indicator);
+            tray::init_screenshot_notice_window(handle);
             tray::apply_window_mode(handle, initial_mode, false);
             configure_linux_webview_media(handle);
             configure_linux_floating_resize(handle);
@@ -1299,6 +1304,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
+                // Keep secondary overlay windows ("recording-hud", "screenshot-notice") and "main"
+                // alive across close requests by hiding instead of destroying them.
                 api.prevent_close();
                 if window.label() == tray::RECORDING_HUD_WINDOW_LABEL {
                     tray::on_recording_hud_hidden(window.app_handle());
@@ -1306,7 +1313,7 @@ pub fn run() {
                 let _ = window.hide();
             }
             WindowEvent::Focused(focused) => {
-                // Only auto-hide the main popover on blur; never auto-hide "recording-hud".
+                // Only auto-hide the main popover on blur; never auto-hide overlays.
                 if window.label() == tray::MAIN_WINDOW_LABEL {
                     tray::handle_window_focus_changed(window.app_handle(), *focused);
                 }

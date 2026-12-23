@@ -4,14 +4,340 @@
 //! via `zbus` with a pure in-memory `callDBus` callback (zero temp output files, works on both
 //! Wayland and X11). Falls back to X11 `wmctrl`/`xdotool` when KWin D-Bus is unavailable on X11.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
 #[cfg(target_os = "linux")]
 use voxloop_desktop_core::WindowAction;
-use voxloop_desktop_core::{WindowActionEvent, WindowActionResult};
+use voxloop_desktop_core::{
+    DesktopMonitorInfo, SCREENSHOT_NOTICE_EVENT, ScreenshotNoticePayload, WindowActionEvent,
+    WindowActionResult, compute_screenshot_notice_rect,
+};
+
+static SCREENSHOT_NOTICE_GEN: AtomicU64 = AtomicU64::new(0);
+
+const SCREENSHOT_NOTICE_HOLD_MS: u64 = 2600;
+const SCREENSHOT_NOTICE_FADE_MS: u64 = 280;
+#[cfg(target_os = "linux")]
+const KWIN_POSITION_MAX_ATTEMPTS: usize = 5;
+#[cfg(target_os = "linux")]
+const KWIN_POSITION_RETRY_MS: u64 = 20;
+
+fn next_screenshot_notice_generation() -> u64 {
+    SCREENSHOT_NOTICE_GEN.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn valid_rect(rect: Option<(i32, i32, u32, u32)>) -> Option<(i32, i32, u32, u32)> {
+    rect.filter(|&(_, _, w, h)| w > 0 && h > 0)
+}
+
+fn active_monitor_rect(monitors: &[DesktopMonitorInfo]) -> Option<(i32, i32, u32, u32)> {
+    monitors
+        .iter()
+        .find(|m| m.active && m.width > 0 && m.height > 0)
+        .or_else(|| monitors.iter().find(|m| m.width > 0 && m.height > 0))
+        .map(|m| (m.x, m.y, m.width, m.height))
+}
+
+fn containing_monitor_rect(
+    monitors: &[DesktopMonitorInfo],
+    rect: (i32, i32, u32, u32),
+) -> Option<(i32, i32, u32, u32)> {
+    let (rx, ry, rw, rh) = rect;
+    let cx = i64::from(rx) + i64::from(rw) / 2;
+    let cy = i64::from(ry) + i64::from(rh) / 2;
+
+    if let Some(m) = monitors.iter().find(|m| {
+        m.width > 0
+            && m.height > 0
+            && cx >= i64::from(m.x)
+            && cx < i64::from(m.x) + i64::from(m.width)
+            && cy >= i64::from(m.y)
+            && cy < i64::from(m.y) + i64::from(m.height)
+    }) {
+        return Some((m.x, m.y, m.width, m.height));
+    }
+
+    let r_x1 = i64::from(rx);
+    let r_y1 = i64::from(ry);
+    let r_x2 = r_x1 + i64::from(rw);
+    let r_y2 = r_y1 + i64::from(rh);
+
+    monitors
+        .iter()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .filter_map(|m| {
+            let m_x1 = i64::from(m.x);
+            let m_y1 = i64::from(m.y);
+            let m_x2 = m_x1 + i64::from(m.width);
+            let m_y2 = m_y1 + i64::from(m.height);
+            let ox = (r_x2.min(m_x2) - r_x1.max(m_x1)).max(0);
+            let oy = (r_y2.min(m_y2) - r_y1.max(m_y1)).max(0);
+            let area = ox.saturating_mul(oy);
+            (area > 0).then_some((area, (m.x, m.y, m.width, m.height)))
+        })
+        .max_by_key(|&(area, _)| area)
+        .map(|(_, r)| r)
+        .or_else(|| active_monitor_rect(monitors))
+}
+
+async fn resolve_notice_monitors(app: &AppHandle) -> Vec<DesktopMonitorInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(mons) = linux::list_monitors().await
+            && !mons.is_empty()
+        {
+            return mons;
+        }
+    }
+    crate::tray::enumerate_monitors(app)
+        .into_iter()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .map(|m| DesktopMonitorInfo {
+            name: m.name,
+            model: String::new(),
+            x: m.x,
+            y: m.y,
+            width: m.width as u32,
+            height: m.height as u32,
+            scale: m.scale,
+            portrait: m.height > m.width,
+            active: m.is_primary,
+        })
+        .collect()
+}
+
+async fn run_screenshot_notice(
+    app: AppHandle,
+    generation: u64,
+    target_rect: Option<(i32, i32, u32, u32)>,
+    bounds_rect: Option<(i32, i32, u32, u32)>,
+    target_label: String,
+    by_label: Option<String>,
+    detail: Option<String>,
+) {
+    if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+        return;
+    }
+
+    let valid_target = valid_rect(target_rect);
+    let valid_bounds = valid_rect(bounds_rect);
+
+    let (anchor, resolved_bounds) = match (valid_target, valid_bounds) {
+        (Some(tr), Some(br)) => (tr, Some(br)),
+        (Some(tr), None) => {
+            let monitors = resolve_notice_monitors(&app).await;
+            let bounds = containing_monitor_rect(&monitors, tr);
+            (tr, bounds)
+        }
+        (None, Some(br)) => (br, Some(br)),
+        (None, None) => {
+            let monitors = resolve_notice_monitors(&app).await;
+            let Some(mon_rect) = active_monitor_rect(&monitors) else {
+                return;
+            };
+            (mon_rect, Some(mon_rect))
+        }
+    };
+
+    if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+        return;
+    }
+
+    let (x, y) = compute_screenshot_notice_rect(
+        anchor,
+        resolved_bounds,
+        crate::tray::SCREENSHOT_NOTICE_WIDTH,
+        crate::tray::SCREENSHOT_NOTICE_HEIGHT,
+    );
+
+    if app
+        .get_webview_window(crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL)
+        .is_none()
+    {
+        return;
+    }
+
+    let hidden_payload = ScreenshotNoticePayload {
+        visible: false,
+        target: target_label.clone(),
+        by: by_label.clone(),
+        detail: detail.clone(),
+        generation,
+    };
+    let _ = app.emit_to(
+        crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
+        SCREENSHOT_NOTICE_EVENT,
+        &hidden_payload,
+    );
+
+    #[cfg(target_os = "linux")]
+    let is_wayland = crate::tray::is_wayland_session();
+    #[cfg(not(target_os = "linux"))]
+    let is_wayland = false;
+
+    if is_wayland {
+        let app_show = app.clone();
+        let shown = crate::tray::run_on_main_thread_async(&app, move || {
+            let Some(win) =
+                app_show.get_webview_window(crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL)
+            else {
+                return false;
+            };
+            crate::tray::apply_hud_window_size(
+                &win,
+                crate::tray::SCREENSHOT_NOTICE_WIDTH,
+                crate::tray::SCREENSHOT_NOTICE_HEIGHT,
+            );
+            let _ = win.set_ignore_cursor_events(true);
+            let _ = win.show();
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !shown {
+            return;
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            for attempt in 0..KWIN_POSITION_MAX_ATTEMPTS {
+                if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+                    return;
+                }
+                match linux::position_window_by_title(
+                    crate::tray::SCREENSHOT_NOTICE_WINDOW_TITLE,
+                    x,
+                    y,
+                    crate::tray::SCREENSHOT_NOTICE_WIDTH,
+                    crate::tray::SCREENSHOT_NOTICE_HEIGHT,
+                )
+                .await
+                {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        if attempt + 1 < KWIN_POSITION_MAX_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(KWIN_POSITION_RETRY_MS)).await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            "KWin PositionWindowByTitle unavailable for screenshot notice"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let app_show = app.clone();
+        let shown = crate::tray::run_on_main_thread_async(&app, move || {
+            let Some(win) =
+                app_show.get_webview_window(crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL)
+            else {
+                return false;
+            };
+            crate::tray::apply_hud_window_size(
+                &win,
+                crate::tray::SCREENSHOT_NOTICE_WIDTH,
+                crate::tray::SCREENSHOT_NOTICE_HEIGHT,
+            );
+            let _ = win.set_ignore_cursor_events(true);
+            let _ = win.set_position(LogicalPosition::new(x as f64, y as f64));
+            let _ = win.show();
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !shown {
+            return;
+        }
+    }
+
+    if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+        return;
+    }
+
+    let visible_payload = ScreenshotNoticePayload {
+        visible: true,
+        target: target_label.clone(),
+        by: by_label.clone(),
+        detail: detail.clone(),
+        generation,
+    };
+    let _ = app.emit_to(
+        crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
+        SCREENSHOT_NOTICE_EVENT,
+        &visible_payload,
+    );
+
+    tokio::time::sleep(Duration::from_millis(SCREENSHOT_NOTICE_HOLD_MS)).await;
+    if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+        return;
+    }
+
+    let fade_payload = ScreenshotNoticePayload {
+        visible: false,
+        target: target_label,
+        by: by_label,
+        detail,
+        generation,
+    };
+    let _ = app.emit_to(
+        crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL,
+        SCREENSHOT_NOTICE_EVENT,
+        &fade_payload,
+    );
+
+    tokio::time::sleep(Duration::from_millis(SCREENSHOT_NOTICE_FADE_MS)).await;
+    if SCREENSHOT_NOTICE_GEN.load(Ordering::SeqCst) != generation {
+        return;
+    }
+
+    let app_hide = app.clone();
+    let _ = crate::tray::run_on_main_thread_async(&app, move || {
+        if let Some(win) = app_hide.get_webview_window(crate::tray::SCREENSHOT_NOTICE_WINDOW_LABEL)
+        {
+            let _ = win.hide();
+        }
+    })
+    .await;
+}
+
+/// Show a brief, non-focus-stealing, click-through screenshot notice bubble positioned at
+/// `target_rect` (or falling back to `bounds_rect` / active monitor) in a detached async task.
+pub fn show_screenshot_notice(
+    app: AppHandle,
+    target_rect: Option<(i32, i32, u32, u32)>,
+    bounds_rect: Option<(i32, i32, u32, u32)>,
+    target_label: String,
+    by_label: Option<String>,
+    detail: Option<String>,
+) {
+    let generation = next_screenshot_notice_generation();
+    tauri::async_runtime::spawn(async move {
+        run_screenshot_notice(
+            app,
+            generation,
+            target_rect,
+            bounds_rect,
+            target_label,
+            by_label,
+            detail,
+        )
+        .await;
+    });
+}
 
 /// Execute a validated remote `WindowActionEvent`, honoring the user's `remote_window_control`
 /// setting and returning a structured `WindowActionResult` ready for
 /// `POST /api/v1/voice/desktop/window/result`.
-pub async fn execute_window_action(event: WindowActionEvent, enabled: bool) -> WindowActionResult {
+pub async fn execute_window_action(
+    app: Option<AppHandle>,
+    event: WindowActionEvent,
+    enabled: bool,
+) -> WindowActionResult {
     if !enabled {
         return WindowActionResult::err(
             event.id,
@@ -24,14 +350,28 @@ pub async fn execute_window_action(event: WindowActionEvent, enabled: bool) -> W
         Err(err) => return WindowActionResult::err(event.id, err),
     };
 
+    let by_label = event
+        .from_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            event
+                .from_peer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string);
+
     #[cfg(target_os = "linux")]
     {
-        linux::execute(&event.id, action).await
+        linux::execute(app, &event.id, action, by_label).await
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = action;
+        let _ = (app, action, by_label);
         WindowActionResult::err(
             event.id,
             "Remote window control is currently supported on Linux desktops only",
@@ -84,7 +424,12 @@ mod linux {
     static SCRIPT_SEQ: AtomicU64 = AtomicU64::new(0);
     static KBUILDSYCOCA_REFRESHED: AtomicBool = AtomicBool::new(false);
 
-    pub async fn execute(event_id: &str, action: WindowAction) -> WindowActionResult {
+    pub async fn execute(
+        app: Option<AppHandle>,
+        event_id: &str,
+        action: WindowAction,
+        by_label: Option<String>,
+    ) -> WindowActionResult {
         match action {
             WindowAction::Launch { app } => {
                 return match tauri::async_runtime::spawn_blocking(move || launch_application(&app))
@@ -102,9 +447,107 @@ mod linux {
                 return execute_list_monitors(event_id).await;
             }
             WindowAction::Screenshot { target } => {
-                return execute_screenshot(event_id, target).await;
+                return execute_screenshot(app, event_id, target, by_label).await;
             }
             other => execute_kwin_or_x11(event_id, &other).await,
+        }
+    }
+
+    fn window_rect(w: &DesktopWindowInfo) -> Option<(i32, i32, u32, u32)> {
+        if w.minimized {
+            return None;
+        }
+        let (x, y, width, height) = (w.x?, w.y?, w.width?, w.height?);
+        (width > 0 && height > 0).then_some((x, y, width, height))
+    }
+
+    fn dims_detail(width: Option<u32>, height: Option<u32>) -> Option<String> {
+        width.zip(height).map(|(w, h)| format!("{w}x{h}"))
+    }
+
+    fn notify_window_screenshot(
+        app: Option<AppHandle>,
+        target: &DesktopWindowInfo,
+        by_label: Option<String>,
+        detail: Option<String>,
+    ) {
+        let Some(app) = app else {
+            return;
+        };
+        show_screenshot_notice(app, window_rect(target), None, display_label(target), by_label, detail);
+    }
+
+    fn notify_monitor_screenshot(
+        app: Option<AppHandle>,
+        monitor: &DesktopMonitorInfo,
+        by_label: Option<String>,
+        detail: Option<String>,
+    ) {
+        let Some(app) = app else {
+            return;
+        };
+        let rect = (monitor.x, monitor.y, monitor.width, monitor.height);
+        show_screenshot_notice(
+            app,
+            Some(rect),
+            Some(rect),
+            format!("Monitor {}", monitor.name),
+            by_label,
+            detail,
+        );
+    }
+
+    fn notify_active_window_screenshot(
+        app: Option<AppHandle>,
+        by_label: Option<String>,
+        detail: Option<String>,
+    ) {
+        let Some(app) = app else {
+            return;
+        };
+        let generation = next_screenshot_notice_generation();
+        tauri::async_runtime::spawn(async move {
+            let (target_rect, target_label) = match kwin_list_windows().await {
+                Ok(windows) => {
+                    if let Some(active) = windows.iter().find(|w| w.active) {
+                        (window_rect(active), display_label(active))
+                    } else {
+                        (None, "Active window".to_string())
+                    }
+                }
+                Err(_) => (None, "Active window".to_string()),
+            };
+            run_screenshot_notice(
+                app,
+                generation,
+                target_rect,
+                None,
+                target_label,
+                by_label,
+                detail,
+            )
+            .await;
+        });
+    }
+
+    pub(super) async fn position_window_by_title(
+        title: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, String> {
+        match run_kwin_script(&KwinScriptOperation::PositionWindowByTitle {
+            title: title.to_string(),
+            x,
+            y,
+            width,
+            height,
+        })
+        .await
+        {
+            Ok(payload) => Ok(payload.ok),
+            Err(KwinError::ActionFailed(msg)) | Err(KwinError::Unavailable(msg)) => Err(msg),
         }
     }
 
@@ -136,24 +579,32 @@ mod linux {
     }
 
     async fn execute_screenshot(
+        app: Option<AppHandle>,
         event_id: &str,
         target: WindowScreenshotTarget,
+        by_label: Option<String>,
     ) -> WindowActionResult {
-        let (mode, label) = match target {
-            WindowScreenshotTarget::CurrentMonitor => {
-                (ScreenshotMode::CurrentMonitor, "current monitor".to_string())
-            }
+        let (mode, label, notice_target) = match target {
+            WindowScreenshotTarget::CurrentMonitor => (
+                ScreenshotMode::CurrentMonitor,
+                "current monitor".to_string(),
+                "Current monitor",
+            ),
             WindowScreenshotTarget::Monitor { selector } => {
-                return execute_monitor_target_screenshot(event_id, &selector).await;
+                return execute_monitor_target_screenshot(app, event_id, &selector, by_label).await;
             }
-            WindowScreenshotTarget::FullDesktop => {
-                (ScreenshotMode::FullDesktop, "full desktop".to_string())
-            }
-            WindowScreenshotTarget::ActiveWindow => {
-                (ScreenshotMode::ActiveWindow, "active window".to_string())
-            }
+            WindowScreenshotTarget::FullDesktop => (
+                ScreenshotMode::FullDesktop,
+                "full desktop".to_string(),
+                "Full desktop",
+            ),
+            WindowScreenshotTarget::ActiveWindow => (
+                ScreenshotMode::ActiveWindow,
+                "active window".to_string(),
+                "Active window",
+            ),
             WindowScreenshotTarget::Window { query } => {
-                return execute_window_target_screenshot(event_id, &query).await;
+                return execute_window_target_screenshot(app, event_id, &query, by_label).await;
             }
         };
 
@@ -171,6 +622,24 @@ mod linux {
 
         match capture_res {
             Ok(Ok((b64, mime, width, height))) => {
+                let detail = dims_detail(width, height);
+                match mode {
+                    ScreenshotMode::ActiveWindow => {
+                        notify_active_window_screenshot(app, by_label, detail);
+                    }
+                    _ => {
+                        if let Some(app_handle) = app {
+                            show_screenshot_notice(
+                                app_handle,
+                                None,
+                                None,
+                                notice_target.to_string(),
+                                by_label,
+                                detail,
+                            );
+                        }
+                    }
+                }
                 let message = match (width, height) {
                     (Some(w), Some(h)) => format!("Captured screenshot ({label}, {w}x{h})"),
                     _ => format!("Captured screenshot ({label})"),
@@ -194,8 +663,10 @@ mod linux {
     }
 
     async fn execute_monitor_target_screenshot(
+        app: Option<AppHandle>,
         event_id: &str,
         selector: &str,
+        by_label: Option<String>,
     ) -> WindowActionResult {
         let mut monitors = match list_monitors().await {
             Ok(monitors) => monitors,
@@ -223,6 +694,12 @@ mod linux {
         let screenshot2_err =
             match kwin_capture_screenshot2(KwinScreenShot2Target::Screen(&monitor.name)).await {
                 Ok((b64, width, height)) => {
+                    notify_monitor_screenshot(
+                        app,
+                        &monitor,
+                        by_label,
+                        Some(format!("{width}x{height}")),
+                    );
                     let message = format!(
                         "Captured monitor \"{}\" ({width}x{height}, {orient}) in background (independent of pointer)",
                         monitor.name
@@ -263,6 +740,7 @@ mod linux {
                 Ok(Ok((b64, mime, width, height))) => {
                     let w = width.unwrap_or(monitor.width);
                     let h = height.unwrap_or(monitor.height);
+                    notify_monitor_screenshot(app, &monitor, by_label, Some(format!("{w}x{h}")));
                     let message = format!(
                         "Captured monitor \"{}\" ({w}x{h}, {orient}) in background (independent of pointer)",
                         monitor.name
@@ -296,6 +774,7 @@ mod linux {
                 Ok(Ok((b64, mime, width, height))) => {
                     let w = width.unwrap_or(monitor.width);
                     let h = height.unwrap_or(monitor.height);
+                    notify_monitor_screenshot(app, &monitor, by_label, Some(format!("{w}x{h}")));
                     let message = format!(
                         "Captured monitor \"{}\" ({w}x{h}, {orient}) in background (independent of pointer)",
                         monitor.name
@@ -364,7 +843,12 @@ mod linux {
         }
     }
 
-    async fn execute_window_target_screenshot(event_id: &str, query: &str) -> WindowActionResult {
+    async fn execute_window_target_screenshot(
+        app: Option<AppHandle>,
+        event_id: &str,
+        query: &str,
+        by_label: Option<String>,
+    ) -> WindowActionResult {
         let resolved = match resolve_screenshot_target(query).await {
             Ok(target) => target,
             Err(err) => return WindowActionResult::err(event_id, err),
@@ -377,6 +861,12 @@ mod linux {
                 // 1. Primary (KWin Wayland & X11): background capture via ScreenShot2.CaptureWindow
                 match kwin_capture_screenshot2(KwinScreenShot2Target::Window(&target.id)).await {
                     Ok((b64, width, height)) => {
+                        notify_window_screenshot(
+                            app,
+                            &target,
+                            by_label,
+                            Some(format!("{width}x{height}")),
+                        );
                         let message = format!(
                             "Captured screenshot of \"{label}\" ({}) in background (no focus change, {width}x{height})",
                             target.id
@@ -406,6 +896,12 @@ mod linux {
                                 })
                                 .await
                             {
+                                notify_window_screenshot(
+                                    app,
+                                    &target,
+                                    by_label,
+                                    dims.map(|(w, h)| format!("{w}x{h}")),
+                                );
                                 let dims_suffix = dims
                                     .map(|(w, h)| format!(", {w}x{h}"))
                                     .unwrap_or_default();
@@ -426,7 +922,8 @@ mod linux {
                         // 3. Fallback ONLY: focus target, confirm active window settled,
                         // capture strictly with -a, and restore previous active window/desktop/minimized state.
                         let reason = summarize_screenshot2_error(&screenshot2_err);
-                        kwin_focus_and_restore_capture(event_id, &target, &reason).await
+                        kwin_focus_and_restore_capture(app, event_id, &target, &reason, by_label)
+                            .await
                     }
                 }
             }
@@ -450,6 +947,12 @@ mod linux {
                     .await
                     {
                         Ok(Ok((b64, mime, dims))) => {
+                            notify_window_screenshot(
+                                app,
+                                &target,
+                                by_label,
+                                dims.map(|(w, h)| format!("{w}x{h}")),
+                            );
                             let dims_suffix = dims
                                 .map(|(w, h)| format!(", {w}x{h}"))
                                 .unwrap_or_default();
@@ -470,7 +973,7 @@ mod linux {
                     }
                 };
 
-                x11_focus_and_restore_capture(event_id, &target, &x11_reason).await
+                x11_focus_and_restore_capture(app, event_id, &target, &x11_reason, by_label).await
             }
         }
     }
@@ -683,9 +1186,11 @@ mod linux {
     }
 
     async fn kwin_focus_and_restore_capture(
+        app: Option<AppHandle>,
         event_id: &str,
         target: &DesktopWindowInfo,
         fallback_reason: &str,
+        by_label: Option<String>,
     ) -> WindowActionResult {
         let label = display_label(target);
         let focus_payload = match run_kwin_script(&KwinScriptOperation::FocusAndReportPrevious {
@@ -770,6 +1275,7 @@ mod linux {
 
         match capture_result {
             Ok((b64, mime, width, height)) => {
+                notify_window_screenshot(app, target, by_label, dims_detail(width, height));
                 let dims_suffix = match (width, height) {
                     (Some(w), Some(h)) => format!(", {w}x{h}"),
                     _ => String::new(),
@@ -807,9 +1313,11 @@ mod linux {
     }
 
     async fn x11_focus_and_restore_capture(
+        app: Option<AppHandle>,
         event_id: &str,
         target: &DesktopWindowInfo,
         fallback_reason: &str,
+        by_label: Option<String>,
     ) -> WindowActionResult {
         let label = display_label(target);
         let target_clone = target.clone();
@@ -873,6 +1381,7 @@ mod linux {
 
         match res {
             Ok(Ok((b64, mime, width, height))) => {
+                notify_window_screenshot(app, target, by_label, dims_detail(width, height));
                 let dims_suffix = match (width, height) {
                     (Some(w), Some(h)) => format!(", {w}x{h}"),
                     _ => String::new(),
@@ -1163,7 +1672,7 @@ mod linux {
         Ok(monitors)
     }
 
-    async fn list_monitors() -> Result<Vec<DesktopMonitorInfo>, String> {
+    pub(super) async fn list_monitors() -> Result<Vec<DesktopMonitorInfo>, String> {
         match kwin_list_monitors().await {
             Ok(monitors) if !monitors.is_empty() => Ok(monitors),
             Ok(_) => {
@@ -1583,20 +2092,23 @@ mod tests {
             target_device: "linux-test".to_string(),
             query: query.map(ToString::to_string),
             from_peer: None,
+            from_label: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
         }
     }
 
     #[tokio::test]
     async fn disabled_setting_blocks_execution_cleanly() {
-        let res = execute_window_action(sample_event(WindowActionKind::List, None), false).await;
+        let res =
+            execute_window_action(None, sample_event(WindowActionKind::List, None), false).await;
         assert!(!res.ok);
         assert_eq!(res.id, "wact-test-1");
         assert!(res.message.contains("disabled"));
         assert!(res.windows.is_none());
 
         let shot_res =
-            execute_window_action(sample_event(WindowActionKind::Screenshot, None), false).await;
+            execute_window_action(None, sample_event(WindowActionKind::Screenshot, None), false)
+                .await;
         assert!(!shot_res.ok);
         assert_eq!(shot_res.id, "wact-test-1");
         assert!(shot_res.message.contains("disabled"));
@@ -1605,8 +2117,12 @@ mod tests {
         assert!(shot_res.screenshot_filename.is_none());
         assert!(shot_res.attachment_id.is_none());
 
-        let mon_res =
-            execute_window_action(sample_event(WindowActionKind::ListMonitors, None), false).await;
+        let mon_res = execute_window_action(
+            None,
+            sample_event(WindowActionKind::ListMonitors, None),
+            false,
+        )
+        .await;
         assert!(!mon_res.ok);
         assert_eq!(mon_res.id, "wact-test-1");
         assert!(mon_res.message.contains("disabled"));
@@ -1615,13 +2131,15 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_event_returns_structured_error_result() {
-        let res = execute_window_action(sample_event(WindowActionKind::Focus, Some("   ")), true)
-            .await;
+        let res =
+            execute_window_action(None, sample_event(WindowActionKind::Focus, Some("   ")), true)
+                .await;
         assert!(!res.ok);
         assert_eq!(res.id, "wact-test-1");
         assert!(res.message.contains("requires a non-empty query"));
 
         let shot_ctrl = execute_window_action(
+            None,
             sample_event(WindowActionKind::Screenshot, Some("fire\nfox")),
             true,
         )
@@ -1634,6 +2152,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_shell_injection_in_launch_action() {
         let res = execute_window_action(
+            None,
             sample_event(WindowActionKind::Launch, Some("firefox; rm -rf /")),
             true,
         )
@@ -1646,7 +2165,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires live KDE Plasma 6 KWin session on D-Bus"]
     async fn live_kwin_list_windows_smoke() {
-        let res = execute_window_action(sample_event(WindowActionKind::List, None), true).await;
+        let res =
+            execute_window_action(None, sample_event(WindowActionKind::List, None), true).await;
         assert!(res.ok, "expected live KWin list to succeed, got: {}", res.message);
         let windows = res.windows.expect("list must return windows array");
         println!("Live KWin listed {} user window(s): {:?}", windows.len(), windows);

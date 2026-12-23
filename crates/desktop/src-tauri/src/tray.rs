@@ -41,6 +41,10 @@ use tauri_plugin_positioner::{Position, WindowExt};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const RECORDING_HUD_WINDOW_LABEL: &str = "recording-hud";
+pub const SCREENSHOT_NOTICE_WINDOW_LABEL: &str = "screenshot-notice";
+pub const SCREENSHOT_NOTICE_WINDOW_TITLE: &str = "VoxLoop Screenshot Notice";
+pub const SCREENSHOT_NOTICE_WIDTH: u32 = 320;
+pub const SCREENSHOT_NOTICE_HEIGHT: u32 = 64;
 const RECORDING_HUD_PILL_TITLE: &str = "VoxLoop HUD — Pill";
 const RECORDING_HUD_COMPACT_TITLE: &str = "VoxLoop HUD — Compact";
 
@@ -177,7 +181,7 @@ pub(crate) fn is_wayland_session() -> bool {
         .unwrap_or(false)
 }
 
-async fn run_on_main_thread_async<R, F>(app: &AppHandle, f: F) -> Option<R>
+pub(crate) async fn run_on_main_thread_async<R, F>(app: &AppHandle, f: F) -> Option<R>
 where
     R: Send + 'static,
     F: FnOnce() -> R + Send + 'static,
@@ -434,6 +438,83 @@ fn resolve_clicked_monitor(app: &AppHandle, click: &TrayClickContext) -> Option<
     }
 }
 
+#[cfg(target_os = "linux")]
+fn has_kwriteconfig6() -> Result<bool, String> {
+    match Command::new("kwriteconfig6")
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed checking kwriteconfig6: {err}")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kwin_rules_rc_path() -> Result<std::path::PathBuf, String> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })
+        .ok_or_else(|| "could not determine XDG config directory for kwinrulesrc".to_string())?;
+    Ok(config_dir.join("kwinrulesrc"))
+}
+
+#[cfg(target_os = "linux")]
+fn register_kde_kwin_rule_group(kwin_rc: &std::path::Path, rule_group: &str) -> Result<(), String> {
+    let existing_rules = Command::new("kreadconfig6")
+        .arg("--file")
+        .arg(kwin_rc)
+        .args(["--group", "General", "--key", "rules"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let mut rules: Vec<String> = existing_rules
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    let before = rules.clone();
+    if !rules.iter().any(|r| r == rule_group) {
+        rules.push(rule_group.to_string());
+    }
+
+    if rules != before {
+        let new_rules = rules.join(",");
+        let count = rules.len().to_string();
+
+        for (key, value) in [("rules", new_rules.as_str()), ("count", count.as_str())] {
+            let status = Command::new("kwriteconfig6")
+                .arg("--file")
+                .arg(kwin_rc)
+                .args(["--group", "General", "--key", key, value])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .status()
+                .map_err(|e| format!("failed updating kwinrulesrc General.{key}: {e}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "kwriteconfig6 failed updating General.{key} with {status}"
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Write a KDE Plasma 6 KWin Window Rule (`~/.config/kwinrulesrc`) matching exact window `title`
 /// (`titlematch=1`). When `accept_focus` is `false`, forces KWin not to grant or steal focus
 /// (`acceptfocus=false`, `fsplevel=4`) for passive overlays like the Recording HUD.
@@ -450,26 +531,11 @@ fn write_kde_kwin_window_rule(
     height: u32,
     accept_focus: bool,
 ) -> Result<bool, String> {
-    match Command::new("kwriteconfig6")
-        .arg("--help")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(format!("failed checking kwriteconfig6: {err}")),
+    if !has_kwriteconfig6()? {
+        return Ok(false);
     }
 
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
-        })
-        .ok_or_else(|| "could not determine XDG config directory for kwinrulesrc".to_string())?;
-    let kwin_rc = config_dir.join("kwinrulesrc");
+    let kwin_rc = kwin_rules_rc_path()?;
 
     let size_val = format!("{width},{height}");
     let pos_val = format!("{pos_x},{pos_y}");
@@ -541,51 +607,66 @@ fn write_kde_kwin_window_rule(
         }
     }
 
-    let existing_rules = Command::new("kreadconfig6")
-        .arg("--file")
-        .arg(&kwin_rc)
-        .args(["--group", "General", "--key", "rules"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    register_kde_kwin_rule_group(&kwin_rc, rule_group)?;
+    Ok(true)
+}
 
-    let mut rules: Vec<String> = existing_rules
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect();
-
-    let before = rules.clone();
-    if !rules.iter().any(|r| r == rule_group) {
-        rules.push(rule_group.to_string());
+/// Write a permanent KDE Plasma 6 KWin Window Rule for `"screenshot-notice"` containing ONLY
+/// non-geometry flags (no `position`, `size`, or `ignoregeometry`), so transient KWin scripts
+/// can position the bubble freely at any `(x, y)` on any monitor while guaranteeing it never
+/// steals focus, stays above all windows, appears on all desktops, and stays out of taskbar,
+/// pager, and window switcher. No-op cleanly on non-KDE desktops.
+#[cfg(target_os = "linux")]
+pub fn sync_kde_kwin_screenshot_notice_rule() -> Result<bool, String> {
+    if !has_kwriteconfig6()? {
+        return Ok(false);
     }
 
-    if rules != before {
-        let new_rules = rules.join(",");
-        let count = rules.len().to_string();
+    let kwin_rc = kwin_rules_rc_path()?;
+    let rule_group = "voxloop-screenshot-notice";
 
-        for (key, value) in [("rules", new_rules.as_str()), ("count", count.as_str())] {
-            let status = Command::new("kwriteconfig6")
-                .arg("--file")
-                .arg(&kwin_rc)
-                .args(["--group", "General", "--key", key, value])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .status()
-                .map_err(|e| format!("failed updating kwinrulesrc General.{key}: {e}"))?;
-            if !status.success() {
-                return Err(format!(
-                    "kwriteconfig6 failed updating General.{key} with {status}"
-                ));
-            }
+    let entries: &[(&str, &str)] = &[
+        ("Description", "VoxLoop Screenshot Notice"),
+        ("wmclass", "voxloop-desktop"),
+        ("wmclassmatch", "2"),
+        ("wmclasscomplete", "false"),
+        ("title", SCREENSHOT_NOTICE_WINDOW_TITLE),
+        ("titlematch", "1"),
+        ("acceptfocus", "false"),
+        ("acceptfocusrule", "2"),
+        ("fsplevel", "4"),
+        ("fsplevelrule", "2"),
+        ("above", "true"),
+        ("aboverule", "2"),
+        ("skiptaskbar", "true"),
+        ("skiptaskbarrule", "2"),
+        ("skippager", "true"),
+        ("skippagerrule", "2"),
+        ("skipswitcher", "true"),
+        ("skipswitcherrule", "2"),
+        ("noborder", "true"),
+        ("noborderrule", "2"),
+        ("desktops", r"\0"),
+        ("desktopsrule", "2"),
+    ];
+
+    for &(key, value) in entries {
+        let status = Command::new("kwriteconfig6")
+            .arg("--file")
+            .arg(&kwin_rc)
+            .args(["--group", rule_group, "--key", key, value])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+            .map_err(|e| format!("failed running kwriteconfig6 for {key}: {e}"))?;
+        if !status.success() {
+            return Err(format!("kwriteconfig6 failed for key '{key}' with {status}"));
         }
     }
 
+    register_kde_kwin_rule_group(&kwin_rc, rule_group)?;
+    reconfigure_kde_kwin();
     Ok(true)
 }
 
@@ -1798,7 +1879,7 @@ fn ensure_hud_scrolled_wrapper(hud: &tauri::WebviewWindow) {
 /// at that high-water mark. Wrapping `WebKitWebView` in a non-propagating `GtkScrolledWindow` and
 /// applying explicit `(w, h)` size requests on the wrapper, webview, and window enforces the exact
 /// size in both directions (`244×44` ↔ `372×154`) while keeping `resizable: false`.
-fn apply_hud_window_size(hud: &tauri::WebviewWindow, w: u32, h: u32) {
+pub(crate) fn apply_hud_window_size(hud: &tauri::WebviewWindow, w: u32, h: u32) {
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::{GtkWindowExt, ObjectExt, WidgetExt};
@@ -1853,6 +1934,25 @@ pub fn init_recording_hud_window(app: &AppHandle, initial_mode: RecordingIndicat
         }
     }
     apply_hud_window_size(&hud, w, h);
+}
+
+/// Initialize the hidden `"screenshot-notice"` overlay window as non-focusable, click-through,
+/// and sized to `320×64` so its first map never hits GTK3's `200×200` empty-child fallback.
+pub fn init_screenshot_notice_window(app: &AppHandle) {
+    let Some(win) = app.get_webview_window(SCREENSHOT_NOTICE_WINDOW_LABEL) else {
+        return;
+    };
+    let _ = win.set_title(SCREENSHOT_NOTICE_WINDOW_TITLE);
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::GtkWindowExt;
+        if let Ok(gtk_win) = win.gtk_window() {
+            gtk_win.set_accept_focus(false);
+            gtk_win.set_focus_on_map(false);
+        }
+    }
+    let _ = win.set_ignore_cursor_events(true);
+    apply_hud_window_size(&win, SCREENSHOT_NOTICE_WIDTH, SCREENSHOT_NOTICE_HEIGHT);
 }
 
 /// Show and position the secondary `"recording-hud"` overlay window for `Compact` (`372×154`)

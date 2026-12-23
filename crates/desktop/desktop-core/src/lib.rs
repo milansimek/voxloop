@@ -49,9 +49,9 @@ pub use window_control::{
     KwinCallbackTarget, KwinFocusState, KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS,
     MAX_WINDOW_QUERY_CHARS, WINDOW_ACTION_RESULT_PATH, WINDOW_ACTION_SSE_EVENT, WindowAction,
     WindowActionEvent, WindowActionKind, WindowActionResult, WindowScreenshotTarget,
-    X11WindowState, build_kwin_script, classify_screenshot_target, escape_js_string,
-    is_voxloop_window, match_allowlisted_command, match_desktop_entry, match_windows,
-    normalize_x11_window_id, parse_desktop_entry, parse_kwin_callback_payload,
+    X11WindowState, build_kwin_script, classify_screenshot_target, compute_screenshot_notice_rect,
+    escape_js_string, is_voxloop_window, match_allowlisted_command, match_desktop_entry,
+    match_windows, normalize_x11_window_id, parse_desktop_entry, parse_kwin_callback_payload,
     parse_window_action_event, parse_wmctrl_lx_output, parse_xprop_active_window,
     parse_xprop_wm_state, parse_xrandr_monitors, query_explicitly_targets_voxloop,
     resolve_launch_plan, sanitize_launch_query, scan_xdg_desktop_entries, select_best_monitor,
@@ -70,3 +70,17 @@ pub const HUD_STATE_EVENT: &str = "voxloop:hud-state";
 pub const HUD_ACTION_EVENT: &str = "voxloop:hud-action";
 /// Event name emitted to `"main"` with live native microphone VU bars and elapsed duration.
 pub const NATIVE_AUDIO_LEVEL_EVENT: &str = "voxloop:native-audio-level";
+/// Event name emitted to the `"screenshot-notice"` overlay window after an agent screenshot.
+pub const SCREENSHOT_NOTICE_EVENT: &str = "voxloop:screenshot-notice";
+
+/// Payload emitted on [`SCREENSHOT_NOTICE_EVENT`] to show or hide the screenshot notice overlay.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScreenshotNoticePayload {
+    pub visible: bool,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub generation: u64,
+}

@@ -219,6 +219,8 @@ pub struct WindowActionEvent {
     pub query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_label: Option<String>,
     pub created_at: String,
 }
 
@@ -291,6 +293,66 @@ pub struct DesktopWindowInfo {
     pub active: bool,
     pub minimized: bool,
     pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+/// Compute the top-left `(x, y)` coordinates for the screenshot notice bubble anchored to
+/// `target_rect = (x, y, width, height)`.
+///
+/// Places the bubble at the top-right corner of `target_rect` inset by `16px`, falling back to
+/// horizontally centered when `target_rect.width < bubble_w + 32`. When `bounds_rect` (the
+/// containing monitor rect) is provided, clamps `(x, y)` inside `bounds_rect` inset by `12px` so
+/// the bubble never clips off-screen.
+pub fn compute_screenshot_notice_rect(
+    target_rect: (i32, i32, u32, u32),
+    bounds_rect: Option<(i32, i32, u32, u32)>,
+    bubble_w: u32,
+    bubble_h: u32,
+) -> (i32, i32) {
+    const TARGET_INSET: i64 = 16;
+    const BOUNDS_INSET: i64 = 12;
+
+    let (tx, ty, tw, _th) = target_rect;
+    let bw_i64 = i64::from(bubble_w);
+    let bh_i64 = i64::from(bubble_h);
+    let tw_i64 = i64::from(tw);
+
+    let mut x = if tw_i64 >= bw_i64 + TARGET_INSET * 2 {
+        i64::from(tx) + tw_i64 - bw_i64 - TARGET_INSET
+    } else {
+        i64::from(tx) + (tw_i64 - bw_i64) / 2
+    };
+    let mut y = i64::from(ty) + TARGET_INSET;
+
+    if let Some((bx, by, bounds_w, bounds_h)) = bounds_rect {
+        let min_x = i64::from(bx) + BOUNDS_INSET;
+        let max_x = i64::from(bx) + i64::from(bounds_w) - bw_i64 - BOUNDS_INSET;
+        x = if min_x <= max_x {
+            x.clamp(min_x, max_x)
+        } else {
+            i64::from(bx) + (i64::from(bounds_w) - bw_i64) / 2
+        };
+
+        let min_y = i64::from(by) + BOUNDS_INSET;
+        let max_y = i64::from(by) + i64::from(bounds_h) - bh_i64 - BOUNDS_INSET;
+        y = if min_y <= max_y {
+            y.clamp(min_y, max_y)
+        } else {
+            i64::from(by) + (i64::from(bounds_h) - bh_i64) / 2
+        };
+    }
+
+    (
+        x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+    )
 }
 
 fn default_monitor_scale() -> f64 {
@@ -848,6 +910,13 @@ pub enum KwinScriptOperation {
     MinimizeByIds(Vec<String>),
     MaximizeToggleById(String),
     CloseById(String),
+    PositionWindowByTitle {
+        title: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
 }
 
 /// Focus/desktop state snapshot returned by KWin scripts during focus-and-restore operations.
@@ -908,7 +977,7 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
         return String(w.desktopFileName || "").trim();
     }
     function snapshotWindow(w) {
-        return {
+        var out = {
             id: String(w.internalId),
             title: String(w.caption || ""),
             app: windowApp(w),
@@ -916,6 +985,22 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
             minimized: Boolean(w.minimized),
             maximized: isMaximized(w)
         };
+        try {
+            var geom = w.frameGeometry;
+            if (geom) {
+                var gx = Math.round(Number(geom.x || 0));
+                var gy = Math.round(Number(geom.y || 0));
+                var gw = Math.max(0, Math.round(Number(geom.width || 0)));
+                var gh = Math.max(0, Math.round(Number(geom.height || 0)));
+                if (isFinite(gx) && isFinite(gy) && isFinite(gw) && isFinite(gh)) {
+                    out.x = gx;
+                    out.y = gy;
+                    out.width = gw;
+                    out.height = gh;
+                }
+            }
+        } catch (_) {}
+        return out;
     }
     function findById(targetId) {
         var list = workspace.windowList();
@@ -1231,6 +1316,44 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
 "#
             )
         }
+        KwinScriptOperation::PositionWindowByTitle {
+            title,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let title_lit = js_literal(title);
+            format!(
+                r#"        var targetTitle = {title_lit};
+        var targetX = {x};
+        var targetY = {y};
+        var targetW = {width};
+        var targetH = {height};
+        var list = workspace.windowList();
+        var matched = null;
+        for (var i = 0; i < list.length; i++) {{
+            var w = list[i];
+            if (!w) continue;
+            if (String(w.caption || "") === targetTitle && windowApp(w).toLowerCase().indexOf("voxloop") !== -1) {{
+                matched = w;
+                break;
+            }}
+        }}
+        if (!matched) {{
+            result = {{ ok: false, message: "Window not found: " + targetTitle }};
+        }} else {{
+            matched.keepAbove = true;
+            matched.skipTaskbar = true;
+            matched.skipPager = true;
+            matched.skipSwitcher = true;
+            matched.onAllDesktops = true;
+            matched.frameGeometry = {{ x: targetX, y: targetY, width: targetW, height: targetH }};
+            result = {{ ok: true, message: "Positioned " + targetTitle }};
+        }}
+"#
+            )
+        }
     };
 
     let epilogue = format!(
@@ -1373,6 +1496,10 @@ pub fn parse_wmctrl_lx_output(
             active,
             minimized: state.minimized,
             maximized: state.maximized,
+            x: None,
+            y: None,
+            width: None,
+            height: None,
         });
     }
 
@@ -1754,6 +1881,10 @@ mod tests {
                 active: false,
                 minimized: false,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: "{2}".to_string(),
@@ -1762,6 +1893,10 @@ mod tests {
                 active: false,
                 minimized: true,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: "{3}".to_string(),
@@ -1770,6 +1905,10 @@ mod tests {
                 active: true,
                 minimized: false,
                 maximized: true,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: "{4}".to_string(),
@@ -1778,6 +1917,10 @@ mod tests {
                 active: false,
                 minimized: false,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: "{5}".to_string(),
@@ -1786,6 +1929,10 @@ mod tests {
                 active: false,
                 minimized: false,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
         ]
     }
@@ -2016,6 +2163,10 @@ mod tests {
                 active: true,
                 minimized: false,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             }],
         );
         let back: WindowActionResult =
@@ -2304,6 +2455,10 @@ mod tests {
                 active: true,
                 minimized: false,
                 maximized: true,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: format!("{{{uuid}}}"),
@@ -2313,6 +2468,10 @@ mod tests {
                 active: false,
                 minimized: true,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: "0x4a00007".to_string(),
@@ -2321,6 +2480,10 @@ mod tests {
                 active: false,
                 minimized: false,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
             DesktopWindowInfo {
                 id: "0x9999999".to_string(),
@@ -2329,6 +2492,10 @@ mod tests {
                 active: true,
                 minimized: false,
                 maximized: false,
+                x: None,
+                y: None,
+                width: None,
+                height: None,
             },
         ];
 
@@ -2625,5 +2792,112 @@ DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 
         assert!(!json.contains("\"windows\""));
         let roundtrip: WindowActionResult = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, result);
+    }
+
+    #[test]
+    fn computes_screenshot_notice_rect_for_standard_narrow_and_clamped_monitors() {
+        // Standard window: top-right inset by 16px inside target rect.
+        assert_eq!(
+            compute_screenshot_notice_rect((100, 200, 1200, 800), Some((0, 0, 1920, 1080)), 320, 64),
+            (100 + 1200 - 320 - 16, 200 + 16)
+        );
+
+        // Narrow window (< bubble_w + 32): horizontally centered on target rect.
+        assert_eq!(
+            compute_screenshot_notice_rect((500, 300, 200, 400), Some((0, 0, 1920, 1080)), 320, 64),
+            (500 + (200 - 320) / 2, 316)
+        );
+
+        // Portrait 2160x3840 monitor at x=3840, y=0: full-monitor target places at top-right inset.
+        let portrait_bounds = (3840, 0, 2160, 3840);
+        assert_eq!(
+            compute_screenshot_notice_rect(portrait_bounds, Some(portrait_bounds), 320, 64),
+            (3840 + 2160 - 320 - 16, 16)
+        );
+
+        // Window extending off right/top edge of portrait 2160x3840 monitor at x=3840, y=0 gets clamped inset by 12px.
+        assert_eq!(
+            compute_screenshot_notice_rect((5800, -40, 600, 400), Some(portrait_bounds), 320, 64),
+            (3840 + 2160 - 320 - 12, 12)
+        );
+
+        // Window extending off left/bottom edge of portrait monitor gets clamped inset by 12px.
+        assert_eq!(
+            compute_screenshot_notice_rect((3700, 3820, 200, 200), Some(portrait_bounds), 320, 64),
+            (3840 + 12, 3840 - 64 - 12)
+        );
+
+        // Without monitor bounds, raw placement is preserved without clamping.
+        assert_eq!(
+            compute_screenshot_notice_rect((-50, -30, 600, 400), None, 320, 64),
+            (-50 + 600 - 320 - 16, -30 + 16)
+        );
+    }
+
+    #[test]
+    fn builds_kwin_position_window_by_title_and_extracts_frame_geometry() {
+        let cb = KwinCallbackTarget {
+            bus_name: ":1.88",
+            object_path: KWIN_CALLBACK_PATH,
+            interface: KWIN_CALLBACK_INTERFACE,
+            method: KWIN_CALLBACK_METHOD,
+            token: "tok-pos",
+        };
+
+        let list_js = build_kwin_script(&KwinScriptOperation::List, &cb);
+        assert!(list_js.contains("w.frameGeometry"));
+        assert!(list_js.contains("out.x = gx"));
+        assert!(list_js.contains("out.y = gy"));
+        assert!(list_js.contains("out.width = gw"));
+        assert!(list_js.contains("out.height = gh"));
+
+        // Verify DesktopWindowInfo deserializes optional geometry fields from KWin callback JSON.
+        let list_payload = parse_kwin_callback_payload(
+            r#"{"ok":true,"message":"Listed 2 window(s)","windows":[{"id":"{1}","title":"Browser","app":"firefox","active":true,"minimized":false,"maximized":false,"x":3840,"y":120,"width":2160,"height":1800},{"id":"{2}","title":"Shell","app":"konsole","active":false,"minimized":true,"maximized":false}]}"#,
+        )
+        .unwrap();
+        let wins = list_payload.windows.expect("windows array present");
+        assert_eq!(wins.len(), 2);
+        assert_eq!(
+            (wins[0].x, wins[0].y, wins[0].width, wins[0].height),
+            (Some(3840), Some(120), Some(2160), Some(1800))
+        );
+        assert_eq!(
+            (wins[1].x, wins[1].y, wins[1].width, wins[1].height),
+            (None, None, None, None)
+        );
+
+        let pos_js = build_kwin_script(
+            &KwinScriptOperation::PositionWindowByTitle {
+                title: "VoxLoop Screenshot Notice".to_string(),
+                x: 5664,
+                y: 16,
+                width: 320,
+                height: 64,
+            },
+            &cb,
+        );
+        assert!(pos_js.contains("var targetTitle = \"VoxLoop Screenshot Notice\";"));
+        assert!(pos_js.contains("var targetX = 5664;"));
+        assert!(pos_js.contains("var targetY = 16;"));
+        assert!(pos_js.contains("var targetW = 320;"));
+        assert!(pos_js.contains("var targetH = 64;"));
+        assert!(pos_js.contains("String(w.caption || \"\") === targetTitle"));
+        assert!(pos_js.contains("windowApp(w).toLowerCase().indexOf(\"voxloop\") !== -1"));
+        assert!(pos_js.contains("matched.keepAbove = true;"));
+        assert!(pos_js.contains("matched.skipTaskbar = true;"));
+        assert!(pos_js.contains("matched.skipPager = true;"));
+        assert!(pos_js.contains("matched.skipSwitcher = true;"));
+        assert!(pos_js.contains("matched.onAllDesktops = true;"));
+        assert!(pos_js.contains("matched.frameGeometry = { x: targetX, y: targetY, width: targetW, height: targetH };"));
+        assert!(pos_js.contains("callDBus(\":1.88\""));
+
+        // Verify from_label deserializes cleanly on WindowActionEvent.
+        let ev = parse_window_action_event(
+            r#"{"id":"wact-lbl","action":"screenshot","target_device":"linux-desk","from_peer":"agent-1","from_label":"Code Assistant","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.from_peer.as_deref(), Some("agent-1"));
+        assert_eq!(ev.from_label.as_deref(), Some("Code Assistant"));
     }
 }

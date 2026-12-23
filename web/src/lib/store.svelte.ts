@@ -4652,10 +4652,19 @@ export class VoxLoopStore {
     void this.runWindowAction(event);
   }
 
+  private resolveWindowActionSenderLabel(fromPeer: string | null | undefined): string | null {
+    const peer = fromPeer?.trim();
+    if (!peer) return null;
+    const overrideNick = this.sessionNicknames[peer]?.trim();
+    if (overrideNick) return overrideNick;
+    return this.resolveDisplayLabelForPeer(peer);
+  }
+
   private async runWindowAction(event: WindowActionEvent): Promise<void> {
     let result: WindowActionResult;
     try {
-      const res = await executeWindowAction(event);
+      const from_label = this.resolveWindowActionSenderLabel(event.from_peer);
+      const res = await executeWindowAction({ ...event, from_label });
       if (res.ok && res.screenshot_base64) {
         try {
           const mime = res.screenshot_mime || 'image/png';

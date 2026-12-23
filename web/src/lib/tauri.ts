@@ -47,6 +47,11 @@ export function isRecordingOverlayWindow(): boolean {
   return new URLSearchParams(window.location.search).get('overlay') === '1';
 }
 
+export function isScreenshotNoticeWindow(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('overlay') === 'screenshot';
+}
+
 export function detectPlatform(): PlatformKind {
   if (typeof navigator === 'undefined') return 'web';
   const ua = navigator.userAgent.toLowerCase();
@@ -588,7 +593,7 @@ export async function openExternalUrl(url: string): Promise<boolean> {
 }
 
 export async function executeWindowAction(
-  event: WindowActionEvent,
+  event: WindowActionEvent & { from_label?: string | null },
 ): Promise<WindowActionResult> {
   if (!isTauri()) {
     return {
@@ -605,6 +610,7 @@ export async function executeWindowAction(
       target_device: event.target_device,
       query: event.query ?? null,
       from_peer: event.from_peer ?? null,
+      from_label: event.from_label ?? null,
       created_at: event.created_at,
     },
   });

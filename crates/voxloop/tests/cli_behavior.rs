@@ -10,7 +10,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use voxloop_core::{
     AttachmentRef, BrowserActionRequest, BrowserActionResponse, CreateMessageRequest,
-    CreateMessageResponse, DesktopWindowInfo, DeviceInfo, DispatchWaitResponse, HarnessKind,
+    CreateMessageResponse, DesktopMonitorInfo, DesktopWindowInfo, DeviceInfo, DispatchWaitResponse,
+    HarnessKind,
     InboundDispatch, MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
     RegisterSessionRequest, ReplyRequest, ReplyResponse, ReplyVia, RoutableSession, SessionSource,
     TvPictureSettings, VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse,
@@ -2842,6 +2843,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                         maximized: false,
                     },
                 ]),
+                monitors: None,
                 attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -2865,6 +2867,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                 timed_out: false,
                 message: "Focused Visual Studio Code".to_string(),
                 windows: None,
+                monitors: None,
                 attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -2886,6 +2889,7 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                 timed_out: false,
                 message: "Remote window control is disabled in desktop settings".to_string(),
                 windows: None,
+                monitors: None,
                 attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -2907,6 +2911,55 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
                 timed_out: true,
                 message: "Desktop did not respond in time".to_string(),
                 windows: None,
+                monitors: None,
+                attachment_id: None,
+            };
+            send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
+        }
+
+        // 5. voxloop window monitors (human-readable table) and --json
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/v1/voice/desktop/window");
+            let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
+            assert_eq!(parsed.action, "list_monitors");
+            assert_eq!(parsed.device.as_deref(), Some("linux"));
+            assert_eq!(parsed.query, None);
+            let resp = WindowActionResponse {
+                ok: true,
+                id: "wact-05MONS".to_string(),
+                action: "list_monitors".to_string(),
+                target_device: "linux-desk-1".to_string(),
+                delivered_sse: true,
+                timed_out: false,
+                message: "Listed 2 monitor(s)".to_string(),
+                windows: None,
+                monitors: Some(vec![
+                    DesktopMonitorInfo {
+                        name: "DP-1".to_string(),
+                        model: "Dell U2723QE".to_string(),
+                        x: 0,
+                        y: 0,
+                        width: 3840,
+                        height: 2160,
+                        scale: 1.5,
+                        portrait: false,
+                        active: true,
+                    },
+                    DesktopMonitorInfo {
+                        name: "DP-2".to_string(),
+                        model: "LG 27UP850".to_string(),
+                        x: 3840,
+                        y: 0,
+                        width: 2160,
+                        height: 3840,
+                        scale: 1.25,
+                        portrait: true,
+                        active: false,
+                    },
+                ]),
                 attachment_id: None,
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -2953,14 +3006,33 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
             .output()
             .unwrap();
 
-        (bad_query, list_out, focus_out, fail_out, timeout_out)
+        let monitors_out = Command::new(voxloop_bin())
+            .args(["window", "monitors", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        let monitors_json_out = Command::new(voxloop_bin())
+            .args(["window", "monitors", "--json", "--server", &url_clone])
+            .output()
+            .unwrap();
+
+        (
+            bad_query,
+            list_out,
+            focus_out,
+            fail_out,
+            timeout_out,
+            monitors_out,
+            monitors_json_out,
+        )
     })
     .await
     .unwrap();
 
     server.await.unwrap();
 
-    let (bad_query, list_out, focus_out, fail_out, timeout_out) = results;
+    let (bad_query, list_out, focus_out, fail_out, timeout_out, monitors_out, monitors_json_out) =
+        results;
 
     assert_eq!(bad_query.status.code(), Some(1));
 
@@ -2986,6 +3058,30 @@ async fn window_subcommands_dispatch_actions_format_table_and_handle_errors() {
     let timeout_json: WindowActionResponse = serde_json::from_slice(&timeout_out.stdout).unwrap();
     assert!(!timeout_json.ok);
     assert!(timeout_json.timed_out);
+
+    assert_eq!(monitors_out.status.code(), Some(0));
+    let mon_stdout = String::from_utf8(monitors_out.stdout).unwrap();
+    assert!(mon_stdout.contains("STATE"));
+    assert!(mon_stdout.contains("GEOMETRY"));
+    assert!(mon_stdout.contains("ORIENTATION"));
+    assert!(mon_stdout.contains("SCALE"));
+    assert!(mon_stdout.contains("MODEL"));
+    assert!(mon_stdout.contains("*      DP-1"));
+    assert!(mon_stdout.contains("3840x2160+0+0"));
+    assert!(mon_stdout.contains("landscape"));
+    assert!(mon_stdout.contains("1.5x"));
+    assert!(mon_stdout.contains("Dell U2723QE"));
+    assert!(mon_stdout.contains("-      DP-2"));
+    assert!(mon_stdout.contains("2160x3840+3840+0"));
+    assert!(mon_stdout.contains("portrait"));
+    assert!(mon_stdout.contains("1.25x"));
+    assert!(mon_stdout.contains("LG 27UP850"));
+
+    assert_eq!(monitors_json_out.status.code(), Some(0));
+    let mon_json: WindowActionResponse = serde_json::from_slice(&monitors_json_out.stdout).unwrap();
+    assert!(mon_json.ok);
+    assert_eq!(mon_json.action, "list_monitors");
+    assert_eq!(mon_json.monitors.as_ref().map(Vec::len), Some(2));
 }
 
 #[tokio::test]
@@ -3019,6 +3115,7 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
                 timed_out: false,
                 message: "Captured active window".to_string(),
                 windows: None,
+                monitors: None,
                 attachment_id: Some("att-01WINSHOT1".to_string()),
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -3055,6 +3152,7 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
                 timed_out: false,
                 message: "Captured Firefox window".to_string(),
                 windows: None,
+                monitors: None,
                 attachment_id: Some("att-01WINSHOT2".to_string()),
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -3074,8 +3172,16 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
             stream.flush().await.unwrap();
         }
 
-        // 3. voxloop window screenshot (default -> query: None) and --full -> Some("full"), --monitor -> Some("monitor")
-        for expected_query in [None, Some("full"), Some("monitor")] {
+        // 3. voxloop window screenshot (default -> query: None), --full -> Some("full"),
+        //    --monitor -> Some("monitor"), and targeted --monitor <SELECTOR> variants
+        for expected_query in [
+            None,
+            Some("full"),
+            Some("monitor"),
+            Some("monitor:DP-2"),
+            Some("monitor:portrait"),
+            Some("monitor:2160x3840"),
+        ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let req = read_http_request(&mut stream).await.unwrap();
             let parsed: WindowActionRequest = serde_json::from_str(&req.body).unwrap();
@@ -3092,6 +3198,7 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
                 timed_out: false,
                 message: "Captured".to_string(),
                 windows: None,
+                monitors: None,
                 attachment_id: Some("att-01WINSHOT1".to_string()),
             };
             send_json_response(&mut stream, "200 OK", &serde_json::to_string(&resp).unwrap()).await;
@@ -3145,14 +3252,70 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
             .output()
             .unwrap();
 
-        (active_out, query_json_out, default_out, full_out, monitor_out)
+        let monitor_dp2_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args([
+                "window",
+                "screenshot",
+                "--monitor",
+                "DP-2",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+
+        let monitor_portrait_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args([
+                "window",
+                "screenshot",
+                "--monitor=portrait",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+
+        let monitor_geom_out = Command::new(voxloop_bin())
+            .env("XDG_DATA_HOME", &xdg_clone)
+            .args([
+                "window",
+                "screenshot",
+                "--monitor",
+                "2160x3840",
+                "--server",
+                &url_clone,
+            ])
+            .output()
+            .unwrap();
+
+        (
+            active_out,
+            query_json_out,
+            default_out,
+            full_out,
+            monitor_out,
+            monitor_dp2_out,
+            monitor_portrait_out,
+            monitor_geom_out,
+        )
     })
     .await
     .unwrap();
 
     server.await.unwrap();
 
-    let (active_out, query_json_out, default_out, full_out, monitor_out) = results;
+    let (
+        active_out,
+        query_json_out,
+        default_out,
+        full_out,
+        monitor_out,
+        monitor_dp2_out,
+        monitor_portrait_out,
+        monitor_geom_out,
+    ) = results;
 
     assert_eq!(active_out.status.code(), Some(0));
     let active_path = String::from_utf8(active_out.stdout).unwrap().trim().to_string();
@@ -3168,7 +3331,14 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
     assert!(json_local_path.ends_with("att-01WINSHOT2.png"));
     assert_eq!(std::fs::read(json_local_path).unwrap(), *png_bytes);
 
-    for out in [default_out, full_out, monitor_out] {
+    for out in [
+        default_out,
+        full_out,
+        monitor_out,
+        monitor_dp2_out,
+        monitor_portrait_out,
+        monitor_geom_out,
+    ] {
         assert_eq!(out.status.code(), Some(0));
         let p = String::from_utf8(out.stdout).unwrap().trim().to_string();
         assert_eq!(p, active_path);

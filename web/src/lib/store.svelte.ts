@@ -4683,6 +4683,7 @@ export class VoxLoopStore {
           ok: res.ok,
           message: res.message,
           ...(res.windows !== undefined ? { windows: res.windows } : {}),
+          ...(res.monitors !== undefined ? { monitors: res.monitors } : {}),
           ...(res.attachment_id !== undefined && res.attachment_id !== null
             ? { attachment_id: res.attachment_id }
             : {}),

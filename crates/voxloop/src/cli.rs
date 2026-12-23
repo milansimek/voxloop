@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use voxloop_core::{
     AttachmentRef, BROWSER_ACTION_MAX_AMOUNT, BROWSER_ACTION_MAX_ZOOM_PERCENT,
     BROWSER_ACTION_MIN_AMOUNT, BROWSER_ACTION_MIN_ZOOM_PERCENT, BrowserActionRequest,
-    CreateMessageRequest, DesktopWindowInfo, MAX_MESSAGE_LINKS, MessageLink, MessageMode,
-    MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
+    CreateMessageRequest, DesktopMonitorInfo, DesktopWindowInfo, MAX_MESSAGE_LINKS, MessageLink,
+    MessageMode, MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
     TvPictureSettings, WindowActionRequest, attachment_ext_for_mime, attachment_local_ext,
     clamp_link_label, derive_link_label, is_http_scheme, is_valid_attachment_ext,
     is_valid_attachment_id, parse_duration, sanitized_extension_from_filename, validate_http_url,
@@ -74,7 +74,7 @@ pub enum Command {
     Open(OpenArgs),
     /// Control a connected VoxLoop TV browser (open URLs, scroll, zoom, click, type, display, navigate, list TVs)
     Tv(TvArgs),
-    /// Control open windows on a connected desktop (list, minimize/restore, focus, close, launch, screenshot)
+    /// Control open windows and monitors on a connected desktop (list, monitors, minimize/restore, focus, close, launch, screenshot)
     Window(WindowArgs),
     /// Download an attachment by ID and print its absolute local file path
     Attachment(AttachmentArgs),
@@ -530,6 +530,15 @@ pub struct WindowArgs {
 pub enum WindowCommand {
     /// List open user windows (with stable IDs for targeting) on the target desktop
     List,
+    /// List connected monitors with stable hardware output names, geometries, and orientation
+    ///
+    /// Lists every connected monitor on the target desktop with its hardware output name
+    /// (e.g. `DP-2`, `HDMI-A-1`), pixel geometry (`WxH+X+Y`), orientation (`portrait` /
+    /// `landscape`), display scale, and model, marking the active monitor with `*`.
+    /// Pass any output name, geometry (`2160x3840`), orientation (`portrait`, `vertical`,
+    /// `landscape`), 1-based index (`1`, `2`), or model substring to
+    /// `voxloop window screenshot --monitor <SELECTOR>`.
+    Monitors,
     /// Minimize all open windows on the target desktop
     #[command(name = "minimize-all")]
     MinimizeAll,
@@ -546,7 +555,14 @@ pub enum WindowCommand {
     Close(WindowQueryArgs),
     /// Launch an application on the target desktop
     Launch(WindowLaunchArgs),
-    /// Capture a screenshot of the current monitor, active window, full desktop, or a specific window
+    /// Capture a screenshot of the current monitor, a specific monitor, active window, full desktop, or a specific window
+    ///
+    /// Monitor captures accept bare `--monitor` (current pointer monitor) or
+    /// `--monitor <SELECTOR>` to capture a specific monitor completely independent of mouse
+    /// pointer position: by output name (`DP-2`, `HDMI-A-1`), geometry (`2160x3840`),
+    /// orientation (`portrait`, `vertical`, `landscape`), 1-based index (`1`, `2`), or model
+    /// substring (run `voxloop window monitors` to see connected outputs). Uses KWin
+    /// `ScreenShot2.CaptureScreen` on KDE Plasma 6 (or X11 `import -crop` / Wayland `grim -o`).
     ///
     /// Targeted window captures accept a title/app query or a stable window ID from
     /// `voxloop window list` (e.g. KWin `{uuid}` with or without braces, or X11 `0x...` hex ID).
@@ -586,9 +602,15 @@ pub struct WindowScreenshotArgs {
     #[arg(long, conflicts_with_all = ["monitor", "full", "query"])]
     pub active: bool,
 
-    /// Capture the current monitor (default)
-    #[arg(long, conflicts_with_all = ["active", "full", "query"])]
-    pub monitor: bool,
+    /// Capture the current pointer monitor (bare `--monitor`) or a specific monitor independent of mouse pointer position (`--monitor DP-2`, `--monitor portrait`, `--monitor 2160x3840`, `--monitor 2`, or model substring)
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_name = "SELECTOR",
+        conflicts_with_all = ["active", "full", "query"]
+    )]
+    pub monitor: Option<String>,
 
     /// Capture all monitors (full desktop)
     #[arg(long, conflicts_with_all = ["active", "monitor", "query"])]
@@ -1545,6 +1567,57 @@ fn format_window_state(w: &DesktopWindowInfo) -> String {
     }
 }
 
+fn format_monitor_geometry(m: &DesktopMonitorInfo) -> String {
+    format!("{}x{}{:+}{:+}", m.width, m.height, m.x, m.y)
+}
+
+fn format_monitor_scale(scale: f64) -> String {
+    if !scale.is_finite() || scale <= 0.0 {
+        return "1.0x".to_string();
+    }
+    let pct = (scale * 100.0).round();
+    if (pct % 10.0).abs() < f64::EPSILON {
+        format!("{:.1}x", pct / 100.0)
+    } else {
+        format!("{:.2}x", pct / 100.0)
+    }
+}
+
+fn window_command_to_request_parts(
+    action: WindowCommand,
+) -> (&'static str, Option<String>, Option<u64>) {
+    match action {
+        WindowCommand::List => ("list", None, None),
+        WindowCommand::Monitors => ("list_monitors", None, None),
+        WindowCommand::MinimizeAll => ("minimize_all", None, None),
+        WindowCommand::RestoreAll => ("restore_all", None, None),
+        WindowCommand::Focus(q) => ("focus", Some(q.query.join(" ")), None),
+        WindowCommand::Minimize(q) => ("minimize", Some(q.query.join(" ")), None),
+        WindowCommand::Maximize(q) => ("maximize", Some(q.query.join(" ")), None),
+        WindowCommand::Close(q) => ("close", Some(q.query.join(" ")), None),
+        WindowCommand::Launch(a) => ("launch", Some(a.app.join(" ")), None),
+        WindowCommand::Screenshot(s) => {
+            let query = if s.active {
+                Some("active".to_string())
+            } else if s.full {
+                Some("full".to_string())
+            } else if let Some(sel) = s.monitor {
+                let trimmed = sel.trim();
+                if trimmed.is_empty() {
+                    Some("monitor".to_string())
+                } else {
+                    Some(format!("monitor:{trimmed}"))
+                }
+            } else {
+                let joined = s.query.join(" ");
+                let trimmed = joined.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            };
+            ("screenshot", query, Some(12_000))
+        }
+    }
+}
+
 #[derive(serde::Serialize)]
 struct WindowActionCliOutput<'a> {
     #[serde(flatten)]
@@ -1566,30 +1639,7 @@ async fn handle_window(
         .unwrap_or("linux")
         .to_string();
 
-    let (action, query, wait_ms) = match args.action {
-        WindowCommand::List => ("list", None, None),
-        WindowCommand::MinimizeAll => ("minimize_all", None, None),
-        WindowCommand::RestoreAll => ("restore_all", None, None),
-        WindowCommand::Focus(q) => ("focus", Some(q.query.join(" ")), None),
-        WindowCommand::Minimize(q) => ("minimize", Some(q.query.join(" ")), None),
-        WindowCommand::Maximize(q) => ("maximize", Some(q.query.join(" ")), None),
-        WindowCommand::Close(q) => ("close", Some(q.query.join(" ")), None),
-        WindowCommand::Launch(a) => ("launch", Some(a.app.join(" ")), None),
-        WindowCommand::Screenshot(s) => {
-            let query = if s.active {
-                Some("active".to_string())
-            } else if s.full {
-                Some("full".to_string())
-            } else if s.monitor {
-                Some("monitor".to_string())
-            } else {
-                let joined = s.query.join(" ");
-                let trimmed = joined.trim();
-                (!trimmed.is_empty()).then(|| trimmed.to_string())
-            };
-            ("screenshot", query, Some(12_000))
-        }
-    };
+    let (action, query, wait_ms) = window_command_to_request_parts(args.action);
 
     let mut req = WindowActionRequest {
         action: action.to_string(),
@@ -1639,6 +1689,34 @@ async fn handle_window(
         })?;
     } else if resp.ok && local_path.is_some() {
         println!("{}", local_path.unwrap());
+    } else if resp.ok && resp.action == "list_monitors" {
+        let monitors = resp.monitors.as_deref().unwrap_or(&[]);
+        if monitors.is_empty() {
+            println!("No connected monitors on {}.", resp.target_device);
+        } else {
+            println!(
+                "{:<5}  {:<14}  {:<22}  {:<11}  {:<6}  {}",
+                "STATE", "NAME", "GEOMETRY", "ORIENTATION", "SCALE", "MODEL"
+            );
+            for m in monitors {
+                let state = if m.active { "*" } else { "-" };
+                let orientation = if m.portrait { "portrait" } else { "landscape" };
+                let model = if m.model.trim().is_empty() {
+                    "-"
+                } else {
+                    m.model.trim()
+                };
+                println!(
+                    "{:<5}  {:<14}  {:<22}  {:<11}  {:<6}  {}",
+                    state,
+                    single_line_preview(&m.name, 14),
+                    format_monitor_geometry(m),
+                    orientation,
+                    format_monitor_scale(m.scale),
+                    single_line_preview(model, 40)
+                );
+            }
+        }
     } else if resp.ok && resp.action == "list" {
         let windows = resp.windows.as_deref().unwrap_or(&[]);
         if windows.is_empty() {
@@ -2407,7 +2485,7 @@ mod tests {
 
     #[test]
     fn clap_parses_window_subcommands_and_global_flags() {
-        for sub in ["list", "minimize-all", "restore-all"] {
+        for sub in ["list", "monitors", "minimize-all", "restore-all"] {
             let parsed = Cli::try_parse_from([
                 "voxloop",
                 "window",
@@ -2433,12 +2511,17 @@ mod tests {
                     assert_eq!(win.device.as_deref(), Some("Workstation"));
                     assert_eq!(win.peer.as_deref(), Some("agy-win-1"));
                     assert!(win.json);
-                    match (sub, win.action) {
-                        ("list", WindowCommand::List)
-                        | ("minimize-all", WindowCommand::MinimizeAll)
-                        | ("restore-all", WindowCommand::RestoreAll) => {}
-                        (_, other) => panic!("unexpected window action for {sub}: {other:?}"),
-                    }
+                    let expected_action = match sub {
+                        "list" => "list",
+                        "monitors" => "list_monitors",
+                        "minimize-all" => "minimize_all",
+                        "restore-all" => "restore_all",
+                        _ => unreachable!(),
+                    };
+                    let (action, query, wait_ms) = window_command_to_request_parts(win.action);
+                    assert_eq!(action, expected_action);
+                    assert_eq!(query, None);
+                    assert_eq!(wait_ms, None);
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
@@ -2505,7 +2588,7 @@ mod tests {
                 ..
             }) => {
                 assert!(s.query.is_empty());
-                assert!(!s.active && !s.monitor && !s.full);
+                assert!(!s.active && s.monitor.is_none() && !s.full);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -2525,15 +2608,65 @@ mod tests {
                 Command::Window(win) => {
                     assert_eq!(win.device.as_deref(), Some("Workstation"));
                     assert!(win.json);
-                    match win.action {
+                    match &win.action {
                         WindowCommand::Screenshot(s) => {
                             assert_eq!(s.active, flag == "--active");
-                            assert_eq!(s.monitor, flag == "--monitor");
+                            assert_eq!(
+                                s.monitor.as_deref(),
+                                (flag == "--monitor").then_some("")
+                            );
                             assert_eq!(s.full, flag == "--full");
                             assert!(s.query.is_empty());
                         }
                         other => panic!("unexpected window action: {other:?}"),
                     }
+                    let (action, query, wait_ms) = window_command_to_request_parts(win.action);
+                    assert_eq!(action, "screenshot");
+                    assert_eq!(query.as_deref(), Some(flag.trim_start_matches("--")));
+                    assert_eq!(wait_ms, Some(12_000));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        // Pointer-independent monitor selectors via --monitor <SELECTOR> and --monitor=<SELECTOR>
+        for (argv, expected_query) in [
+            (
+                vec!["voxloop", "window", "screenshot", "--monitor", "DP-2"],
+                "monitor:DP-2",
+            ),
+            (
+                vec!["voxloop", "window", "screenshot", "--monitor=DP-2"],
+                "monitor:DP-2",
+            ),
+            (
+                vec!["voxloop", "window", "screenshot", "--monitor=portrait"],
+                "monitor:portrait",
+            ),
+            (
+                vec![
+                    "voxloop",
+                    "window",
+                    "screenshot",
+                    "--monitor",
+                    "2160x3840",
+                    "--json",
+                ],
+                "monitor:2160x3840",
+            ),
+            (
+                vec!["voxloop", "window", "screenshot", "--monitor", "2"],
+                "monitor:2",
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("failed parsing {argv:?}: {e}"));
+            match parsed.command {
+                Command::Window(win) => {
+                    let (action, query, wait_ms) = window_command_to_request_parts(win.action);
+                    assert_eq!(action, "screenshot");
+                    assert_eq!(query.as_deref(), Some(expected_query));
+                    assert_eq!(wait_ms, Some(12_000));
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
@@ -2556,7 +2689,7 @@ mod tests {
                 match win.action {
                     WindowCommand::Screenshot(s) => {
                         assert_eq!(s.query, vec!["Visual", "Studio", "Code"]);
-                        assert!(!s.active && !s.monitor && !s.full);
+                        assert!(!s.active && s.monitor.is_none() && !s.full);
                     }
                     other => panic!("unexpected window action: {other:?}"),
                 }
@@ -2593,6 +2726,27 @@ mod tests {
 
         // Conflicting screenshot mode flags / query must fail clap parsing
         assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--active", "--full"]).is_err());
-        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--monitor", "Firefox"]).is_err());
+        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--monitor", "--active"]).is_err());
+        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--monitor", "DP-2", "--full"]).is_err());
+        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--monitor=DP-2", "Firefox"]).is_err());
+        assert!(Cli::try_parse_from(["voxloop", "window", "screenshot", "--active", "Firefox"]).is_err());
+
+        // Monitor formatting helpers
+        let mon = DesktopMonitorInfo {
+            name: "DP-2".to_string(),
+            model: "LG 27".to_string(),
+            x: 3840,
+            y: 0,
+            width: 2160,
+            height: 3840,
+            scale: 1.25,
+            portrait: true,
+            active: true,
+        };
+        assert_eq!(format_monitor_geometry(&mon), "2160x3840+3840+0");
+        assert_eq!(format_monitor_scale(1.0), "1.0x");
+        assert_eq!(format_monitor_scale(1.25), "1.25x");
+        assert_eq!(format_monitor_scale(1.5), "1.5x");
+        assert_eq!(format_monitor_scale(2.0), "2.0x");
     }
 }

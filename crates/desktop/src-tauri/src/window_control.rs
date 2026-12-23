@@ -55,13 +55,15 @@ mod linux {
     use tokio::sync::oneshot;
     use tracing::{debug, info, warn};
     use voxloop_desktop_core::{
-        DesktopWindowInfo, KWIN_CALLBACK_INTERFACE, KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH,
-        KwinCallbackPayload, KwinCallbackTarget, KwinScriptOperation, LaunchPlan, PNG_MIME,
-        ScreenshotMode, WindowScreenshotTarget, build_kwin_script, capture_screenshot,
-        capture_x11_window_by_id, decode_qimage_raw_to_rgba, encode_base64, encode_rgba_to_png,
-        match_windows, normalize_x11_window_id, parse_kwin_callback_payload,
-        parse_wmctrl_lx_output, parse_xprop_active_window, parse_xprop_wm_state,
-        resolve_launch_plan, scan_xdg_desktop_entries, select_best_window, select_close_target,
+        DesktopMonitorInfo, DesktopWindowInfo, KWIN_CALLBACK_INTERFACE, KWIN_CALLBACK_METHOD,
+        KWIN_CALLBACK_PATH, KwinCallbackPayload, KwinCallbackTarget, KwinScriptOperation, LaunchPlan,
+        PNG_MIME, ScreenshotMode, WindowScreenshotTarget, build_kwin_script, capture_grim_output,
+        capture_screenshot, capture_x11_monitor_region, capture_x11_window_by_id,
+        decode_qimage_raw_to_rgba, encode_base64, encode_rgba_to_png, match_windows,
+        normalize_x11_window_id, parse_kwin_callback_payload, parse_wmctrl_lx_output,
+        parse_xprop_active_window, parse_xprop_wm_state, parse_xrandr_monitors,
+        resolve_launch_plan, scan_xdg_desktop_entries, select_best_monitor, select_best_window,
+        select_close_target, sort_monitors,
     };
 
     const KWIN_DBUS_DEST: &str = "org.kde.KWin";
@@ -96,10 +98,40 @@ mod linux {
                     ),
                 };
             }
+            WindowAction::ListMonitors => {
+                return execute_list_monitors(event_id).await;
+            }
             WindowAction::Screenshot { target } => {
                 return execute_screenshot(event_id, target).await;
             }
             other => execute_kwin_or_x11(event_id, &other).await,
+        }
+    }
+
+    async fn execute_list_monitors(event_id: &str) -> WindowActionResult {
+        match list_monitors().await {
+            Ok(mut monitors) => {
+                sort_monitors(&mut monitors);
+                let summary = if monitors.is_empty() {
+                    "Listed 0 monitor(s)".to_string()
+                } else {
+                    let details = monitors
+                        .iter()
+                        .map(|m| {
+                            let orient = if m.portrait || m.height > m.width {
+                                "portrait"
+                            } else {
+                                "landscape"
+                            };
+                            format!("{} {}x{} ({orient})", m.name, m.width, m.height)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Listed {} monitor(s): {details}", monitors.len())
+                };
+                WindowActionResult::ok_monitors(event_id, summary, monitors)
+            }
+            Err(err) => WindowActionResult::err(event_id, err),
         }
     }
 
@@ -110,6 +142,9 @@ mod linux {
         let (mode, label) = match target {
             WindowScreenshotTarget::CurrentMonitor => {
                 (ScreenshotMode::CurrentMonitor, "current monitor".to_string())
+            }
+            WindowScreenshotTarget::Monitor { selector } => {
+                return execute_monitor_target_screenshot(event_id, &selector).await;
             }
             WindowScreenshotTarget::FullDesktop => {
                 (ScreenshotMode::FullDesktop, "full desktop".to_string())
@@ -156,6 +191,141 @@ mod linux {
                 WindowActionResult::err(event_id, format!("screenshot capture task failed: {err}"))
             }
         }
+    }
+
+    async fn execute_monitor_target_screenshot(
+        event_id: &str,
+        selector: &str,
+    ) -> WindowActionResult {
+        let mut monitors = match list_monitors().await {
+            Ok(monitors) => monitors,
+            Err(err) => {
+                return WindowActionResult::err(
+                    event_id,
+                    format!("Failed to discover monitors: {err}"),
+                );
+            }
+        };
+        sort_monitors(&mut monitors);
+
+        let monitor = match select_best_monitor(&monitors, selector) {
+            Ok(m) => m.clone(),
+            Err(err) => return WindowActionResult::err(event_id, err),
+        };
+        let orient = if monitor.portrait || monitor.height > monitor.width {
+            "portrait"
+        } else {
+            "landscape"
+        };
+
+        // 1. Primary (KWin Wayland & X11): pointer-independent background capture via
+        //    org.kde.KWin.ScreenShot2.CaptureScreen.
+        let screenshot2_err =
+            match kwin_capture_screenshot2(KwinScreenShot2Target::Screen(&monitor.name)).await {
+                Ok((b64, width, height)) => {
+                    let message = format!(
+                        "Captured monitor \"{}\" ({width}x{height}, {orient}) in background (independent of pointer)",
+                        monitor.name
+                    );
+                    return WindowActionResult::ok_with_screenshot(
+                        event_id,
+                        message,
+                        b64,
+                        PNG_MIME,
+                        SCREENSHOT_FILENAME,
+                    );
+                }
+                Err(err) => {
+                    debug!(
+                        monitor = %monitor.name,
+                        error = %err,
+                        "KWin ScreenShot2 CaptureScreen unavailable; evaluating pointer-independent fallbacks"
+                    );
+                    err
+                }
+            };
+
+        // 2. Secondary (X11 only): pointer-independent root crop via ImageMagick `import`.
+        let fallback_err = if !crate::tray::is_wayland_session() {
+            let (mx, my, mw, mh) = (monitor.x, monitor.y, monitor.width, monitor.height);
+            match tauri::async_runtime::spawn_blocking(move || {
+                let shot = capture_x11_monitor_region(mx, my, mw, mh)?;
+                let b64 = encode_base64(&shot.png_bytes);
+                Ok::<(String, String, Option<u32>, Option<u32>), String>((
+                    b64,
+                    shot.mime,
+                    shot.width,
+                    shot.height,
+                ))
+            })
+            .await
+            {
+                Ok(Ok((b64, mime, width, height))) => {
+                    let w = width.unwrap_or(monitor.width);
+                    let h = height.unwrap_or(monitor.height);
+                    let message = format!(
+                        "Captured monitor \"{}\" ({w}x{h}, {orient}) in background (independent of pointer)",
+                        monitor.name
+                    );
+                    return WindowActionResult::ok_with_screenshot(
+                        event_id,
+                        message,
+                        b64,
+                        mime,
+                        SCREENSHOT_FILENAME,
+                    );
+                }
+                Ok(Err(err)) => err,
+                Err(err) => format!("X11 monitor region capture task failed: {err}"),
+            }
+        } else {
+            // 3. Secondary (non-KDE Wayland): pointer-independent `grim -o <output>`.
+            let output_name = monitor.name.clone();
+            match tauri::async_runtime::spawn_blocking(move || {
+                let shot = capture_grim_output(&output_name)?;
+                let b64 = encode_base64(&shot.png_bytes);
+                Ok::<(String, String, Option<u32>, Option<u32>), String>((
+                    b64,
+                    shot.mime,
+                    shot.width,
+                    shot.height,
+                ))
+            })
+            .await
+            {
+                Ok(Ok((b64, mime, width, height))) => {
+                    let w = width.unwrap_or(monitor.width);
+                    let h = height.unwrap_or(monitor.height);
+                    let message = format!(
+                        "Captured monitor \"{}\" ({w}x{h}, {orient}) in background (independent of pointer)",
+                        monitor.name
+                    );
+                    return WindowActionResult::ok_with_screenshot(
+                        event_id,
+                        message,
+                        b64,
+                        mime,
+                        SCREENSHOT_FILENAME,
+                    );
+                }
+                Ok(Err(err)) => err,
+                Err(err) => format!("grim output capture task failed: {err}"),
+            }
+        };
+
+        // Never silently fall back to pointer-dependent `spectacle -m` — return an honest error.
+        let message = if is_screenshot2_unauthorized_error(&screenshot2_err) {
+            format!(
+                "Failed to capture monitor \"{}\" independently of pointer: KWin ScreenShot2 unauthorized — install the voxloop .deb package so {} authorizes {} (fallback failed: {fallback_err})",
+                monitor.name, KWIN_SCREENSHOT2_DESKTOP_FILE, KWIN_SCREENSHOT2_IFACE
+            )
+        } else {
+            format!(
+                "Failed to capture monitor \"{}\" independently of pointer: {screenshot2_err} (fallback failed: {fallback_err})",
+                monitor.name
+            )
+        };
+        WindowActionResult::err(event_id, message)
     }
 
     enum ResolvedScreenshotTarget {
@@ -205,7 +375,7 @@ mod linux {
                 let label = display_label(&target);
 
                 // 1. Primary (KWin Wayland & X11): background capture via ScreenShot2.CaptureWindow
-                match kwin_capture_window_screenshot2(&target.id).await {
+                match kwin_capture_screenshot2(KwinScreenShot2Target::Window(&target.id)).await {
                     Ok((b64, width, height)) => {
                         let message = format!(
                             "Captured screenshot of \"{label}\" ({}) in background (no focus change, {width}x{height})",
@@ -376,14 +546,25 @@ mod linux {
         }
     }
 
-    async fn kwin_capture_window_screenshot2_once(
+    #[derive(Clone, Copy)]
+    enum KwinScreenShot2Target<'a> {
+        Window(&'a str),
+        Screen(&'a str),
+    }
+
+    async fn kwin_capture_screenshot2_once(
         conn: &zbus::Connection,
-        window_id: &str,
+        target: KwinScreenShot2Target<'_>,
     ) -> Result<(String, u32, u32), String> {
+        let (method, target_arg, include_decoration) = match target {
+            KwinScreenShot2Target::Window(window_id) => ("CaptureWindow", window_id, true),
+            KwinScreenShot2Target::Screen(screen_name) => ("CaptureScreen", screen_name, false),
+        };
+
         let (mut reader, writer) = std::io::pipe()
             .map_err(|e| format!("failed to create OS pipe for ScreenShot2: {e}"))?;
 
-        // CRITICAL: spawn blocking pipe reader BEFORE invoking D-Bus CaptureWindow so KWin
+        // CRITICAL: spawn blocking pipe reader BEFORE invoking D-Bus ScreenShot2 so KWin
         // can never deadlock against the 64 KiB OS pipe buffer while writing pixel data.
         let reader_task = tauri::async_runtime::spawn_blocking(move || {
             let mut raw = Vec::with_capacity(4 * 1024 * 1024);
@@ -394,7 +575,9 @@ mod linux {
         });
 
         let mut options: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
-        options.insert("include-decoration", zbus::Variant::from(true));
+        if include_decoration {
+            options.insert("include-decoration", zbus::Variant::from(true));
+        }
         options.insert("include-cursor", zbus::Variant::from(false));
         options.insert("native-resolution", zbus::Variant::from(true));
 
@@ -404,8 +587,8 @@ mod linux {
                 Some(KWIN_DBUS_DEST),
                 KWIN_SCREENSHOT2_PATH,
                 Some(KWIN_SCREENSHOT2_IFACE),
-                "CaptureWindow",
-                &(window_id, options, zbus::Fd::from(writer.as_fd())),
+                method,
+                &(target_arg, options, zbus::Fd::from(writer.as_fd())),
             ),
         )
         .await;
@@ -418,11 +601,11 @@ mod linux {
             Ok(Ok(reply)) => reply,
             Ok(Err(err)) => {
                 let _ = reader_task.await;
-                return Err(format!("KWin ScreenShot2 CaptureWindow failed: {err}"));
+                return Err(format!("KWin ScreenShot2 {method} failed: {err}"));
             }
             Err(_) => {
                 let _ = tokio::time::timeout(Duration::from_millis(500), reader_task).await;
-                return Err("Timed out waiting for KWin ScreenShot2 CaptureWindow".to_string());
+                return Err(format!("Timed out waiting for KWin ScreenShot2 {method}"));
             }
         };
 
@@ -465,14 +648,14 @@ mod linux {
         .map_err(|e| format!("ScreenShot2 PNG encoding task failed: {e}"))?
     }
 
-    async fn kwin_capture_window_screenshot2(
-        window_id: &str,
+    async fn kwin_capture_screenshot2(
+        target: KwinScreenShot2Target<'_>,
     ) -> Result<(String, u32, u32), String> {
         let conn = zbus::Connection::session()
             .await
             .map_err(|e| format!("D-Bus session connection failed: {e}"))?;
 
-        match kwin_capture_window_screenshot2_once(&conn, window_id).await {
+        match kwin_capture_screenshot2_once(&conn, target).await {
             Ok(result) => Ok(result),
             Err(first_err) => {
                 if is_screenshot2_unauthorized_error(&first_err)
@@ -492,7 +675,7 @@ mod linux {
                             .status();
                     })
                     .await;
-                    return kwin_capture_window_screenshot2_once(&conn, window_id).await;
+                    return kwin_capture_screenshot2_once(&conn, target).await;
                 }
                 Err(first_err)
             }
@@ -758,6 +941,8 @@ mod linux {
         if payload.ok {
             if let Some(windows) = payload.windows {
                 WindowActionResult::ok_with_windows(event_id, payload.message, windows)
+            } else if let Some(monitors) = payload.monitors {
+                WindowActionResult::ok_monitors(event_id, payload.message, monitors)
             } else {
                 WindowActionResult::ok(event_id, payload.message)
             }
@@ -950,6 +1135,72 @@ mod linux {
         Ok(payload.windows.unwrap_or_default())
     }
 
+    async fn kwin_list_monitors() -> Result<Vec<DesktopMonitorInfo>, KwinError> {
+        let payload = run_kwin_script(&KwinScriptOperation::ListMonitors).await?;
+        if !payload.ok {
+            return Err(KwinError::ActionFailed(payload.message));
+        }
+        let mut monitors = payload.monitors.unwrap_or_default();
+        sort_monitors(&mut monitors);
+        Ok(monitors)
+    }
+
+    fn x11_list_monitors() -> Result<Vec<DesktopMonitorInfo>, String> {
+        let output = Command::new("xrandr")
+            .arg("--query")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("failed to run xrandr --query: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "xrandr --query failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut monitors = parse_xrandr_monitors(&stdout);
+        sort_monitors(&mut monitors);
+        Ok(monitors)
+    }
+
+    async fn list_monitors() -> Result<Vec<DesktopMonitorInfo>, String> {
+        match kwin_list_monitors().await {
+            Ok(monitors) if !monitors.is_empty() => Ok(monitors),
+            Ok(_) => {
+                if let Ok(Ok(xrandr_mons)) =
+                    tauri::async_runtime::spawn_blocking(x11_list_monitors).await
+                    && !xrandr_mons.is_empty()
+                {
+                    return Ok(xrandr_mons);
+                }
+                Ok(Vec::new())
+            }
+            Err(KwinError::ActionFailed(msg)) => {
+                debug!(
+                    error = %msg,
+                    "KWin list_monitors failed; falling back to xrandr --query"
+                );
+                match tauri::async_runtime::spawn_blocking(x11_list_monitors).await {
+                    Ok(Ok(mons)) if !mons.is_empty() => Ok(mons),
+                    _ => Err(msg),
+                }
+            }
+            Err(KwinError::Unavailable(kwin_err)) => {
+                debug!(
+                    error = %kwin_err,
+                    "KWin scripting D-Bus unavailable; falling back to xrandr --query"
+                );
+                match tauri::async_runtime::spawn_blocking(x11_list_monitors).await {
+                    Ok(Ok(mons)) => Ok(mons),
+                    Ok(Err(x11_err)) => {
+                        Err(format!("{x11_err} (KWin D-Bus unavailable: {kwin_err})"))
+                    }
+                    Err(err) => Err(format!("monitor list task failed: {err}")),
+                }
+            }
+        }
+    }
+
     async fn execute_kwin(action: &WindowAction) -> Result<KwinCallbackPayload, KwinError> {
         match action {
             WindowAction::List => run_kwin_script(&KwinScriptOperation::List).await,
@@ -990,8 +1241,10 @@ mod linux {
                     select_close_target(&windows, query).map_err(KwinError::ActionFailed)?;
                 run_kwin_script(&KwinScriptOperation::CloseById(target.id.clone())).await
             }
-            WindowAction::Launch { .. } | WindowAction::Screenshot { .. } => {
-                unreachable!("Launch and Screenshot are handled before KWin")
+            WindowAction::ListMonitors
+            | WindowAction::Launch { .. }
+            | WindowAction::Screenshot { .. } => {
+                unreachable!("ListMonitors, Launch, and Screenshot are handled before KWin")
             }
         }
     }
@@ -1054,6 +1307,7 @@ mod linux {
                     ok: true,
                     message: format!("Listed {count} window(s)"),
                     windows: Some(windows),
+                    monitors: None,
                     focus_state: None,
                 })
             }
@@ -1089,6 +1343,7 @@ mod linux {
                         ok: true,
                         message: "Showing desktop (wmctrl)".to_string(),
                         windows: None,
+                        monitors: None,
                         focus_state: None,
                     });
                 }
@@ -1100,6 +1355,7 @@ mod linux {
                         "All windows are already minimized".to_string()
                     },
                     windows: None,
+                    monitors: None,
                     focus_state: None,
                 })
             }
@@ -1135,6 +1391,7 @@ mod linux {
                         "Restored desktop".to_string()
                     },
                     windows: None,
+                    monitors: None,
                     focus_state: None,
                 })
             }
@@ -1154,6 +1411,7 @@ mod linux {
                     ok: true,
                     message: format!("Focused {}", display_label(target)),
                     windows: None,
+                    monitors: None,
                     focus_state: None,
                 })
             }
@@ -1187,6 +1445,7 @@ mod linux {
                         "Matching window(s) already minimized".to_string()
                     },
                     windows: None,
+                    monitors: None,
                     focus_state: None,
                 })
             }
@@ -1218,6 +1477,7 @@ mod linux {
                     ok: true,
                     message: format!("{verb} {label}"),
                     windows: None,
+                    monitors: None,
                     focus_state: None,
                 })
             }
@@ -1237,11 +1497,14 @@ mod linux {
                     ok: true,
                     message: format!("Closed {label}"),
                     windows: None,
+                    monitors: None,
                     focus_state: None,
                 })
             }
-            WindowAction::Launch { .. } | WindowAction::Screenshot { .. } => {
-                unreachable!("Launch and Screenshot are handled before X11")
+            WindowAction::ListMonitors
+            | WindowAction::Launch { .. }
+            | WindowAction::Screenshot { .. } => {
+                unreachable!("ListMonitors, Launch, and Screenshot are handled before X11")
             }
         }
     }
@@ -1341,6 +1604,13 @@ mod tests {
         assert!(shot_res.screenshot_mime.is_none());
         assert!(shot_res.screenshot_filename.is_none());
         assert!(shot_res.attachment_id.is_none());
+
+        let mon_res =
+            execute_window_action(sample_event(WindowActionKind::ListMonitors, None), false).await;
+        assert!(!mon_res.ok);
+        assert_eq!(mon_res.id, "wact-test-1");
+        assert!(mon_res.message.contains("disabled"));
+        assert!(mon_res.monitors.is_none());
     }
 
     #[tokio::test]

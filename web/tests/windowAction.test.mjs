@@ -488,4 +488,92 @@ describe('Desktop remote window_action SSE bridge & settings toggle', () => {
 
     store.destroy();
   });
+
+  it('forwards monitors from Tauri execute_window_action for list_monitors to /desktop/window/result', async () => {
+    const invokeCalls = [];
+    const postedResults = [];
+    const monitors = [
+      {
+        name: 'DP-1',
+        model: 'Dell U2723QE',
+        x: 0,
+        y: 0,
+        width: 3840,
+        height: 2160,
+        scale: 1.5,
+        portrait: false,
+        active: true,
+      },
+      {
+        name: 'HDMI-A-1',
+        x: 3840,
+        y: 0,
+        width: 1440,
+        height: 2560,
+        portrait: true,
+        active: false,
+      },
+    ];
+
+    globalThis.__TAURI_INTERNALS__ = {
+      invoke: async (cmd, args) => {
+        invokeCalls.push({ cmd, args });
+        if (cmd === 'execute_window_action') {
+          return {
+            id: args.event.id,
+            ok: true,
+            message: 'Listed 2 monitors',
+            monitors,
+          };
+        }
+        return null;
+      },
+    };
+
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/api/v1/voice/desktop/window/result')) {
+        postedResults.push({
+          url: urlStr,
+          method: init.method,
+          body: JSON.parse(String(init.body)),
+        });
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({});
+    };
+
+    memoryStorage.set('voxloop.device_id', 'linux-desktop-mon');
+    const store = new VoxLoopStore();
+    store.settings = { ...store.settings, serverUrl: 'http://127.0.0.1:8787' };
+    store.connectStream();
+
+    const es = FakeEventSource.instances[0];
+    es.emit('window_action', {
+      type: 'window_action',
+      id: 'wact-mon-1',
+      action: 'list_monitors',
+      target_device: 'linux-desktop-mon',
+      query: null,
+      from_peer: 'claude-main',
+      created_at: '2026-12-23T22:50:00Z',
+    });
+    await waitFor(() => postedResults.length === 1);
+
+    assert.equal(invokeCalls.length, 1);
+    assert.equal(invokeCalls[0].cmd, 'execute_window_action');
+    assert.equal(invokeCalls[0].args.event.action, 'list_monitors');
+
+    assert.equal(postedResults.length, 1);
+    assert.equal(postedResults[0].method, 'POST');
+    assert.equal(postedResults[0].url, 'http://127.0.0.1:8787/api/v1/voice/desktop/window/result');
+    assert.deepEqual(postedResults[0].body, {
+      id: 'wact-mon-1',
+      ok: true,
+      message: 'Listed 2 monitors',
+      monitors,
+    });
+
+    store.destroy();
+  });
 });

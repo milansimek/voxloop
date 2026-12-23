@@ -20,8 +20,8 @@ use tokio::net::TcpListener;
 use tower::ServiceExt;
 use voxloop_core::{
     API_PREFIX, ActiveSpeakerRequest, BrowserActionRequest, BrowserActionResponse,
-    ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse, DesktopWindowInfo,
-    DeviceInfo,
+    ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse, DesktopMonitorInfo,
+    DesktopWindowInfo, DeviceInfo,
     DictionaryEntry, DictionaryResponse, DispatchConfigResponse, DispatchMatchRequest,
     DispatchMatchResponse, DispatchSendRequest, DispatchSendResponse, DispatchWaitResponse,
     DndRequest, FRIENDLY_AGENT_NAMES, HarnessKind, MarkAllReadResponse, MessageLink, MessageMode,
@@ -10626,6 +10626,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "Listed 2 window(s)".to_string(),
             windows: Some(sample_windows.clone()),
+            monitors: None,
             attachment_id: None,
         })
         .send()
@@ -10649,6 +10650,89 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
         state.pending_window_actions.lock().unwrap().is_empty(),
         "pending_window_actions should be empty after completion"
     );
+
+    // 4a. list_monitors round-trip: propagates monitors list from WindowActionResult to WindowActionResponse
+    let mon_client = client.clone();
+    let mon_url = format!("{base}/desktop/window");
+    let mon_handle = tokio::spawn(async move {
+        mon_client
+            .post(&mon_url)
+            .header(header::AUTHORIZATION, auth)
+            .json(&WindowActionRequest {
+                action: "list_monitors".to_string(),
+                device: None,
+                query: Some("ignored".to_string()),
+                from_peer: Some("agy-window-test".to_string()),
+                wait_ms: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json::<WindowActionResponse>()
+            .await
+            .unwrap()
+    });
+
+    let (ev_name, ev) = desk_sse.next_named_event().await;
+    assert_eq!(ev_name.as_deref(), Some("window_action"));
+    let mon_id = match ev {
+        StreamEvent::WindowAction(wa) => {
+            assert_eq!(wa.action, "list_monitors");
+            assert_eq!(wa.query, None);
+            assert_eq!(wa.target_device, "linux-desk-1");
+            wa.id
+        }
+        other => panic!("expected WindowAction event, got: {other:?}"),
+    };
+
+    let sample_monitors = vec![
+        DesktopMonitorInfo {
+            name: "DP-1".to_string(),
+            model: "Dell U2723QE".to_string(),
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            scale: 1.5,
+            portrait: false,
+            active: true,
+        },
+        DesktopMonitorInfo {
+            name: "DP-2".to_string(),
+            model: "LG 27UP850".to_string(),
+            x: 3840,
+            y: 0,
+            width: 2160,
+            height: 3840,
+            scale: 1.25,
+            portrait: true,
+            active: false,
+        },
+    ];
+
+    let mon_res_post = client
+        .post(format!("{base}/desktop/window/result"))
+        .header(header::ORIGIN, "tauri://localhost")
+        .json(&WindowActionResult {
+            id: mon_id.clone(),
+            ok: true,
+            message: "Listed 2 monitor(s)".to_string(),
+            windows: None,
+            monitors: Some(sample_monitors.clone()),
+            attachment_id: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mon_res_post.status(), StatusCode::OK);
+
+    let mon_resp = mon_handle.await.unwrap();
+    assert!(mon_resp.ok);
+    assert_eq!(mon_resp.id, mon_id);
+    assert_eq!(mon_resp.action, "list_monitors");
+    assert_eq!(mon_resp.monitors, Some(sample_monitors));
+    assert_eq!(mon_resp.windows, None);
+    assert!(state.pending_window_actions.lock().unwrap().is_empty());
 
     // 4b. Screenshot round-trip: optional query passes through trimmed, wait_ms defaults to 10s,
     //     and attachment_id propagates from WindowActionResult to WindowActionResponse
@@ -10693,6 +10777,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "Captured active window screenshot".to_string(),
             windows: None,
+            monitors: None,
             attachment_id: Some("att-01SHOT999".to_string()),
         })
         .send()
@@ -10754,6 +10839,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: false,
             message: "No open window matching 'nonexistent'".to_string(),
             windows: None,
+            monitors: None,
             attachment_id: None,
         })
         .send()
@@ -10866,6 +10952,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "ok".to_string(),
             windows: None,
+            monitors: None,
             attachment_id: None,
         })
         .send()
@@ -10881,6 +10968,7 @@ async fn window_action_sse_round_trip_timeout_offline_and_validation() {
             ok: true,
             message: "ok".to_string(),
             windows: None,
+            monitors: None,
             attachment_id: None,
         })
         .send()

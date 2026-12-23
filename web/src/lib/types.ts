@@ -306,6 +306,7 @@ export type WindowActionKind =
   | 'maximize'
   | 'close'
   | 'list'
+  | 'list_monitors'
   | 'launch'
   | 'screenshot';
 
@@ -328,11 +329,24 @@ export interface DesktopWindowInfo {
   maximized: boolean;
 }
 
+export interface DesktopMonitorInfo {
+  name: string;
+  model?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale?: number;
+  portrait?: boolean;
+  active?: boolean;
+}
+
 export interface WindowActionResult {
   id: string;
   ok: boolean;
   message: string;
   windows?: DesktopWindowInfo[];
+  monitors?: DesktopMonitorInfo[];
   attachment_id?: string | null;
   screenshot_base64?: string | null;
   screenshot_mime?: string | null;

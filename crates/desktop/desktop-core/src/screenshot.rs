@@ -91,6 +91,28 @@ pub fn capture_x11_window_by_id(window_id: &str) -> Result<CapturedScreenshot, S
     platform::capture_x11_window_by_id(window_id)
 }
 
+/// Capture an explicit X11 monitor rectangle `(x, y, width, height)` using ImageMagick
+/// `import -window root -crop WxH+X+Y +repage`, independent of mouse pointer position and
+/// without changing window focus.
+///
+/// Always fails on Wayland and non-Linux platforms.
+pub fn capture_x11_monitor_region(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<CapturedScreenshot, String> {
+    platform::capture_x11_monitor_region(x, y, width, height)
+}
+
+/// Capture an explicit Wayland output by connector name (`grim -o <output_name>`), independent
+/// of mouse pointer position (for wlroots compositors when KWin ScreenShot2 is unavailable).
+///
+/// Always fails outside Linux Wayland sessions.
+pub fn capture_grim_output(output_name: &str) -> Result<CapturedScreenshot, String> {
+    platform::capture_grim_output(output_name)
+}
+
 #[inline]
 fn unpremultiply_u8(c: u8, a: u8) -> u8 {
     if a == 0 {
@@ -1802,6 +1824,84 @@ else:
             }
         }
     }
+
+    pub fn capture_x11_monitor_region(
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Result<CapturedScreenshot, String> {
+        if is_wayland_session() {
+            return Err("X11 monitor region capture is unavailable on Wayland".to_string());
+        }
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "invalid X11 monitor capture geometry ({width}x{height})"
+            ));
+        }
+        let crop_geom = format!("{width}x{height}{x:+}{y:+}");
+        let tmp = TempPngFile::new();
+        let path_str = tmp
+            .path()
+            .to_str()
+            .ok_or_else(|| "temporary screenshot path is not valid UTF-8".to_string())?;
+        match run_command(
+            "import",
+            &["-window", "root", "-crop", &crop_geom, "+repage", path_str],
+        ) {
+            ToolRun::NotFound => Err("ImageMagick 'import' is not installed".to_string()),
+            ToolRun::Failed(err) => Err(err),
+            ToolRun::Ran(out) => {
+                match finalize_temp_capture(
+                    "import",
+                    &tmp,
+                    &out,
+                    ScreenshotMode::CurrentMonitor,
+                    false,
+                ) {
+                    ToolAttempt::Captured(shot) => Ok(shot),
+                    ToolAttempt::Failed(err) => Err(err),
+                    ToolAttempt::Unavailable => {
+                        Err("ImageMagick 'import' is unavailable".to_string())
+                    }
+                    ToolAttempt::Cancelled => Err("Screenshot cancelled".to_string()),
+                }
+            }
+        }
+    }
+
+    pub fn capture_grim_output(output_name: &str) -> Result<CapturedScreenshot, String> {
+        if !is_wayland_session() {
+            return Err("grim output capture requires a Wayland session".to_string());
+        }
+        let trimmed = output_name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(format!("invalid Wayland output name '{trimmed}'"));
+        }
+        let tmp = TempPngFile::new();
+        let path_str = tmp
+            .path()
+            .to_str()
+            .ok_or_else(|| "temporary screenshot path is not valid UTF-8".to_string())?;
+        match run_command("grim", &["-o", trimmed, path_str]) {
+            ToolRun::NotFound => Err("'grim' is not installed".to_string()),
+            ToolRun::Failed(err) => Err(err),
+            ToolRun::Ran(out) => {
+                match finalize_temp_capture(
+                    "grim",
+                    &tmp,
+                    &out,
+                    ScreenshotMode::CurrentMonitor,
+                    false,
+                ) {
+                    ToolAttempt::Captured(shot) => Ok(shot),
+                    ToolAttempt::Failed(err) => Err(err),
+                    ToolAttempt::Unavailable => Err("'grim' is unavailable".to_string()),
+                    ToolAttempt::Cancelled => Err("Screenshot cancelled".to_string()),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2385,6 +2485,19 @@ mod platform {
     pub fn capture_x11_window_by_id(_window_id: &str) -> Result<CapturedScreenshot, String> {
         Err("X11 window-ID capture is only supported on Linux X11".to_string())
     }
+
+    pub fn capture_x11_monitor_region(
+        _x: i32,
+        _y: i32,
+        _width: u32,
+        _height: u32,
+    ) -> Result<CapturedScreenshot, String> {
+        Err("X11 monitor region capture is only supported on Linux X11".to_string())
+    }
+
+    pub fn capture_grim_output(_output_name: &str) -> Result<CapturedScreenshot, String> {
+        Err("grim output capture is only supported on Linux Wayland".to_string())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2559,6 +2672,19 @@ mod platform {
     pub fn capture_x11_window_by_id(_window_id: &str) -> Result<CapturedScreenshot, String> {
         Err("X11 window-ID capture is only supported on Linux X11".to_string())
     }
+
+    pub fn capture_x11_monitor_region(
+        _x: i32,
+        _y: i32,
+        _width: u32,
+        _height: u32,
+    ) -> Result<CapturedScreenshot, String> {
+        Err("X11 monitor region capture is only supported on Linux X11".to_string())
+    }
+
+    pub fn capture_grim_output(_output_name: &str) -> Result<CapturedScreenshot, String> {
+        Err("grim output capture is only supported on Linux Wayland".to_string())
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -2571,6 +2697,19 @@ mod platform {
 
     pub fn capture_x11_window_by_id(_window_id: &str) -> Result<CapturedScreenshot, String> {
         Err("X11 window-ID capture is only supported on Linux X11".to_string())
+    }
+
+    pub fn capture_x11_monitor_region(
+        _x: i32,
+        _y: i32,
+        _width: u32,
+        _height: u32,
+    ) -> Result<CapturedScreenshot, String> {
+        Err("X11 monitor region capture is only supported on Linux X11".to_string())
+    }
+
+    pub fn capture_grim_output(_output_name: &str) -> Result<CapturedScreenshot, String> {
+        Err("grim output capture is only supported on Linux Wayland".to_string())
     }
 }
 

@@ -38,22 +38,24 @@ pub use monitor::{
 };
 pub use screenshot::{
     CapturedScreenshot, LinuxScreenshotTool, PNG_MIME, PNG_SIGNATURE, ScreenshotMode, bgra_to_rgba,
-    capture_screenshot, capture_x11_window_by_id, crop_rgba, decode_qimage_raw_to_rgba,
-    dib_to_rgba, encode_base64, encode_rgba_to_png, is_all_black_rgba, is_png,
-    linux_capture_tool_order, parse_png_dimensions, trim_png_after_iend,
+    capture_grim_output, capture_screenshot, capture_x11_monitor_region, capture_x11_window_by_id,
+    crop_rgba, decode_qimage_raw_to_rgba, dib_to_rgba, encode_base64, encode_rgba_to_png,
+    is_all_black_rgba, is_png, linux_capture_tool_order, parse_png_dimensions,
+    trim_png_after_iend,
 };
 pub use window_control::{
-    ALLOWLISTED_LAUNCH_COMMANDS, DesktopEntryMeta, DesktopWindowInfo, KWIN_CALLBACK_INTERFACE,
-    KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH, KwinCallbackPayload, KwinCallbackTarget,
-    KwinFocusState, KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS, MAX_WINDOW_QUERY_CHARS,
-    WINDOW_ACTION_RESULT_PATH, WINDOW_ACTION_SSE_EVENT, WindowAction, WindowActionEvent,
-    WindowActionKind, WindowActionResult, WindowScreenshotTarget, X11WindowState,
-    build_kwin_script, classify_screenshot_target, escape_js_string, is_voxloop_window,
-    match_allowlisted_command, match_desktop_entry, match_windows, normalize_x11_window_id,
-    parse_desktop_entry, parse_kwin_callback_payload, parse_window_action_event,
-    parse_wmctrl_lx_output, parse_xprop_active_window, parse_xprop_wm_state,
-    query_explicitly_targets_voxloop, resolve_launch_plan, sanitize_launch_query,
-    scan_xdg_desktop_entries, select_best_window, select_close_target,
+    ALLOWLISTED_LAUNCH_COMMANDS, DesktopEntryMeta, DesktopMonitorInfo, DesktopWindowInfo,
+    KWIN_CALLBACK_INTERFACE, KWIN_CALLBACK_METHOD, KWIN_CALLBACK_PATH, KwinCallbackPayload,
+    KwinCallbackTarget, KwinFocusState, KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS,
+    MAX_WINDOW_QUERY_CHARS, WINDOW_ACTION_RESULT_PATH, WINDOW_ACTION_SSE_EVENT, WindowAction,
+    WindowActionEvent, WindowActionKind, WindowActionResult, WindowScreenshotTarget,
+    X11WindowState, build_kwin_script, classify_screenshot_target, escape_js_string,
+    is_voxloop_window, match_allowlisted_command, match_desktop_entry, match_windows,
+    normalize_x11_window_id, parse_desktop_entry, parse_kwin_callback_payload,
+    parse_window_action_event, parse_wmctrl_lx_output, parse_xprop_active_window,
+    parse_xprop_wm_state, parse_xrandr_monitors, query_explicitly_targets_voxloop,
+    resolve_launch_plan, sanitize_launch_query, scan_xdg_desktop_entries, select_best_monitor,
+    select_best_window, select_close_target, sort_monitors,
 };
 
 /// Event name emitted to the frontend when Push-to-Talk starts.

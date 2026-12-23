@@ -138,6 +138,7 @@ pub const SUPPORTED_WINDOW_ACTIONS: &[&str] = &[
     "maximize",
     "close",
     "list",
+    "list_monitors",
     "launch",
     "screenshot",
 ];
@@ -932,6 +933,27 @@ pub fn validate_browser_action_request(
     })
 }
 
+fn default_monitor_scale() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopMonitorInfo {
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_monitor_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub portrait: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopWindowInfo {
     pub id: String,
@@ -967,7 +989,7 @@ pub struct WindowActionEvent {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowActionResult {
     pub id: String,
     pub ok: bool,
@@ -975,10 +997,12 @@ pub struct WindowActionResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<Vec<DesktopMonitorInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowActionResponse {
     pub ok: bool,
     pub id: String,
@@ -989,6 +1013,8 @@ pub struct WindowActionResponse {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<Vec<DesktopMonitorInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
 }
@@ -2950,18 +2976,54 @@ mod tests {
             ok: true,
             message: "Listed 1 window(s)".to_string(),
             windows: Some(vec![win.clone()]),
+            monitors: None,
             attachment_id: None,
         };
         let res_json = serde_json::to_string(&res).unwrap();
         assert!(!res_json.contains("attachment_id"));
+        assert!(!res_json.contains("monitors"));
         let decoded_res: WindowActionResult = serde_json::from_str(&res_json).unwrap();
         assert_eq!(decoded_res, res);
+
+        // Monitor list round-trip and DesktopMonitorInfo serde defaults
+        let mon_default: DesktopMonitorInfo = serde_json::from_str(
+            r#"{"name":"DP-1","x":0,"y":0,"width":3840,"height":2160}"#,
+        )
+        .unwrap();
+        assert_eq!(mon_default.model, "");
+        assert_eq!(mon_default.scale, 1.0);
+        assert!(!mon_default.portrait);
+        assert!(!mon_default.active);
+
+        let mon = DesktopMonitorInfo {
+            name: "DP-2".to_string(),
+            model: "LG UltraFine 27\"".to_string(),
+            x: 3840,
+            y: 0,
+            width: 2160,
+            height: 3840,
+            scale: 1.5,
+            portrait: true,
+            active: true,
+        };
+        let mon_res = WindowActionResult {
+            id: "wact-01MON".to_string(),
+            ok: true,
+            message: "Listed 2 monitor(s)".to_string(),
+            windows: None,
+            monitors: Some(vec![mon_default.clone(), mon.clone()]),
+            attachment_id: None,
+        };
+        let mon_res_json = serde_json::to_string(&mon_res).unwrap();
+        let decoded_mon_res: WindowActionResult = serde_json::from_str(&mon_res_json).unwrap();
+        assert_eq!(decoded_mon_res, mon_res);
 
         let shot_res = WindowActionResult {
             id: "wact-01SHOT".to_string(),
             ok: true,
             message: "Captured monitor screenshot".to_string(),
             windows: None,
+            monitors: None,
             attachment_id: Some("att-01SHOT123".to_string()),
         };
         let shot_res_json = serde_json::to_string(&shot_res).unwrap();
@@ -2977,6 +3039,7 @@ mod tests {
             timed_out: false,
             message: "Listed 1 window(s)".to_string(),
             windows: Some(vec![win]),
+            monitors: Some(vec![mon_default, mon]),
             attachment_id: Some("att-01SHOT123".to_string()),
         };
         let resp_json = serde_json::to_string(&resp).unwrap();
@@ -2985,6 +3048,7 @@ mod tests {
 
         // Screenshot action: optional trimmed query & 10s default wait_ms
         assert!(!window_action_requires_query("screenshot"));
+        assert!(!window_action_requires_query("list_monitors"));
         let shot_default = validate_window_action_request(&WindowActionRequest {
             action: "SCREENSHOT".to_string(),
             device: None,
@@ -3007,7 +3071,15 @@ mod tests {
         .unwrap();
         assert_eq!(shot_blank.query, None);
 
-        for raw_q in ["  active ", "monitor", "full", "  Mozilla Firefox  "] {
+        for raw_q in [
+            "  active ",
+            "monitor",
+            "monitor:DP-2",
+            "  monitor:portrait  ",
+            "monitor:2160x3840",
+            "full",
+            "  Mozilla Firefox  ",
+        ] {
             let shot_q = validate_window_action_request(&WindowActionRequest {
                 action: "screenshot".to_string(),
                 device: None,
@@ -3032,8 +3104,21 @@ mod tests {
             .is_err()
         );
 
+        // list_monitors default wait_ms is 5000ms and ignores any query
+        let list_mon = validate_window_action_request(&WindowActionRequest {
+            action: "LIST_MONITORS".to_string(),
+            device: None,
+            query: Some("ignored".to_string()),
+            from_peer: None,
+            wait_ms: None,
+        })
+        .unwrap();
+        assert_eq!(list_mon.action, "list_monitors");
+        assert_eq!(list_mon.query, None);
+        assert_eq!(list_mon.wait_ms, DEFAULT_WINDOW_ACTION_WAIT_MS);
+
         // Actions that ignore query
-        for action in ["minimize_all", "restore_all", "list"] {
+        for action in ["minimize_all", "restore_all", "list", "list_monitors"] {
             let validated = validate_window_action_request(&WindowActionRequest {
                 action: action.to_uppercase(),
                 device: None,

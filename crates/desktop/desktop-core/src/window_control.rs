@@ -84,6 +84,8 @@ pub enum WindowActionKind {
     Maximize,
     Close,
     List,
+    #[serde(rename = "list_monitors")]
+    ListMonitors,
     Launch,
     Screenshot,
 }
@@ -98,6 +100,7 @@ impl WindowActionKind {
             Self::Maximize => "maximize",
             Self::Close => "close",
             Self::List => "list",
+            Self::ListMonitors => "list_monitors",
             Self::Launch => "launch",
             Self::Screenshot => "screenshot",
         }
@@ -129,10 +132,11 @@ impl FromStr for WindowActionKind {
             "maximize" => Ok(Self::Maximize),
             "close" => Ok(Self::Close),
             "list" => Ok(Self::List),
+            "list_monitors" => Ok(Self::ListMonitors),
             "launch" => Ok(Self::Launch),
             "screenshot" => Ok(Self::Screenshot),
             other => Err(format!(
-                "unsupported window action '{other}' (expected minimize_all, restore_all, focus, minimize, maximize, close, list, launch, or screenshot)"
+                "unsupported window action '{other}' (expected minimize_all, restore_all, focus, minimize, maximize, close, list, list_monitors, launch, or screenshot)"
             )),
         }
     }
@@ -143,6 +147,9 @@ impl FromStr for WindowActionKind {
 pub enum WindowScreenshotTarget {
     /// Capture the current monitor (`None`, empty, `"monitor"`, or `"screen"`).
     CurrentMonitor,
+    /// Capture an explicitly addressed monitor (`"monitor:<SELECTOR>"` or `"screen:<SELECTOR>"`),
+    /// independent of mouse pointer position.
+    Monitor { selector: String },
     /// Capture all monitors / full desktop (`"full"`, `"all"`, or `"desktop"`).
     FullDesktop,
     /// Capture the currently active window (`"active"` or `"current"`).
@@ -151,10 +158,30 @@ pub enum WindowScreenshotTarget {
     Window { query: String },
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 /// Classify an optional `"screenshot"` action query into a `WindowScreenshotTarget`.
 pub fn classify_screenshot_target(query: Option<&str>) -> WindowScreenshotTarget {
     let trimmed = query.map(str::trim).unwrap_or("");
     if trimmed.is_empty() {
+        return WindowScreenshotTarget::CurrentMonitor;
+    }
+    if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "monitor:")
+        .or_else(|| strip_ascii_prefix_ignore_case(trimmed, "screen:"))
+    {
+        let selector = rest.trim();
+        if !selector.is_empty() {
+            return WindowScreenshotTarget::Monitor {
+                selector: selector.to_string(),
+            };
+        }
         return WindowScreenshotTarget::CurrentMonitor;
     }
     match trimmed.to_ascii_lowercase().as_str() {
@@ -177,6 +204,7 @@ pub enum WindowAction {
     Maximize { query: String },
     Close { query: String },
     List,
+    ListMonitors,
     Launch { app: String },
     Screenshot { target: WindowScreenshotTarget },
 }
@@ -218,6 +246,7 @@ impl WindowActionEvent {
             WindowActionKind::MinimizeAll => Ok(WindowAction::MinimizeAll),
             WindowActionKind::RestoreAll => Ok(WindowAction::RestoreAll),
             WindowActionKind::List => Ok(WindowAction::List),
+            WindowActionKind::ListMonitors => Ok(WindowAction::ListMonitors),
             WindowActionKind::Focus => Ok(WindowAction::Focus {
                 query: require_query(self.action, query)?,
             }),
@@ -264,14 +293,243 @@ pub struct DesktopWindowInfo {
     pub maximized: bool,
 }
 
+fn default_monitor_scale() -> f64 {
+    1.0
+}
+
+/// Snapshot of a single connected desktop monitor returned by `list_monitors`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopMonitorInfo {
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_monitor_scale")]
+    pub scale: f64,
+    #[serde(default)]
+    pub portrait: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Sort connected monitors deterministically by `(x, y, name)`.
+pub fn sort_monitors(monitors: &mut [DesktopMonitorInfo]) {
+    monitors.sort_by(|a, b| {
+        a.x.cmp(&b.x)
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+}
+
+fn monitor_is_portrait(m: &DesktopMonitorInfo) -> bool {
+    m.portrait || m.height > m.width
+}
+
+fn format_monitor_brief(m: &DesktopMonitorInfo) -> String {
+    let orient = if monitor_is_portrait(m) {
+        "portrait"
+    } else {
+        "landscape"
+    };
+    format!("{} ({}x{}, {orient})", m.name, m.width, m.height)
+}
+
+fn format_monitor_list(monitors: &[&DesktopMonitorInfo]) -> String {
+    monitors
+        .iter()
+        .map(|m| format_monitor_brief(m))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_geometry_selector(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let sep = if trimmed.contains('×') {
+        '×'
+    } else if trimmed.contains('x') {
+        'x'
+    } else if trimmed.contains('X') {
+        'X'
+    } else {
+        return None;
+    };
+    let (w_str, h_str) = trimmed.split_once(sep)?;
+    let w: u32 = w_str.trim().parse().ok()?;
+    let h: u32 = h_str.trim().parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn monitor_matches_geometry(m: &DesktopMonitorInfo, target_w: u32, target_h: u32) -> bool {
+    if m.width == target_w && m.height == target_h {
+        return true;
+    }
+    let scale = if m.scale.is_finite() && m.scale > 0.0 {
+        m.scale
+    } else {
+        1.0
+    };
+    let phys_w = (f64::from(m.width) * scale).round() as u32;
+    let phys_h = (f64::from(m.height) * scale).round() as u32;
+    phys_w == target_w && phys_h == target_h
+}
+
+/// Resolve an explicit monitor selector (`DP-2`, `2160x3840`, `portrait`, `2`, model substring)
+/// against a slice of discovered monitors.
+///
+/// Matching tiers:
+/// - Tier 0: Exact case-insensitive output `name` match (`DP-2`, `HDMI-A-1`).
+/// - Tier 1: Exact geometry `WxH` (or `W×H`) matching logical or scaled physical pixels.
+/// - Tier 2: Orientation keyword (`portrait` / `vertical`, `landscape` / `horizontal`).
+/// - Tier 3: 1-based index into spatially sorted monitors (`1`, `2`, ...) OR unique
+///   case-insensitive substring match on `name` or `model`.
+pub fn select_best_monitor<'a>(
+    monitors: &'a [DesktopMonitorInfo],
+    selector: &str,
+) -> Result<&'a DesktopMonitorInfo, String> {
+    if monitors.is_empty() {
+        return Err("No connected monitors discovered".to_string());
+    }
+
+    let mut sorted: Vec<&'a DesktopMonitorInfo> = monitors.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.x.cmp(&b.x)
+            .then_with(|| a.y.cmp(&b.y))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "Monitor selector must not be empty. Available monitors: {}",
+            format_monitor_list(&sorted)
+        ));
+    }
+
+    // Tier 0: exact case-insensitive output name match.
+    if let Some(&m) = sorted
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(m);
+    }
+
+    // Tier 1: exact geometry match (logical or scaled physical WxH / W×H).
+    if let Some((w, h)) = parse_geometry_selector(trimmed) {
+        let geom_matches: Vec<&'a DesktopMonitorInfo> = sorted
+            .iter()
+            .copied()
+            .filter(|m| monitor_matches_geometry(m, w, h))
+            .collect();
+        match geom_matches.as_slice() {
+            [only] => return Ok(*only),
+            many if many.len() > 1 => {
+                let names = many
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "Multiple monitors share geometry '{trimmed}': {names}. Specify an output name (e.g. monitor:{}).",
+                    many[0].name
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let sel_lc = trimmed.to_ascii_lowercase();
+
+    // Tier 2: orientation keyword.
+    if matches!(
+        sel_lc.as_str(),
+        "portrait" | "vertical" | "landscape" | "horizontal"
+    ) {
+        let want_portrait = matches!(sel_lc.as_str(), "portrait" | "vertical");
+        let orient_matches: Vec<&'a DesktopMonitorInfo> = sorted
+            .iter()
+            .copied()
+            .filter(|m| {
+                if want_portrait {
+                    monitor_is_portrait(m)
+                } else {
+                    !m.portrait && m.width >= m.height
+                }
+            })
+            .collect();
+        return match orient_matches.as_slice() {
+            [only] => Ok(*only),
+            many if many.len() > 1 => Err(format!(
+                "Multiple {sel_lc} monitors found: {}. Specify an output name (e.g. monitor:{}).",
+                format_monitor_list(many),
+                many[0].name
+            )),
+            _ => Err(format!(
+                "No {sel_lc} monitor found. Available monitors: {}",
+                format_monitor_list(&sorted)
+            )),
+        };
+    }
+
+    // Tier 3a: 1-based index into sorted monitors.
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(index) = trimmed.parse::<usize>()
+            && index >= 1
+            && index <= sorted.len()
+        {
+            return Ok(sorted[index - 1]);
+        }
+        return Err(format!(
+            "Monitor index '{trimmed}' is out of range (expected 1..={}). Available monitors: {}",
+            sorted.len(),
+            format_monitor_list(&sorted)
+        ));
+    }
+
+    // Tier 3b: case-insensitive substring match on name or model.
+    let sub_matches: Vec<&'a DesktopMonitorInfo> = sorted
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.name.to_ascii_lowercase().contains(&sel_lc)
+                || m.model.to_ascii_lowercase().contains(&sel_lc)
+        })
+        .collect();
+    match sub_matches.as_slice() {
+        [only] => Ok(*only),
+        many if many.len() > 1 => {
+            let names = many
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "Monitor selector '{trimmed}' is ambiguous; matched: {names}. Specify an exact output name (e.g. monitor:{}).",
+                many[0].name
+            ))
+        }
+        _ => Err(format!(
+            "No monitor matching '{trimmed}'. Available monitors: {}",
+            format_monitor_list(&sorted)
+        )),
+    }
+}
+
 /// Result payload posted back to `POST /api/v1/voice/desktop/window/result`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowActionResult {
     pub id: String,
     pub ok: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<Vec<DesktopMonitorInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,6 +547,7 @@ impl WindowActionResult {
             ok: true,
             message: message.into(),
             windows: None,
+            monitors: None,
             attachment_id: None,
             screenshot_base64: None,
             screenshot_mime: None,
@@ -306,6 +565,25 @@ impl WindowActionResult {
             ok: true,
             message: message.into(),
             windows: Some(windows),
+            monitors: None,
+            attachment_id: None,
+            screenshot_base64: None,
+            screenshot_mime: None,
+            screenshot_filename: None,
+        }
+    }
+
+    pub fn ok_monitors(
+        id: impl Into<String>,
+        message: impl Into<String>,
+        monitors: Vec<DesktopMonitorInfo>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            ok: true,
+            message: message.into(),
+            windows: None,
+            monitors: Some(monitors),
             attachment_id: None,
             screenshot_base64: None,
             screenshot_mime: None,
@@ -325,6 +603,7 @@ impl WindowActionResult {
             ok: true,
             message: message.into(),
             windows: None,
+            monitors: None,
             attachment_id: None,
             screenshot_base64: Some(screenshot_base64.into()),
             screenshot_mime: Some(screenshot_mime.into()),
@@ -338,6 +617,7 @@ impl WindowActionResult {
             ok: false,
             message: message.into(),
             windows: None,
+            monitors: None,
             attachment_id: None,
             screenshot_base64: None,
             screenshot_mime: None,
@@ -552,6 +832,7 @@ pub struct KwinCallbackTarget<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KwinScriptOperation {
     List,
+    ListMonitors,
     MinimizeAll,
     RestoreAll,
     FocusById(String),
@@ -583,12 +864,14 @@ pub struct KwinFocusState {
 }
 
 /// Parsed JSON payload delivered back from a KWin script via `callDBus(...)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KwinCallbackPayload {
     pub ok: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<DesktopWindowInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<Vec<DesktopMonitorInfo>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_state: Option<KwinFocusState>,
 }
@@ -694,6 +977,56 @@ pub fn build_kwin_script(op: &KwinScriptOperation, cb: &KwinCallbackTarget<'_>) 
             }
         }
         result = { ok: true, message: "Listed " + windows.length + " window(s)", windows: windows };
+"#
+        .to_string(),
+        KwinScriptOperation::ListMonitors => r#"        function combineMonitorModel(manufacturer, model) {
+            var mfg = String(manufacturer || "").trim();
+            var mdl = String(model || "").trim();
+            if (!mfg) return mdl;
+            if (!mdl) return mfg;
+            var mfgLc = mfg.toLowerCase();
+            var mdlLc = mdl.toLowerCase();
+            if (mdlLc === mfgLc || mdlLc.indexOf(mfgLc) === 0) return mdl;
+            if (mfgLc.indexOf(mdlLc) === 0) return mfg;
+            var mfgFirst = mfgLc.split(/\s+/)[0];
+            if (mfgFirst && mfgFirst.length >= 2 && (mdlLc === mfgFirst || mdlLc.indexOf(mfgFirst + " ") === 0)) {
+                return mdl;
+            }
+            return mfg + " " + mdl;
+        }
+        var screens = workspace.screens || [];
+        var activeName = "";
+        try {
+            if (workspace.activeScreen && workspace.activeScreen.name) {
+                activeName = String(workspace.activeScreen.name);
+            }
+        } catch (_) {}
+        var monitors = [];
+        for (var i = 0; i < screens.length; i++) {
+            var s = screens[i];
+            if (!s) continue;
+            var name = String(s.name || "").trim();
+            if (!name) continue;
+            var geom = s.geometry || {};
+            var x = Math.round(Number(geom.x || 0));
+            var y = Math.round(Number(geom.y || 0));
+            var width = Math.max(0, Math.round(Number(geom.width || 0)));
+            var height = Math.max(0, Math.round(Number(geom.height || 0)));
+            var scale = Number(s.devicePixelRatio);
+            if (!isFinite(scale) || scale <= 0) scale = 1.0;
+            monitors.push({
+                name: name,
+                model: combineMonitorModel(s.manufacturer, s.model),
+                x: x,
+                y: y,
+                width: width,
+                height: height,
+                scale: scale,
+                portrait: height > width,
+                active: Boolean(activeName && activeName === name)
+            });
+        }
+        result = { ok: true, message: "Listed " + monitors.length + " monitor(s)", monitors: monitors };
 "#
         .to_string(),
         KwinScriptOperation::MinimizeAll => r#"        var list = workspace.windowList();
@@ -1065,6 +1398,85 @@ fn extract_wmctrl_title(
     rest.trim().to_string()
 }
 
+fn parse_xrandr_geometry(token: &str) -> Option<(u32, u32, i32, i32)> {
+    let (w_str, rest) = token.split_once('x')?;
+    let width: u32 = w_str.parse().ok()?;
+    if width == 0 {
+        return None;
+    }
+    let x_sign_idx = rest.find(['+', '-'])?;
+    let height: u32 = rest[..x_sign_idx].parse().ok()?;
+    if height == 0 {
+        return None;
+    }
+    let offsets = &rest[x_sign_idx..];
+    let x_start = offsets.strip_prefix('+').unwrap_or(offsets);
+    let search_from = usize::from(x_start.starts_with('-'));
+    let y_rel = x_start[search_from..].find(['+', '-'])?;
+    let y_split = search_from + y_rel;
+    let x: i32 = x_start[..y_split].parse().ok()?;
+    let y_raw = &x_start[y_split..];
+    let y_str = y_raw.strip_prefix('+').unwrap_or(y_raw);
+    let y: i32 = y_str.parse().ok()?;
+    Some((width, height, x, y))
+}
+
+/// Parse `xrandr --query` stdout into deterministically sorted connected `DesktopMonitorInfo` entries.
+pub fn parse_xrandr_monitors(output: &str) -> Vec<DesktopMonitorInfo> {
+    let mut monitors = Vec::new();
+    for line in output.lines() {
+        if line.is_empty() || line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut tokens = line.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        let Some(status) = tokens.next() else {
+            continue;
+        };
+        if status != "connected" {
+            continue;
+        }
+
+        let mut active = false;
+        let mut geometry: Option<(u32, u32, i32, i32)> = None;
+        for token in tokens {
+            if token.starts_with('(') {
+                break;
+            }
+            if token == "primary" {
+                active = true;
+                continue;
+            }
+            if geometry.is_none()
+                && let Some(parsed) = parse_xrandr_geometry(token)
+            {
+                geometry = Some(parsed);
+            }
+        }
+
+        let Some((width, height, x, y)) = geometry else {
+            continue;
+        };
+
+        monitors.push(DesktopMonitorInfo {
+            name: name.to_string(),
+            model: String::new(),
+            x,
+            y,
+            width,
+            height,
+            scale: 1.0,
+            portrait: height > width,
+            active,
+        });
+    }
+
+    sort_monitors(&mut monitors);
+    monitors
+}
+
 /// Sanitize and validate an application launch query so shell metacharacters, flag injection,
 /// path traversal, and control characters are strictly rejected.
 pub fn sanitize_launch_query(raw: &str) -> Result<String, String> {
@@ -1418,6 +1830,10 @@ mod tests {
                 WindowAction::List,
             ),
             (
+                r#"{"id":"wact-7b","action":"list_monitors","target_device":"linux-desk","created_at":"2026-01-01T00:00:00Z"}"#,
+                WindowAction::ListMonitors,
+            ),
+            (
                 r#"{"id":"wact-8","action":"launch","target_device":"linux-desk","query":"firefox","created_at":"2026-01-01T00:00:00Z"}"#,
                 WindowAction::Launch {
                     app: "firefox".to_string(),
@@ -1427,6 +1843,14 @@ mod tests {
                 r#"{"id":"wact-8b","action":"screenshot","target_device":"linux-desk","created_at":"2026-01-01T00:00:00Z"}"#,
                 WindowAction::Screenshot {
                     target: WindowScreenshotTarget::CurrentMonitor,
+                },
+            ),
+            (
+                r#"{"id":"wact-8b2","action":"screenshot","target_device":"linux-desk","query":"monitor:DP-2","created_at":"2026-01-01T00:00:00Z"}"#,
+                WindowAction::Screenshot {
+                    target: WindowScreenshotTarget::Monitor {
+                        selector: "DP-2".to_string(),
+                    },
                 },
             ),
             (
@@ -1527,6 +1951,43 @@ mod tests {
             classify_screenshot_target(Some("ghostty")),
             WindowScreenshotTarget::Window {
                 query: "ghostty".to_string()
+            }
+        );
+
+        // Explicit monitor selectors (`monitor:<SELECTOR>` / `screen:<SELECTOR>`).
+        assert_eq!(
+            classify_screenshot_target(Some("monitor:DP-2")),
+            WindowScreenshotTarget::Monitor {
+                selector: "DP-2".to_string()
+            }
+        );
+        assert_eq!(
+            classify_screenshot_target(Some("  MONITOR: portrait  ")),
+            WindowScreenshotTarget::Monitor {
+                selector: "portrait".to_string()
+            }
+        );
+        assert_eq!(
+            classify_screenshot_target(Some("Screen:2160x3840")),
+            WindowScreenshotTarget::Monitor {
+                selector: "2160x3840".to_string()
+            }
+        );
+        assert_eq!(
+            classify_screenshot_target(Some("monitor:2")),
+            WindowScreenshotTarget::Monitor {
+                selector: "2".to_string()
+            }
+        );
+        assert_eq!(
+            classify_screenshot_target(Some("monitor:   ")),
+            WindowScreenshotTarget::CurrentMonitor
+        );
+        // Window titles containing "portrait" without a monitor:/screen: prefix stay Window targets.
+        assert_eq!(
+            classify_screenshot_target(Some("Portrait Studio")),
+            WindowScreenshotTarget::Window {
+                query: "Portrait Studio".to_string()
             }
         );
     }
@@ -1945,5 +2406,224 @@ mod tests {
                 target_was_minimized: true,
             })
         );
+    }
+
+    fn sample_monitors() -> Vec<DesktopMonitorInfo> {
+        vec![
+            DesktopMonitorInfo {
+                name: "DP-2".to_string(),
+                model: "DELL U2723QE".to_string(),
+                x: 3840,
+                y: 0,
+                width: 1440,
+                height: 2560,
+                scale: 1.5,
+                portrait: true,
+                active: false,
+            },
+            DesktopMonitorInfo {
+                name: "DP-1".to_string(),
+                model: "Samsung Odyssey G8".to_string(),
+                x: 0,
+                y: 0,
+                width: 3840,
+                height: 2160,
+                scale: 1.0,
+                portrait: false,
+                active: true,
+            },
+            DesktopMonitorInfo {
+                name: "HDMI-A-1".to_string(),
+                model: "LG ULTRAGEAR".to_string(),
+                x: 5280,
+                y: 200,
+                width: 2560,
+                height: 1440,
+                scale: 1.0,
+                portrait: false,
+                active: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn selects_best_monitor_across_all_tiers_and_reports_ambiguity() {
+        let mut mons = sample_monitors();
+
+        // Unsorted input still sorts deterministically for 1-based index selection.
+        assert_eq!(select_best_monitor(&mons, "1").unwrap().name, "DP-1");
+        assert_eq!(select_best_monitor(&mons, "2").unwrap().name, "DP-2");
+        assert_eq!(select_best_monitor(&mons, "3").unwrap().name, "HDMI-A-1");
+        let idx_err = select_best_monitor(&mons, "4").unwrap_err();
+        assert!(idx_err.contains("out of range"), "got: {idx_err}");
+        assert!(idx_err.contains("DP-1"), "got: {idx_err}");
+
+        sort_monitors(&mut mons);
+        assert_eq!(
+            mons.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            vec!["DP-1", "DP-2", "HDMI-A-1"]
+        );
+
+        // Tier 0: exact case-insensitive output name.
+        assert_eq!(select_best_monitor(&mons, "DP-2").unwrap().name, "DP-2");
+        assert_eq!(
+            select_best_monitor(&mons, "hdmi-a-1").unwrap().name,
+            "HDMI-A-1"
+        );
+
+        // Tier 1: exact geometry (logical and scaled physical, ASCII 'x' and Unicode '×').
+        assert_eq!(
+            select_best_monitor(&mons, "1440x2560").unwrap().name,
+            "DP-2"
+        );
+        // Physical pixels: 1440 * 1.5 = 2160, 2560 * 1.5 = 3840.
+        assert_eq!(
+            select_best_monitor(&mons, "2160x3840").unwrap().name,
+            "DP-2"
+        );
+        assert_eq!(
+            select_best_monitor(&mons, "2160×3840").unwrap().name,
+            "DP-2"
+        );
+        assert_eq!(
+            select_best_monitor(&mons, "3840X2160").unwrap().name,
+            "DP-1"
+        );
+
+        // Tier 2: orientation keywords.
+        assert_eq!(select_best_monitor(&mons, "portrait").unwrap().name, "DP-2");
+        assert_eq!(select_best_monitor(&mons, "VERTICAL").unwrap().name, "DP-2");
+        // Multiple landscape monitors -> clear disambiguation error with output names & geometries.
+        let land_err = select_best_monitor(&mons, "landscape").unwrap_err();
+        assert!(land_err.contains("DP-1"), "got: {land_err}");
+        assert!(land_err.contains("HDMI-A-1"), "got: {land_err}");
+        assert!(land_err.contains("3840x2160"), "got: {land_err}");
+
+        // Multiple portrait monitors -> clear disambiguation error.
+        let mut two_portraits = mons.clone();
+        two_portraits.push(DesktopMonitorInfo {
+            name: "DP-3".to_string(),
+            model: "Side Panel".to_string(),
+            x: 7840,
+            y: 0,
+            width: 1440,
+            height: 2560,
+            scale: 1.5,
+            portrait: true,
+            active: false,
+        });
+        let port_err = select_best_monitor(&two_portraits, "portrait").unwrap_err();
+        assert!(port_err.contains("DP-2"), "got: {port_err}");
+        assert!(port_err.contains("DP-3"), "got: {port_err}");
+        let dup_geom_err = select_best_monitor(&two_portraits, "2160x3840").unwrap_err();
+        assert!(dup_geom_err.contains("DP-2"), "got: {dup_geom_err}");
+        assert!(dup_geom_err.contains("DP-3"), "got: {dup_geom_err}");
+
+        // Tier 3b: unique model or name substring.
+        assert_eq!(select_best_monitor(&mons, "u2723qe").unwrap().name, "DP-2");
+        assert_eq!(select_best_monitor(&mons, "odyssey").unwrap().name, "DP-1");
+        assert_eq!(
+            select_best_monitor(&mons, "ultragear").unwrap().name,
+            "HDMI-A-1"
+        );
+        // Ambiguous substring ("DP-" matches DP-1 and DP-2).
+        let ambig_err = select_best_monitor(&mons, "dp-").unwrap_err();
+        assert!(ambig_err.contains("DP-1"), "got: {ambig_err}");
+        assert!(ambig_err.contains("DP-2"), "got: {ambig_err}");
+
+        // Miss lists all discovered monitors with geometry and orientation.
+        let miss_err = select_best_monitor(&mons, "projector").unwrap_err();
+        assert!(miss_err.contains("DP-1 (3840x2160, landscape)"), "got: {miss_err}");
+        assert!(miss_err.contains("DP-2 (1440x2560, portrait)"), "got: {miss_err}");
+        assert!(
+            miss_err.contains("HDMI-A-1 (2560x1440, landscape)"),
+            "got: {miss_err}"
+        );
+    }
+
+    #[test]
+    fn parses_xrandr_query_monitors_and_sorts_deterministically() {
+        let xrandr = "\
+Screen 0: minimum 320 x 200, current 7920 x 3840, maximum 16384 x 16384
+DP-2 connected 2160x3840+3840+0 left (normal left inverted right x axis y axis) 340mm x 600mm
+   3840x2160     60.00*+  50.00
+   2560x1440     59.95
+DP-3 disconnected (normal left inverted right x axis y axis)
+DP-4 connected (normal left inverted right x axis y axis)
+   1920x1080     60.00 +
+HDMI-A-1 connected 1920x1080-1920+0 (normal left inverted right x axis y axis) 527mm x 296mm
+   1920x1080     60.00*+
+DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 600mm x 340mm
+   3840x2160     60.00*+
+";
+
+        let mons = parse_xrandr_monitors(xrandr);
+        assert_eq!(mons.len(), 3);
+
+        // Sorted by (x, y, name): HDMI-A-1 (-1920,0), DP-1 (0,0), DP-2 (3840,0).
+        assert_eq!(mons[0].name, "HDMI-A-1");
+        assert_eq!((mons[0].x, mons[0].y, mons[0].width, mons[0].height), (-1920, 0, 1920, 1080));
+        assert!(!mons[0].portrait);
+        assert!(!mons[0].active);
+
+        assert_eq!(mons[1].name, "DP-1");
+        assert_eq!((mons[1].x, mons[1].y, mons[1].width, mons[1].height), (0, 0, 3840, 2160));
+        assert!(!mons[1].portrait);
+        assert!(mons[1].active);
+
+        assert_eq!(mons[2].name, "DP-2");
+        assert_eq!((mons[2].x, mons[2].y, mons[2].width, mons[2].height), (3840, 0, 2160, 3840));
+        assert!(mons[2].portrait);
+        assert!(!mons[2].active);
+        assert_eq!(mons[2].scale, 1.0);
+    }
+
+    #[test]
+    fn builds_kwin_list_monitors_script_and_parses_callback_payload() {
+        assert_eq!(
+            WindowActionKind::from_str("list_monitors").unwrap(),
+            WindowActionKind::ListMonitors
+        );
+        assert_eq!(WindowActionKind::ListMonitors.as_str(), "list_monitors");
+        assert!(!WindowActionKind::ListMonitors.requires_query());
+
+        let cb = KwinCallbackTarget {
+            bus_name: ":1.77",
+            object_path: KWIN_CALLBACK_PATH,
+            interface: KWIN_CALLBACK_INTERFACE,
+            method: KWIN_CALLBACK_METHOD,
+            token: "tok-mon",
+        };
+        let js = build_kwin_script(&KwinScriptOperation::ListMonitors, &cb);
+        assert!(js.contains("workspace.screens"));
+        assert!(js.contains("workspace.activeScreen"));
+        assert!(js.contains("s.devicePixelRatio"));
+        assert!(js.contains("s.manufacturer"));
+        assert!(js.contains("s.model"));
+        assert!(js.contains("portrait: height > width"));
+        assert!(js.contains("callDBus(\":1.77\""));
+
+        let payload = parse_kwin_callback_payload(
+            r#"{"ok":true,"message":"Listed 2 monitor(s)","monitors":[{"name":"DP-1","model":"DELL U2723QE","x":0,"y":0,"width":3840,"height":2160,"scale":1.0,"portrait":false,"active":true},{"name":"DP-2","x":3840,"y":0,"width":2160,"height":3840,"portrait":true}]}"#,
+        )
+        .unwrap();
+        assert!(payload.ok);
+        let mons = payload.monitors.expect("monitors array present");
+        assert_eq!(mons.len(), 2);
+        assert_eq!(mons[0].name, "DP-1");
+        assert_eq!(mons[0].model, "DELL U2723QE");
+        assert!(mons[0].active);
+        assert_eq!(mons[1].name, "DP-2");
+        assert_eq!(mons[1].model, "");
+        assert_eq!(mons[1].scale, 1.0);
+        assert!(mons[1].portrait);
+        assert!(!mons[1].active);
+
+        let result = WindowActionResult::ok_monitors("wact-m1", "Listed 2 monitor(s)", mons.clone());
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("\"monitors\":["));
+        assert!(!json.contains("\"windows\""));
+        let roundtrip: WindowActionResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, result);
     }
 }

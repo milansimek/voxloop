@@ -4442,6 +4442,7 @@ async fn window_action_route(
             timed_out: false,
             message,
             windows: None,
+            monitors: None,
             attachment_id: None,
         }));
     };
@@ -4457,6 +4458,7 @@ async fn window_action_route(
             timed_out: false,
             message: result.message,
             windows: result.windows,
+            monitors: result.monitors,
             attachment_id: result
                 .attachment_id
                 .map(|s| s.trim().to_string())
@@ -4471,6 +4473,7 @@ async fn window_action_route(
             timed_out: true,
             message: "Desktop did not respond in time".to_string(),
             windows: None,
+            monitors: None,
             attachment_id: None,
         })),
     }

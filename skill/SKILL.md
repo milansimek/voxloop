@@ -152,19 +152,23 @@ voxloop tv home
 
 ## Remote desktop window control (`voxloop window`)
 
-When the user asks to list, focus, minimize, maximize, close windows, launch an app, or capture a screenshot on their Linux desktop (running the VoxLoop desktop app):
+When the user asks to list windows/monitors, focus, minimize, maximize, close windows, launch an app, or capture a screenshot on their Linux desktop (running the VoxLoop desktop app):
 
 - **Explicit opt-in ONLY** — only run `voxloop window` when the user asks (never close or disrupt windows unsolicited).
 - Target defaults to `--device linux`, or pass `--device <device_id>` / custom device name.
+- **Monitor discovery & pointer-independent monitor screenshots:** Run `voxloop window monitors` to list connected displays (output name like `DP-2` / `HDMI-A-1`, geometry `WxH+X+Y`, orientation `portrait` / `landscape`, scale, model, with `*` marking the active monitor). Use `voxloop window screenshot --monitor <SELECTOR>` (output name, `portrait` / `vertical` / `landscape`, geometry like `2160x3840`, 1-based index, or model substring) to capture a specific monitor completely independent of mouse pointer position via KWin `ScreenShot2.CaptureScreen` on KDE Plasma 6 (packaged `.deb`/`.rpm`), X11 `import -crop`, or wlroots Wayland `grim -o`. Bare `--monitor` captures the monitor currently under the pointer.
 - **Stable window-ID targeting:** `screenshot <query>`, `focus`, `minimize`, `maximize`, and `close` all accept either a title/app query **or** a stable window ID from `voxloop window list` (e.g. KWin `{uuid}` with or without braces, or X11 `0x...` hex ID). Prefer the stable window ID for browser windows or apps whose tab title changes during navigation.
 - **Background capture without focus stealing & platform limitations:**
-  - **KDE Plasma 6 (Wayland & X11, `.deb`/`.rpm` package):** The packaged desktop app registers `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` and captures targeted windows directly from KWin by window ID in the background with **no focus change or window raising** (even if occluded behind other windows).
-  - **X11 (without KWin `ScreenShot2`):** Captures directly via `import -window <id>` with no focus change.
-  - **Limitations:** Minimized Wayland windows (whose surfaces are unmapped by KWin) or unprivileged dev/non-KDE Wayland binaries fall back to briefly activating the window, capturing strictly active-window mode, and restoring the previously active window, desktop, and minimized state. The result message (and `--json` output) states whether background capture or focus-and-restore fallback was used.
+  - **KDE Plasma 6 (Wayland & X11, `.deb`/`.rpm` package):** The packaged desktop app registers `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` and captures targeted windows (and named monitors) directly from KWin in the background with **no focus change or window raising** (even if occluded behind other windows).
+  - **X11 (without KWin `ScreenShot2`):** Captures windows directly via `import -window <id>` and specific monitors via `import -crop` with no focus change.
+  - **Limitations:** Minimized Wayland windows (whose surfaces are unmapped by KWin) or unprivileged dev/non-KDE Wayland binaries fall back to briefly activating the window, capturing strictly active-window mode, and restoring the previously active window, desktop, and minimized state. Targeted `--monitor <SELECTOR>` capture requires KWin `ScreenShot2` (packaged KDE Plasma 6), X11, or wlroots `grim` (non-interactive per-output capture is not available on GNOME Wayland). The result message (and `--json` output) states which capture path was used.
 
 ```bash
 # List open windows on the desktop (prints STATE, APP, TITLE, and stable ID)
 voxloop window list
+
+# List connected monitors (prints STATE, NAME, GEOMETRY, ORIENTATION, SCALE, MODEL)
+voxloop window monitors
 
 # Minimize or restore all windows
 voxloop window minimize-all
@@ -181,7 +185,10 @@ voxloop window close spotify
 voxloop window launch dolphin
 
 # Capture a screenshot on the desktop (downloads to local cache and prints its file path)
-voxloop window screenshot                                        # current monitor
+voxloop window screenshot                                        # current pointer monitor
+voxloop window screenshot --monitor DP-2                         # specific monitor by output name (pointer-independent)
+voxloop window screenshot --monitor portrait                     # specific monitor by orientation (or vertical / landscape)
+voxloop window screenshot --monitor 2160x3840                    # specific monitor by geometry (or 1-based index / model)
 voxloop window screenshot --active                               # currently active window
 voxloop window screenshot --full                                 # all monitors
 voxloop window screenshot firefox                                # by title/app query (background capture when supported)

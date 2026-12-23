@@ -601,6 +601,7 @@ export async function postWindowActionResult(
     ok: result.ok,
     message: result.message,
     ...(result.windows !== undefined ? { windows: result.windows } : {}),
+    ...(result.monitors !== undefined ? { monitors: result.monitors } : {}),
     ...(result.attachment_id !== undefined && result.attachment_id !== null
       ? { attachment_id: result.attachment_id }
       : {}),

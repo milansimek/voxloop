@@ -81,6 +81,56 @@ SILENCE_HALLUCINATIONS = frozenset(
     }
 )
 
+# Standalone Whisper broadcast / subtitle-credit hallucinations emitted on silent clips.
+# Suppressed unconditionally when the entire transcript matches (never on full sentences).
+BROADCAST_HALLUCINATIONS = frozenset(
+    {
+        "closed captioning.com",
+        "closedcaptioning.com",
+        "www.closedcaptioning.com",
+        "closed captioning",
+        "closed captions",
+        "amara.org",
+        "www.amara.org",
+        "subtitles by the amara.org community",
+        "sous-titres par la communauté d'amara.org",
+        "sous-titres réalisés par la communauté d'amara.org",
+        "sous-titres réalisés para la communauté d'amara.org",
+        "mooji.org",
+        "www.mooji.org",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "like and subscribe",
+        "don't forget to subscribe",
+        "시청해 주셔서 감사합니다",
+    }
+)
+
+BROADCAST_HALLUCINATION_PREFIXES = (
+    "closed captioning by ",
+    "closed captioning provided by ",
+    "closed captioning brought to you by ",
+    "closed captioning funded by ",
+    "closed captioning made possible by ",
+    "closed captioning service",
+    "captioning by ",
+    "captioning provided by ",
+    "captioned by ",
+    "captions by ",
+    "subtitles by ",
+    "subtitled by ",
+    "subtitling by ",
+    "transcribed by ",
+    "sous-titres par ",
+    "sous-titres réalisés ",
+    "ondertiteling door ",
+    "ondertiteld door ",
+    "untertitel von ",
+    "untertitelung ",
+    "mbc 뉴스 ",
+)
+
 _PUNCT_STRIP_RE = re.compile(r"^[\s.,!?;:\-…\"'()\[\]]+|[\s.,!?;:\-…\"'()\[\]]+$")
 
 _model: Optional[WhisperModel] = None
@@ -230,6 +280,24 @@ def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
     return False
 
 
+def _is_broadcast_caption_hallucination(text: str) -> bool:
+    stripped = _PUNCT_STRIP_RE.sub("", (text or "").strip()).lower()
+    if not stripped:
+        return False
+    normalized = " ".join(stripped.split())
+    compact = "".join(normalized.split())
+    if normalized in BROADCAST_HALLUCINATIONS or compact in (
+        "closedcaptioning.com",
+        "www.closedcaptioning.com",
+        "amara.org",
+        "www.amara.org",
+    ):
+        return True
+    if len(normalized.split()) <= 14 and normalized.startswith(BROADCAST_HALLUCINATION_PREFIXES):
+        return True
+    return False
+
+
 def _is_silence_hallucination(
     text: str,
     no_speech_prob: float,
@@ -237,6 +305,8 @@ def _is_silence_hallucination(
     prompt: Optional[str] = None,
 ) -> bool:
     if not text or not any(ch.isalnum() for ch in text):
+        return True
+    if _is_broadcast_caption_hallucination(text):
         return True
     if _is_repetition_loop(text, prompt):
         return True

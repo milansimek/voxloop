@@ -205,6 +205,12 @@ pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
         return true;
     }
 
+    // 2b. Classic Whisper broadcast / subtitle-credit hallucinations emitted on silent clips
+    //     (e.g. "Closed Captioning.com", "Subtitles by the Amara.org community", "Captioned by ...").
+    if is_broadcast_caption_hallucination(trimmed) {
+        return true;
+    }
+
     // Extract lowercase alphanumeric word tokens.
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -338,6 +344,85 @@ pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
             {
                 return true;
             }
+        }
+    }
+
+    false
+}
+
+fn is_broadcast_caption_hallucination(trimmed: &str) -> bool {
+    let stripped = trimmed
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '.' | ',' | '!' | '?' | ';' | ':' | '-' | '…' | '"' | '\'' | '(' | ')' | '[' | ']'
+                )
+        })
+        .to_lowercase();
+    if stripped.is_empty() {
+        return false;
+    }
+    let normalized: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let compact: String = normalized.chars().filter(|c| !c.is_whitespace()).collect();
+
+    const EXACT: &[&str] = &[
+        "closed captioning.com",
+        "closedcaptioning.com",
+        "www.closedcaptioning.com",
+        "closed captioning",
+        "closed captions",
+        "amara.org",
+        "www.amara.org",
+        "subtitles by the amara.org community",
+        "sous-titres par la communauté d'amara.org",
+        "sous-titres réalisés par la communauté d'amara.org",
+        "sous-titres réalisés para la communauté d'amara.org",
+        "mooji.org",
+        "www.mooji.org",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "like and subscribe",
+        "don't forget to subscribe",
+        "시청해 주셔서 감사합니다",
+    ];
+    if EXACT.contains(&normalized.as_str())
+        || matches!(
+            compact.as_str(),
+            "closedcaptioning.com" | "www.closedcaptioning.com" | "amara.org" | "www.amara.org"
+        )
+    {
+        return true;
+    }
+
+    let word_count = normalized.split_whitespace().count();
+    if word_count <= 14 {
+        const PREFIXES: &[&str] = &[
+            "closed captioning by ",
+            "closed captioning provided by ",
+            "closed captioning brought to you by ",
+            "closed captioning funded by ",
+            "closed captioning made possible by ",
+            "closed captioning service",
+            "captioning by ",
+            "captioning provided by ",
+            "captioned by ",
+            "captions by ",
+            "subtitles by ",
+            "subtitled by ",
+            "subtitling by ",
+            "transcribed by ",
+            "sous-titres par ",
+            "sous-titres réalisés ",
+            "ondertiteling door ",
+            "ondertiteld door ",
+            "untertitel von ",
+            "untertitelung ",
+            "mbc 뉴스 ",
+        ];
+        if PREFIXES.iter().any(|p| normalized.starts_with(p)) {
+            return true;
         }
     }
 
@@ -822,6 +907,12 @@ mod tests {
             "---",
             "Glossary: VoxLoop, Tailscale, KWin.",
             "Three.js, Three.js, Three.js",
+            "Closed Captioning.com",
+            "closedcaptioning.com",
+            "Closed captioning provided by Media Access Group.",
+            "Subtitles by the Amara.org community",
+            "Captioned by National Captioning Institute.",
+            "Thanks for watching!",
         ] {
             assert!(
                 is_stt_hallucination(hallucination, prompt),
@@ -838,6 +929,8 @@ mod tests {
             "Thank you. Thank you.",
             "Okay, that Qwen thing was an issue with the voice to text.",
             "Can you fix the KWin window rules for VoxLoop?",
+            "not sure where this closed captioning thing came from.",
+            "There was a hallucination and it said closedcaptioning.com.",
         ] {
             assert!(
                 !is_stt_hallucination(legitimate, prompt),

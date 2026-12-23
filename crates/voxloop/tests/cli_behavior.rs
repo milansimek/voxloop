@@ -38,6 +38,7 @@ fn sample_message(id: &str, mode: MessageMode, status: MessageStatus, text: &str
         voice_id: "af_heart".to_string(),
         choices: vec!["Deploy".to_string(), "Hold".to_string()],
         links: Vec::new(),
+        attachments: Vec::new(),
         audio_hash: None,
         audio_url: None,
         duration_ms: None,

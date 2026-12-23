@@ -421,6 +421,7 @@ export interface VoiceMessage {
   voice_id: string;
   choices: string[];
   links?: MessageLink[];
+  attachments?: AttachmentRef[];
   audio_hash?: string;
   audio_url?: string | null;
   duration_ms?: number | null;

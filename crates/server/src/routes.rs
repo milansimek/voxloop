@@ -50,7 +50,8 @@ use voxloop_core::{
     BrowserActionResponse, ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse,
     DEFAULT_PREFERRED_VOICE_PROVIDER, DEFAULT_TTS_PAUSE_PRESET, DeviceInfo, DictionaryResponse,
     DispatchConfigResponse, DispatchMatchRequest, DispatchMatchResponse, DispatchSendRequest,
-    DispatchSendResponse, DispatchWaitResponse, DndRequest, FRIENDLY_AGENT_NAMES, InboundDispatch,
+    DispatchSendResponse, DispatchWaitResponse, DndRequest, FRIENDLY_AGENT_NAMES, HarnessKind,
+    InboundDispatch,
     KOKORO_EN_VOICES, MAX_MESSAGE_LINKS, MAX_TTS_SPEED, MIN_TTS_SPEED, MarkAllReadResponse,
     MessageLink, MessageMode, MessageStatus, OpenUrlEvent, OpenUrlRequest, OpenUrlResponse,
     PushSubscriptionRequest, RegisterDeviceRequest, RegisterSessionRequest, ReplyRequest,
@@ -637,6 +638,39 @@ fn resolve_session_nicknames(
         used.insert(chosen.to_ascii_lowercase());
         sessions[idx].nickname = Some(chosen.to_string());
     }
+}
+
+fn resolve_sender_nickname(
+    state: &AppState,
+    agent_peer: &str,
+    req_nickname: Option<&str>,
+    stored_session_nickname: Option<String>,
+    friendly_names_enabled: bool,
+) -> Option<String> {
+    let session_nicknames = effective_session_nicknames(state);
+    session_nicknames
+        .get(agent_peer)
+        .cloned()
+        .or_else(|| req_nickname.map(str::to_string))
+        .or(stored_session_nickname)
+        .or_else(|| {
+            if !friendly_names_enabled {
+                return None;
+            }
+            if let Ok(mut recent) = state.store.list_recent_sessions(SESSION_MAX_AGE_SECS)
+                && recent.iter().any(|s| s.peer == agent_peer)
+            {
+                resolve_session_nicknames(&mut recent, &session_nicknames, true);
+                if let Some(resolved) = recent
+                    .into_iter()
+                    .find(|s| s.peer == agent_peer)
+                    .and_then(|s| s.nickname)
+                {
+                    return Some(resolved);
+                }
+            }
+            Some(deterministic_friendly_name_for_peer(agent_peer).to_string())
+        })
 }
 
 fn apply_agent_self_rename(
@@ -1441,35 +1475,18 @@ async fn create_message(
     }
 
     let friendly_names_enabled = effective_friendly_names_enabled(&state);
-    let session_nicknames = effective_session_nicknames(&state);
     let stored_session_nickname = state
         .store
         .get_session(&agent_peer)?
         .and_then(|s| sanitize_nickname(s.nickname.as_deref()));
 
-    let sender_nickname = session_nicknames
-        .get(&agent_peer)
-        .cloned()
-        .or_else(|| req_nickname.clone())
-        .or(stored_session_nickname)
-        .or_else(|| {
-            if !friendly_names_enabled {
-                return None;
-            }
-            if let Ok(mut recent) = state.store.list_recent_sessions(SESSION_MAX_AGE_SECS)
-                && recent.iter().any(|s| s.peer == agent_peer)
-            {
-                resolve_session_nicknames(&mut recent, &session_nicknames, true);
-                if let Some(resolved) = recent
-                    .into_iter()
-                    .find(|s| s.peer == agent_peer)
-                    .and_then(|s| s.nickname)
-                {
-                    return Some(resolved);
-                }
-            }
-            Some(deterministic_friendly_name_for_peer(&agent_peer).to_string())
-        });
+    let sender_nickname = resolve_sender_nickname(
+        &state,
+        &agent_peer,
+        req_nickname.as_deref(),
+        stored_session_nickname,
+        friendly_names_enabled,
+    );
 
     let resolved_voice =
         resolve_peer_voice_metadata(&state, &agent_peer, req.voice_id.as_deref()).await;
@@ -1611,6 +1628,7 @@ async fn create_message(
         voice_id,
         choices: req.choices,
         links,
+        attachments: Vec::new(),
         audio_hash,
         audio_url,
         duration_ms,
@@ -4449,21 +4467,37 @@ async fn window_action_route(
 
     let wait_duration = Duration::from_millis(validated.wait_ms);
     match tokio::time::timeout(wait_duration, rx).await {
-        Ok(Ok(result)) => Ok(Json(WindowActionResponse {
-            ok: result.ok,
-            id: event.id,
-            action: event.action,
-            target_device,
-            delivered_sse: true,
-            timed_out: false,
-            message: result.message,
-            windows: result.windows,
-            monitors: result.monitors,
-            attachment_id: result
+        Ok(Ok(result)) => {
+            let attachment_id = result
                 .attachment_id
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        })),
+                .filter(|s| !s.is_empty());
+
+            if event.action == "screenshot"
+                && result.ok
+                && let Some(att_id) = attachment_id.as_deref()
+                && let Some(peer) = event
+                    .from_peer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                persist_screenshot_thread_message(&state, &event.id, peer, att_id, &result.message);
+            }
+
+            Ok(Json(WindowActionResponse {
+                ok: result.ok,
+                id: event.id,
+                action: event.action,
+                target_device,
+                delivered_sse: true,
+                timed_out: false,
+                message: result.message,
+                windows: result.windows,
+                monitors: result.monitors,
+                attachment_id,
+            }))
+        }
         Ok(Err(_)) | Err(_) => Ok(Json(WindowActionResponse {
             ok: false,
             id: event.id,
@@ -4477,6 +4511,135 @@ async fn window_action_route(
             attachment_id: None,
         })),
     }
+}
+
+fn persist_screenshot_thread_message(
+    state: &AppState,
+    action_id: &str,
+    peer: &str,
+    att_id: &str,
+    raw_message: &str,
+) {
+    let attachment = match state.store.get_attachment(att_id) {
+        Ok(Some(att)) => att.to_ref(),
+        Ok(None) => {
+            warn!(
+                action_id = %action_id,
+                attachment_id = %att_id,
+                peer = %peer,
+                "screenshot attachment not found in store; skipping thread message"
+            );
+            return;
+        }
+        Err(err) => {
+            warn!(
+                action_id = %action_id,
+                attachment_id = %att_id,
+                peer = %peer,
+                error = %err,
+                "failed looking up screenshot attachment; skipping thread message"
+            );
+            return;
+        }
+    };
+
+    let session = match state.store.get_session(peer) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(
+                action_id = %action_id,
+                peer = %peer,
+                error = %err,
+                "failed looking up session metadata for screenshot; continuing with defaults"
+            );
+            None
+        }
+    };
+
+    let (harness, host, project, session_title, stored_session_nickname) = match session {
+        Some(s) => (
+            s.harness,
+            s.host,
+            s.project,
+            s.title,
+            sanitize_nickname(s.nickname.as_deref()),
+        ),
+        None => (HarnessKind::Other, String::new(), String::new(), None, None),
+    };
+
+    let friendly_names_enabled = effective_friendly_names_enabled(state);
+    let sender_nickname = resolve_sender_nickname(
+        state,
+        peer,
+        None,
+        stored_session_nickname,
+        friendly_names_enabled,
+    );
+
+    let trimmed_caption = raw_message.trim();
+    let spoken_text = if trimmed_caption.is_empty() {
+        "Captured screenshot".to_string()
+    } else {
+        trimmed_caption.to_string()
+    };
+
+    let now = Utc::now();
+    let message = VoiceMessage {
+        id: new_message_id(),
+        mode: MessageMode::Notify,
+        status: MessageStatus::Dismissed,
+        agent_peer: peer.to_string(),
+        harness,
+        host,
+        project,
+        session_title,
+        sender_nickname,
+        spoken_text,
+        lang: "en".to_string(),
+        voice_id: String::new(),
+        choices: Vec::new(),
+        links: Vec::new(),
+        attachments: vec![attachment],
+        audio_hash: None,
+        audio_url: None,
+        duration_ms: None,
+        intro_audio_url: None,
+        intro_duration_ms: None,
+        reply_text: None,
+        reply_via: None,
+        reply_attachments: Vec::new(),
+        created_at: now,
+        replied_at: Some(now),
+    };
+
+    if let Err(err) = state.store.insert_message(&message) {
+        warn!(
+            action_id = %action_id,
+            attachment_id = %att_id,
+            peer = %peer,
+            error = %err,
+            "failed inserting screenshot thread message"
+        );
+        return;
+    }
+
+    let unread_count = match state.store.count_waiting() {
+        Ok(count) => count,
+        Err(err) => {
+            warn!(
+                action_id = %action_id,
+                peer = %peer,
+                error = %err,
+                "failed counting waiting messages after screenshot insert"
+            );
+            0
+        }
+    };
+
+    state.broadcast(StreamEvent::MessageCreated {
+        message,
+        unread_count,
+    });
 }
 
 async fn window_action_result_route(

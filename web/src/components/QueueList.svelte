@@ -99,20 +99,21 @@
     return atts.length > 0 && atts.every((att) => isImageAttachment(att));
   }
 
-  function summarizeSentAttachments(atts: AttachmentRef[]): string {
+  function summarizeAttachments(atts: AttachmentRef[], sent: boolean): string {
+    const suffix = sent ? ' sent' : '';
     if (atts.length === 1) {
       const only = atts[0];
-      if (isImageAttachment(only)) return '1 image sent';
+      if (isImageAttachment(only)) return `1 image${suffix}`;
       const size = only.bytes > 0 ? ` (${formatAttachmentBytes(only.bytes)})` : '';
       return `${attachmentDisplayName(only)}${size}`;
     }
     if (allImageAttachments(atts)) {
-      return `${atts.length} images sent`;
+      return `${atts.length} images${suffix}`;
     }
     if (atts.every((att) => !isImageAttachment(att))) {
-      return `${atts.length} files sent`;
+      return `${atts.length} files${suffix}`;
     }
-    return `${atts.length} attachments sent`;
+    return `${atts.length} attachments${suffix}`;
   }
 
   function attachmentPillLabel(atts: AttachmentRef[]): string {
@@ -138,6 +139,23 @@
     return `${atts.length} ${noun} attached${suffix}: ${names}`;
   }
 </script>
+
+{#snippet attachmentPill(atts: AttachmentRef[], inReply: boolean)}
+  <span class="vi-q-att-pill" title={attachmentPillTitle(atts, inReply)}>
+    {#if allImageAttachments(atts)}
+      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="2" />
+        <circle cx="8.5" cy="8.5" r="1.5" />
+        <polyline points="21 15 16 10 5 21" />
+      </svg>
+    {:else}
+      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+      </svg>
+    {/if}
+    {attachmentPillLabel(atts)}
+  </span>
+{/snippet}
 
 {#if visibleItems.length > 0 || hasUnread}
   <section class="vi-queue" aria-label="Message queue">
@@ -206,23 +224,16 @@
                   <span class="vi-q-peer">{msg.agent_peer}</span>
                 </span>
                 <span class="vi-q-snippet">
-                  {msg.spoken_text}
+                  {#if msg.spoken_text.trim()}
+                    {msg.spoken_text}
+                  {:else if msg.attachments && msg.attachments.length > 0}
+                    {summarizeAttachments(msg.attachments, false)}
+                  {/if}
+                  {#if msg.attachments && msg.attachments.length > 0}
+                    {@render attachmentPill(msg.attachments, false)}
+                  {/if}
                   {#if msg.reply_attachments && msg.reply_attachments.length > 0}
-                    {@const replyAtts = msg.reply_attachments}
-                    <span class="vi-q-att-pill" title={attachmentPillTitle(replyAtts, true)}>
-                      {#if allImageAttachments(replyAtts)}
-                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <rect x="3" y="3" width="18" height="18" rx="2" />
-                          <circle cx="8.5" cy="8.5" r="1.5" />
-                          <polyline points="21 15 16 10 5 21" />
-                        </svg>
-                      {:else}
-                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                        </svg>
-                      {/if}
-                      {attachmentPillLabel(replyAtts)}
-                    </span>
+                    {@render attachmentPill(msg.reply_attachments, true)}
                   {/if}
                 </span>
               </div>
@@ -308,24 +319,10 @@
                   {#if d.text.trim()}
                     {d.text}
                   {:else if d.attachments && d.attachments.length > 0}
-                    {summarizeSentAttachments(d.attachments)}
+                    {summarizeAttachments(d.attachments, true)}
                   {/if}
                   {#if d.attachments && d.attachments.length > 0}
-                    {@const dispAtts = d.attachments}
-                    <span class="vi-q-att-pill" title={attachmentPillTitle(dispAtts, false)}>
-                      {#if allImageAttachments(dispAtts)}
-                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <rect x="3" y="3" width="18" height="18" rx="2" />
-                          <circle cx="8.5" cy="8.5" r="1.5" />
-                          <polyline points="21 15 16 10 5 21" />
-                        </svg>
-                      {:else}
-                        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                        </svg>
-                      {/if}
-                      {attachmentPillLabel(dispAtts)}
-                    </span>
+                    {@render attachmentPill(d.attachments, false)}
                   {/if}
                 </span>
               </div>

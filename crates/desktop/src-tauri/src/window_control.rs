@@ -10,8 +10,8 @@ use tauri::{AppHandle, Emitter, LogicalPosition, Manager};
 #[cfg(target_os = "linux")]
 use voxloop_desktop_core::WindowAction;
 use voxloop_desktop_core::{
-    DesktopMonitorInfo, SCREENSHOT_NOTICE_EVENT, ScreenshotNoticePayload, WindowActionEvent,
-    WindowActionResult, compute_screenshot_notice_rect,
+    DesktopMonitorInfo, SCREENSHOT_NOTICE_EVENT, ScreenshotNoticeAnchor, ScreenshotNoticePayload,
+    WindowActionEvent, WindowActionResult, compute_screenshot_notice_rect,
 };
 
 static SCREENSHOT_NOTICE_GEN: AtomicU64 = AtomicU64::new(0);
@@ -119,6 +119,7 @@ async fn run_screenshot_notice(
     generation: u64,
     target_rect: Option<(i32, i32, u32, u32)>,
     bounds_rect: Option<(i32, i32, u32, u32)>,
+    anchor: ScreenshotNoticeAnchor,
     target_label: String,
     by_label: Option<String>,
     detail: Option<String>,
@@ -130,20 +131,20 @@ async fn run_screenshot_notice(
     let valid_target = valid_rect(target_rect);
     let valid_bounds = valid_rect(bounds_rect);
 
-    let (anchor, resolved_bounds) = match (valid_target, valid_bounds) {
-        (Some(tr), Some(br)) => (tr, Some(br)),
+    let (target_box, resolved_bounds, effective_anchor) = match (valid_target, valid_bounds) {
+        (Some(tr), Some(br)) => (tr, Some(br), anchor),
         (Some(tr), None) => {
             let monitors = resolve_notice_monitors(&app).await;
             let bounds = containing_monitor_rect(&monitors, tr);
-            (tr, bounds)
+            (tr, bounds, anchor)
         }
-        (None, Some(br)) => (br, Some(br)),
+        (None, Some(br)) => (br, Some(br), ScreenshotNoticeAnchor::ScreenCenter),
         (None, None) => {
             let monitors = resolve_notice_monitors(&app).await;
             let Some(mon_rect) = active_monitor_rect(&monitors) else {
                 return;
             };
-            (mon_rect, Some(mon_rect))
+            (mon_rect, Some(mon_rect), ScreenshotNoticeAnchor::ScreenCenter)
         }
     };
 
@@ -152,10 +153,11 @@ async fn run_screenshot_notice(
     }
 
     let (x, y) = compute_screenshot_notice_rect(
-        anchor,
+        target_box,
         resolved_bounds,
         crate::tray::SCREENSHOT_NOTICE_WIDTH,
         crate::tray::SCREENSHOT_NOTICE_HEIGHT,
+        effective_anchor,
     );
 
     if app
@@ -279,6 +281,7 @@ async fn run_screenshot_notice(
         target = %target_label,
         by = ?by_label,
         detail = ?detail,
+        anchor = ?effective_anchor,
         x,
         y,
         width = crate::tray::SCREENSHOT_NOTICE_WIDTH,
@@ -351,12 +354,14 @@ async fn run_screenshot_notice(
     .await;
 }
 
-/// Show a brief, non-focus-stealing, click-through screenshot notice bubble positioned at
-/// `target_rect` (or falling back to `bounds_rect` / active monitor) in a detached async task.
+/// Show a brief, non-focus-stealing, click-through screenshot notice overlay positioned at
+/// `target_rect` using `anchor` (or falling back to centered on `bounds_rect` / active monitor)
+/// in a detached async task.
 pub fn show_screenshot_notice(
     app: AppHandle,
     target_rect: Option<(i32, i32, u32, u32)>,
     bounds_rect: Option<(i32, i32, u32, u32)>,
+    anchor: ScreenshotNoticeAnchor,
     target_label: String,
     by_label: Option<String>,
     detail: Option<String>,
@@ -368,6 +373,7 @@ pub fn show_screenshot_notice(
             generation,
             target_rect,
             bounds_rect,
+            anchor,
             target_label,
             by_label,
             detail,
@@ -520,7 +526,15 @@ mod linux {
         let Some(app) = app else {
             return;
         };
-        show_screenshot_notice(app, window_rect(target), None, display_label(target), by_label, detail);
+        show_screenshot_notice(
+            app,
+            window_rect(target),
+            None,
+            ScreenshotNoticeAnchor::WindowTopCenter,
+            display_label(target),
+            by_label,
+            detail,
+        );
     }
 
     fn notify_monitor_screenshot(
@@ -537,6 +551,7 @@ mod linux {
             app,
             Some(rect),
             Some(rect),
+            ScreenshotNoticeAnchor::ScreenCenter,
             format!("Monitor {}", monitor.name),
             by_label,
             detail,
@@ -568,6 +583,7 @@ mod linux {
                 generation,
                 target_rect,
                 None,
+                ScreenshotNoticeAnchor::WindowTopCenter,
                 target_label,
                 by_label,
                 detail,
@@ -630,6 +646,7 @@ mod linux {
         target: WindowScreenshotTarget,
         by_label: Option<String>,
     ) -> WindowActionResult {
+        let notice_anchor = target.notice_anchor();
         let (mode, label, notice_target) = match target {
             WindowScreenshotTarget::CurrentMonitor => (
                 ScreenshotMode::CurrentMonitor,
@@ -679,6 +696,7 @@ mod linux {
                                 app_handle,
                                 None,
                                 None,
+                                notice_anchor,
                                 notice_target.to_string(),
                                 by_label,
                                 detail,

@@ -185,6 +185,7 @@ impl Store {
         let conn = self.lock();
         let choices_json = serde_json::to_string(&msg.choices)?;
         let links_json = serde_json::to_string(&msg.links)?;
+        let attachments_json = serde_json::to_string(&msg.attachments)?;
         let reply_attachments_json = serde_json::to_string(&msg.reply_attachments)?;
         conn.execute(
             "INSERT INTO messages (
@@ -192,13 +193,13 @@ impl Store {
                 session_title, spoken_text, lang, voice_id, choices_json,
                 audio_hash, audio_url, duration_ms, intro_audio_url, intro_duration_ms,
                 reply_text, reply_via, created_at, replied_at, links_json, sender_nickname,
-                reply_attachments_json
+                reply_attachments_json, attachments_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21, ?22, ?23,
-                ?24
+                ?24, ?25
             )",
             params![
                 msg.id,
@@ -225,6 +226,7 @@ impl Store {
                 links_json,
                 msg.sender_nickname,
                 reply_attachments_json,
+                attachments_json,
             ],
         )?;
         Ok(())
@@ -258,7 +260,7 @@ impl Store {
                 session_title, spoken_text, lang, voice_id, choices_json,
                 audio_hash, audio_url, duration_ms, intro_audio_url, intro_duration_ms,
                 reply_text, reply_via, created_at, replied_at, links_json, sender_nickname,
-                reply_attachments_json
+                reply_attachments_json, attachments_json
              FROM messages WHERE id = ?1",
         )?;
         let row = stmt.query_row(params![id], row_to_message).optional()?;
@@ -283,7 +285,7 @@ impl Store {
                     session_title, spoken_text, lang, voice_id, choices_json,
                     audio_hash, audio_url, duration_ms, intro_audio_url, intro_duration_ms,
                     reply_text, reply_via, created_at, replied_at, links_json, sender_nickname,
-                    reply_attachments_json
+                    reply_attachments_json, attachments_json
                  FROM messages
                  WHERE status = ?1
                  ORDER BY created_at DESC, id DESC
@@ -300,7 +302,7 @@ impl Store {
                     session_title, spoken_text, lang, voice_id, choices_json,
                     audio_hash, audio_url, duration_ms, intro_audio_url, intro_duration_ms,
                     reply_text, reply_via, created_at, replied_at, links_json, sender_nickname,
-                    reply_attachments_json
+                    reply_attachments_json, attachments_json
                  FROM messages
                  ORDER BY CASE WHEN status = 'waiting' THEN 0 ELSE 1 END, created_at DESC, id DESC
                  LIMIT ?1",
@@ -1441,6 +1443,7 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
             voice_id TEXT NOT NULL,
             choices_json TEXT NOT NULL,
             links_json TEXT NOT NULL DEFAULT '[]',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
             audio_hash TEXT,
             audio_url TEXT,
             duration_ms INTEGER,
@@ -1561,6 +1564,7 @@ fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         "ALTER TABLE messages ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE messages ADD COLUMN sender_nickname TEXT",
         "ALTER TABLE messages ADD COLUMN reply_attachments_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE sessions ADD COLUMN nickname TEXT",
         "ALTER TABLE attachments ADD COLUMN filename TEXT",
         "ALTER TABLE devices ADD COLUMN app_version TEXT",
@@ -1621,6 +1625,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<VoiceMessa
     let links_json: String = row.get(21)?;
     let sender_nickname: Option<String> = row.get(22)?;
     let reply_attachments_json: String = row.get(23)?;
+    let attachments_json: String = row.get(24)?;
 
     let parsed = (|| -> Result<VoiceMessage, StoreError> {
         let mode = MessageMode::from_db(&mode_str)
@@ -1630,6 +1635,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<VoiceMessa
         let harness = HarnessKind::from_db(&harness_str);
         let choices: Vec<String> = serde_json::from_str(&choices_json)?;
         let links: Vec<MessageLink> = serde_json::from_str(&links_json)?;
+        let attachments: Vec<AttachmentRef> = serde_json::from_str(&attachments_json)?;
         let reply_attachments: Vec<AttachmentRef> = serde_json::from_str(&reply_attachments_json)?;
         let reply_via = match reply_via_str {
             Some(s) => Some(
@@ -1658,6 +1664,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<VoiceMessa
             voice_id,
             choices,
             links,
+            attachments,
             audio_hash,
             audio_url,
             duration_ms: duration_ms.map(|v| v.max(0) as u64),
@@ -1937,6 +1944,7 @@ mod tests {
             voice_id: "af_heart".to_string(),
             choices: Vec::new(),
             links: Vec::new(),
+            attachments: Vec::new(),
             audio_hash: None,
             audio_url: None,
             duration_ms: None,
@@ -2074,5 +2082,102 @@ mod tests {
         assert_eq!(latest.get("peer-msg-replied"), Some(&t4));
         assert_eq!(latest.get("peer-dispatch-created"), Some(&t3));
         assert_eq!(latest.get("peer-dispatch-delivered"), Some(&t5));
+    }
+
+    #[test]
+    fn message_attachments_round_trip_and_migration() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("mig.db");
+        let audio_dir = tmp.path().join("audio");
+
+        // 1. Seed a pre-migration messages table lacking `attachments_json`.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (
+                    id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    agent_peer TEXT NOT NULL,
+                    harness TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    session_title TEXT,
+                    sender_nickname TEXT,
+                    spoken_text TEXT NOT NULL,
+                    lang TEXT NOT NULL,
+                    voice_id TEXT NOT NULL,
+                    choices_json TEXT NOT NULL,
+                    links_json TEXT NOT NULL DEFAULT '[]',
+                    audio_hash TEXT,
+                    audio_url TEXT,
+                    duration_ms INTEGER,
+                    intro_audio_url TEXT,
+                    intro_duration_ms INTEGER,
+                    reply_text TEXT,
+                    reply_via TEXT,
+                    reply_attachments_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    replied_at TEXT
+                );
+                INSERT INTO messages (
+                    id, mode, status, agent_peer, harness, host, project,
+                    session_title, sender_nickname, spoken_text, lang, voice_id,
+                    choices_json, links_json, reply_attachments_json, created_at, replied_at
+                ) VALUES (
+                    'msg-existing-1', 'notify', 'dismissed', 'agent-a', 'claude', 'box-1', 'demo',
+                    NULL, NULL, 'Before migration', 'en', 'af_heart',
+                    '[]', '[]', '[]', '2026-06-15T10:00:00Z', '2026-06-15T10:00:00Z'
+                );",
+            )
+            .unwrap();
+        }
+
+        // 2. Opening Store upgrades the existing table seamlessly and reads legacy rows with empty attachments.
+        let store = Store::open(&db_path, &audio_dir).unwrap();
+        let existing = store.get_message("msg-existing-1").unwrap().unwrap();
+        assert!(existing.attachments.is_empty());
+
+        // 3. Round-trip a VoiceMessage with attachments via get_message and both list_messages queries.
+        let now = DateTime::parse_from_rfc3339("2026-06-15T11:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let att = AttachmentRef {
+            id: "att-01ROUNDTRIP00000000000001".to_string(),
+            url: format!("{API_PREFIX}/attachments/att-01ROUNDTRIP00000000000001"),
+            mime: "image/png".to_string(),
+            width: Some(1280),
+            height: Some(720),
+            bytes: 4096,
+            filename: Some("capture.png".to_string()),
+            local_path: None,
+        };
+        let mut msg = make_message("msg-with-att", "agent-a", now, Some(now));
+        msg.mode = MessageMode::Notify;
+        msg.status = MessageStatus::Dismissed;
+        msg.voice_id = String::new();
+        msg.spoken_text = "Captured active window".to_string();
+        msg.attachments = vec![att.clone()];
+
+        store.insert_message(&msg).unwrap();
+
+        let fetched = store.get_message("msg-with-att").unwrap().unwrap();
+        assert_eq!(fetched.attachments, vec![att.clone()]);
+
+        let all_listed = store.list_messages(None, 20).unwrap();
+        let listed_match = all_listed
+            .iter()
+            .find(|m| m.id == "msg-with-att")
+            .expect("message should appear in unfiltered list");
+        assert_eq!(listed_match.attachments, vec![att.clone()]);
+
+        let dismissed_listed = store
+            .list_messages(Some(MessageStatus::Dismissed), 20)
+            .unwrap();
+        let filtered_match = dismissed_listed
+            .iter()
+            .find(|m| m.id == "msg-with-att")
+            .expect("message should appear in status-filtered list");
+        assert_eq!(filtered_match.attachments, vec![att]);
     }
 }

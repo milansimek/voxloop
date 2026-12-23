@@ -1123,6 +1123,8 @@ pub struct VoiceMessage {
     pub choices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<MessageLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

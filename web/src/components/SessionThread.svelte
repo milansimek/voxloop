@@ -116,7 +116,7 @@
     const count = turns.length;
     const lastTurn = count > 0 ? turns[count - 1] : null;
     const tailSignature = lastTurn
-      ? `${lastTurn.key}:${lastTurn.kind}:${lastTurn.timestamp}:${lastTurn.kind === 'agent' ? `${lastTurn.message.status}:${lastTurn.message.reply_text ?? ''}` : lastTurn.text}`
+      ? `${lastTurn.key}:${lastTurn.kind}:${lastTurn.timestamp}:${lastTurn.kind === 'agent' ? `${lastTurn.message.status}:${lastTurn.message.reply_text ?? ''}:${lastTurn.message.attachments?.length ?? 0}` : lastTurn.text}`
       : '';
     const peerChanged = currentPeer !== lastScrolledPeer;
     const grew = count > lastTurnCount;
@@ -414,7 +414,13 @@
               class:has-audio={hasAudio}
             >
               <div class="vi-chat-main">
-                <div class="vi-chat-text">{msg.spoken_text}</div>
+                {#if msg.spoken_text.trim()}
+                  <div class="vi-chat-text">{msg.spoken_text}</div>
+                {/if}
+
+                {#if msg.attachments && msg.attachments.length > 0}
+                  {@render attachmentGallery(msg.attachments, 'Captured screenshot')}
+                {/if}
 
                 {#if links.length > 0}
                   <div class="vi-links" role="group" aria-label="Attached links">

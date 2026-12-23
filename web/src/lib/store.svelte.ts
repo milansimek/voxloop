@@ -4486,6 +4486,7 @@ export class VoxLoopStore {
 
       case 'message_created': {
         const alreadyKnown = this.messages.some((m) => m.id === event.message.id);
+        const isWaiting = event.message.status === 'waiting';
         const voiceCaptureLocked = this.isVoiceCaptureLocked();
         const prevActiveMessageId = !this.activeDispatch ? (this.activeMessage?.id ?? null) : null;
         const viewingWaitingAsk = Boolean(
@@ -4498,7 +4499,7 @@ export class VoxLoopStore {
         this.upsertMessage(event.message);
         this.setUnreadCount(event.unread_count);
 
-        if (voiceCaptureLocked) {
+        if (voiceCaptureLocked || !isWaiting) {
           if (!this.activeDispatch && !this.selectedMessageId && prevActiveMessageId) {
             this.selectedMessageId = prevActiveMessageId;
           }
@@ -4516,19 +4517,18 @@ export class VoxLoopStore {
           if (
             event.message.agent_peer === this.activeThreadPeer &&
             !alreadyKnown &&
-            event.message.status === 'waiting' &&
             !viewingWaitingAsk
           ) {
             this.selectedDispatchId = null;
             this.selectedMessageId = event.message.id;
           }
-        } else if (!alreadyKnown && event.message.status === 'waiting' && !viewingWaitingAsk) {
+        } else if (!alreadyKnown && !viewingWaitingAsk) {
           this.selectedDispatchId = null;
           this.selectedMessageId = event.message.id;
         } else if (!this.activeDispatch && !viewingWaitingAsk) {
           this.selectedMessageId = event.message.id;
         }
-        if (!alreadyKnown && event.message.status === 'waiting') {
+        if (!alreadyKnown && isWaiting) {
           if (this.isActiveSpeaker && !this.nativeAndroidRuntime) {
             this.autoAcknowledgeOlderNotifications(event.message.id);
           }

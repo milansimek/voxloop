@@ -261,20 +261,30 @@
 
       <div class="vi-status-col">
         <span class="vi-status-pill {statusClass}">{statusLabel}</span>
-        <span class="vi-voice-pill">{message.voice_id}</span>
+        {#if message.voice_id}
+          <span class="vi-voice-pill">{message.voice_id}</span>
+        {/if}
       </div>
     </div>
 
-    <div class="vi-msg-body">{message.spoken_text}</div>
+    {#if message.spoken_text.trim()}
+      <div class="vi-msg-body">{message.spoken_text}</div>
+    {/if}
 
-    <AudioPlayer
-      {message}
-      {audio}
-      playbackRate={store.settings.playbackRate}
-      onCycleSpeed={() => {
-        store.cyclePlaybackRate();
-      }}
-    />
+    {#if message.attachments && message.attachments.length > 0}
+      {@render attachmentGallery(message.attachments, 'Captured screenshot')}
+    {/if}
+
+    {#if message.audio_url || message.status === 'waiting'}
+      <AudioPlayer
+        {message}
+        {audio}
+        playbackRate={store.settings.playbackRate}
+        onCycleSpeed={() => {
+          store.cyclePlaybackRate();
+        }}
+      />
+    {/if}
 
     {#if safeLinks.length > 0}
       <div class="vi-links" role="group" aria-label="Attached links">

@@ -342,7 +342,10 @@ function summarizeAttachmentsForPreview(attachments: readonly AttachmentRef[]): 
 function buildTurnPreview(turn: ConversationTurn | undefined): string | null {
   if (!turn) return null;
   if (turn.kind === 'agent') {
-    return truncatePreview(turn.message.spoken_text);
+    const textPreview = truncatePreview(turn.message.spoken_text);
+    if (textPreview) return textPreview;
+    const attSummary = summarizeAttachmentsForPreview(turn.message.attachments ?? []);
+    return attSummary ? truncatePreview(attSummary) : null;
   }
   const textPreview = truncatePreview(turn.text);
   if (textPreview) {

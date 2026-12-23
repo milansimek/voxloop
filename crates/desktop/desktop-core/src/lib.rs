@@ -49,13 +49,14 @@ pub use window_control::{
     KwinCallbackTarget, KwinFocusState, KwinScriptOperation, LaunchPlan, MAX_LAUNCH_APP_CHARS,
     MAX_WINDOW_QUERY_CHARS, WINDOW_ACTION_RESULT_PATH, WINDOW_ACTION_SSE_EVENT, WindowAction,
     WindowActionEvent, WindowActionKind, WindowActionResult, WindowScreenshotTarget,
-    X11WindowState, build_kwin_script, classify_screenshot_target, compute_screenshot_notice_rect,
-    escape_js_string, is_voxloop_window, match_allowlisted_command, match_desktop_entry,
-    match_windows, normalize_x11_window_id, parse_desktop_entry, parse_kwin_callback_payload,
-    parse_window_action_event, parse_wmctrl_lx_output, parse_xprop_active_window,
-    parse_xprop_wm_state, parse_xrandr_monitors, query_explicitly_targets_voxloop,
-    resolve_launch_plan, sanitize_launch_query, scan_xdg_desktop_entries, select_best_monitor,
-    select_best_window, select_close_target, sort_monitors,
+    X11WindowState, ScreenshotNoticeAnchor, build_kwin_script, classify_screenshot_target,
+    compute_screenshot_notice_rect, escape_js_string, is_voxloop_window, match_allowlisted_command,
+    match_desktop_entry, match_windows, normalize_x11_window_id, parse_desktop_entry,
+    parse_kwin_callback_payload, parse_window_action_event, parse_wmctrl_lx_output,
+    parse_xprop_active_window, parse_xprop_wm_state, parse_xrandr_monitors,
+    query_explicitly_targets_voxloop, resolve_launch_plan, sanitize_launch_query,
+    scan_xdg_desktop_entries, select_best_monitor, select_best_window, select_close_target,
+    sort_monitors,
 };
 
 /// Event name emitted to the frontend when Push-to-Talk starts.
@@ -72,6 +73,10 @@ pub const HUD_ACTION_EVENT: &str = "voxloop:hud-action";
 pub const NATIVE_AUDIO_LEVEL_EVENT: &str = "voxloop:native-audio-level";
 /// Event name emitted to the `"screenshot-notice"` overlay window after an agent screenshot.
 pub const SCREENSHOT_NOTICE_EVENT: &str = "voxloop:screenshot-notice";
+/// Logical width of the transparent `"screenshot-notice"` overlay window (includes shadow clearance).
+pub const SCREENSHOT_NOTICE_WIDTH: u32 = 392;
+/// Logical height of the transparent `"screenshot-notice"` overlay window (includes fly-in travel and shadow clearance).
+pub const SCREENSHOT_NOTICE_HEIGHT: u32 = 124;
 
 /// Payload emitted on [`SCREENSHOT_NOTICE_EVENT`] to show or hide the screenshot notice overlay.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

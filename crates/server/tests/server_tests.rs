@@ -132,6 +132,7 @@ fn sqlite_crud_and_audio_cache_lru_eviction() {
         voice_id: "af_heart".to_string(),
         choices: vec!["Yes".to_string(), "No".to_string()],
         links: Vec::new(),
+        attachments: Vec::new(),
         audio_hash: None,
         audio_url: None,
         duration_ms: None,
@@ -8266,6 +8267,7 @@ async fn pinned_waiting_messages_and_mark_all_read() {
             voice_id: "af_heart".to_string(),
             choices: Vec::new(),
             links: Vec::new(),
+            attachments: Vec::new(),
             audio_hash: None,
             audio_url: None,
             duration_ms: None,
@@ -11352,4 +11354,314 @@ fn short_clip_speaker_grace_allows_only_pure_chat_switches() {
         &sessions,
         now,
     ));
+}
+
+#[tokio::test]
+async fn window_action_screenshot_persists_silent_thread_message_and_broadcasts() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("shot-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer shot-secret";
+
+    // Register Linux desktop + connect live SSE stream.
+    let reg_dev = client
+        .post(format!("{base}/devices/register"))
+        .json(&RegisterDeviceRequest {
+            device_id: "linux-desk-shot".to_string(),
+            label: "Desktop Workstation".to_string(),
+            platform: "linux".to_string(),
+            app_version: Some("0.4.0".to_string()),
+            version_code: Some(71),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_dev.status(), StatusCode::OK);
+
+    let sse_resp = client
+        .get(format!("{base}/stream?device_id=linux-desk-shot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse = BufferedSseReader::new(sse_resp);
+    let (_, snap) = sse.next_named_event().await;
+    assert!(matches!(snap, StreamEvent::QueueSnapshot { .. }));
+
+    // Register an agent session with metadata and nickname so screenshot inherits it.
+    let reg_sess = client
+        .post(format!("{base}/sessions/register"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&RegisterSessionRequest {
+            peer: "agent-shot-peer".to_string(),
+            harness: HarnessKind::Claude,
+            host: "dev-box".to_string(),
+            project: "demo-app".to_string(),
+            title: Some("UI Polish".to_string()),
+            nickname: Some("Nova".to_string()),
+            listening: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_sess.status(), StatusCode::OK);
+
+    // Upload a real PNG attachment to reference from the screenshot result.
+    let png = minimal_png_bytes(120, 80);
+    let upload_resp = client
+        .post(format!("{base}/attachments"))
+        .header("sec-fetch-site", "same-origin")
+        .header(header::CONTENT_TYPE, "image/png")
+        .header("x-filename", "desktop-capture.png")
+        .body(png.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let uploaded: UploadAttachmentResponse = upload_resp.json().await.unwrap();
+
+    // 1. Successful screenshot with attachment_id + registered from_peer creates a silent Dismissed Notify message.
+    let c1 = client.clone();
+    let url = format!("{base}/desktop/window");
+    let shot_handle = tokio::spawn(async move {
+        c1.post(&url)
+            .header(header::AUTHORIZATION, auth)
+            .json(&WindowActionRequest {
+                action: "screenshot".to_string(),
+                device: None,
+                query: Some("active".to_string()),
+                from_peer: Some("agent-shot-peer".to_string()),
+                wait_ms: Some(3000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json::<WindowActionResponse>()
+            .await
+            .unwrap()
+    });
+
+    let (ev_name, ev) = sse.next_named_event().await;
+    assert_eq!(ev_name.as_deref(), Some("window_action"));
+    let shot_id = match ev {
+        StreamEvent::WindowAction(wa) => wa.id,
+        other => panic!("expected WindowAction, got {other:?}"),
+    };
+
+    let post_res = client
+        .post(format!("{base}/desktop/window/result"))
+        .header(header::ORIGIN, "tauri://localhost")
+        .json(&WindowActionResult {
+            id: shot_id.clone(),
+            ok: true,
+            message: "  Captured active window (120x80)  ".to_string(),
+            windows: None,
+            monitors: None,
+            attachment_id: Some(uploaded.id.clone()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::OK);
+
+    let shot_resp = shot_handle.await.unwrap();
+    assert!(shot_resp.ok);
+    assert_eq!(shot_resp.attachment_id.as_deref(), Some(uploaded.id.as_str()));
+
+    // Verify SSE broadcast emitted MessageCreated with unread_count == 0 and the attachment.
+    let (created_ev_name, created_ev) = sse.next_named_event().await;
+    assert_eq!(created_ev_name, None);
+    let broadcast_msg = match created_ev {
+        StreamEvent::MessageCreated {
+            message,
+            unread_count,
+        } => {
+            assert_eq!(unread_count, 0);
+            message
+        }
+        other => panic!("expected MessageCreated, got {other:?}"),
+    };
+    assert!(broadcast_msg.id.starts_with("msg-"));
+    assert_eq!(broadcast_msg.mode, MessageMode::Notify);
+    assert_eq!(broadcast_msg.status, MessageStatus::Dismissed);
+    assert_eq!(broadcast_msg.agent_peer, "agent-shot-peer");
+    assert_eq!(broadcast_msg.harness, HarnessKind::Claude);
+    assert_eq!(broadcast_msg.host, "dev-box");
+    assert_eq!(broadcast_msg.project, "demo-app");
+    assert_eq!(broadcast_msg.session_title.as_deref(), Some("UI Polish"));
+    assert_eq!(broadcast_msg.sender_nickname.as_deref(), Some("Nova"));
+    assert_eq!(broadcast_msg.spoken_text, "Captured active window (120x80)");
+    assert_eq!(broadcast_msg.voice_id, "");
+    assert_eq!(broadcast_msg.audio_hash, None);
+    assert_eq!(broadcast_msg.audio_url, None);
+    assert_eq!(broadcast_msg.duration_ms, None);
+    assert_eq!(broadcast_msg.intro_audio_url, None);
+    assert_eq!(broadcast_msg.intro_duration_ms, None);
+    assert!(broadcast_msg.replied_at.is_some());
+    assert_eq!(broadcast_msg.attachments.len(), 1);
+    assert_eq!(broadcast_msg.attachments[0].id, uploaded.id);
+    assert_eq!(broadcast_msg.attachments[0].url, uploaded.url);
+    assert_eq!(broadcast_msg.attachments[0].mime, "image/png");
+    assert_eq!(broadcast_msg.attachments[0].width, Some(120));
+    assert_eq!(broadcast_msg.attachments[0].height, Some(80));
+    assert_eq!(broadcast_msg.attachments[0].bytes, png.len() as u64);
+    assert_eq!(
+        broadcast_msg.attachments[0].filename.as_deref(),
+        Some("desktop-capture.png")
+    );
+
+    // Verify unread count remains 0 and message is persisted in GET /messages.
+    assert_eq!(state.store.count_waiting().unwrap(), 0);
+    let listed: Vec<VoiceMessage> = client
+        .get(format!("{base}/messages"))
+        .header(header::AUTHORIZATION, auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, broadcast_msg.id);
+    assert_eq!(listed[0].attachments, broadcast_msg.attachments);
+
+    // 2. Unregistered peer + blank result message falls back cleanly to HarnessKind::Other and "Captured screenshot".
+    let c2 = client.clone();
+    let url2 = format!("{base}/desktop/window");
+    let shot2_handle = tokio::spawn(async move {
+        c2.post(&url2)
+            .header(header::AUTHORIZATION, auth)
+            .json(&WindowActionRequest {
+                action: "screenshot".to_string(),
+                device: None,
+                query: None,
+                from_peer: Some("unregistered-peer".to_string()),
+                wait_ms: Some(3000),
+            })
+            .send()
+            .await
+            .unwrap()
+            .json::<WindowActionResponse>()
+            .await
+            .unwrap()
+    });
+    let (_, ev2) = sse.next_named_event().await;
+    let shot2_id = match ev2 {
+        StreamEvent::WindowAction(wa) => wa.id,
+        other => panic!("expected WindowAction, got {other:?}"),
+    };
+    client
+        .post(format!("{base}/desktop/window/result"))
+        .header(header::ORIGIN, "tauri://localhost")
+        .json(&WindowActionResult {
+            id: shot2_id,
+            ok: true,
+            message: "   ".to_string(),
+            windows: None,
+            monitors: None,
+            attachment_id: Some(uploaded.id.clone()),
+        })
+        .send()
+        .await
+        .unwrap();
+    let shot2_resp = shot2_handle.await.unwrap();
+    assert!(shot2_resp.ok);
+
+    let (ev2_name, created_ev2) = sse.next_named_event().await;
+    assert_eq!(ev2_name, None);
+    match created_ev2 {
+        StreamEvent::MessageCreated {
+            message,
+            unread_count,
+        } => {
+            assert_eq!(unread_count, 0);
+            assert_eq!(message.agent_peer, "unregistered-peer");
+            assert_eq!(message.harness, HarnessKind::Other);
+            assert_eq!(message.spoken_text, "Captured screenshot");
+            assert_eq!(message.status, MessageStatus::Dismissed);
+            assert_eq!(message.attachments.len(), 1);
+        }
+        other => panic!("expected MessageCreated, got {other:?}"),
+    }
+
+    // 3. Failed screenshot (ok=false) and non-screenshot actions (list, focus, list_monitors)
+    //    must NOT create any thread messages.
+    let before_count = state.store.list_messages(None, 50).unwrap().len();
+    assert_eq!(before_count, 2);
+
+    let non_persisting_cases: Vec<(&str, Option<&str>, bool, Option<String>)> = vec![
+        ("screenshot", Some("active"), false, Some(uploaded.id.clone())),
+        ("list", None, true, None),
+        ("focus", Some("browser"), true, None),
+        ("list_monitors", None, true, None),
+    ];
+
+    for (action, query, ok_flag, att_id) in non_persisting_cases {
+        let c = client.clone();
+        let u = format!("{base}/desktop/window");
+        let action_owned = action.to_string();
+        let query_owned = query.map(str::to_string);
+        let h = tokio::spawn(async move {
+            c.post(&u)
+                .header(header::AUTHORIZATION, auth)
+                .json(&WindowActionRequest {
+                    action: action_owned,
+                    device: None,
+                    query: query_owned,
+                    from_peer: Some("agent-shot-peer".to_string()),
+                    wait_ms: Some(3000),
+                })
+                .send()
+                .await
+                .unwrap()
+                .json::<WindowActionResponse>()
+                .await
+                .unwrap()
+        });
+
+        let (wa_name, wa_ev) = sse.next_named_event().await;
+        assert_eq!(wa_name.as_deref(), Some("window_action"));
+        let wa_id = match wa_ev {
+            StreamEvent::WindowAction(wa) => wa.id,
+            other => panic!("expected WindowAction for {action}, got {other:?}"),
+        };
+
+        client
+            .post(format!("{base}/desktop/window/result"))
+            .header(header::ORIGIN, "tauri://localhost")
+            .json(&WindowActionResult {
+                id: wa_id,
+                ok: ok_flag,
+                message: format!("result for {action}"),
+                windows: None,
+                monitors: None,
+                attachment_id: att_id,
+            })
+            .send()
+            .await
+            .unwrap();
+
+        let resp = h.await.unwrap();
+        assert_eq!(resp.ok, ok_flag);
+    }
+
+    let after_messages = state.store.list_messages(None, 50).unwrap();
+    assert_eq!(
+        after_messages.len(),
+        before_count,
+        "failed screenshot and non-screenshot actions must not create thread messages"
+    );
+    assert_eq!(state.store.count_waiting().unwrap(), 0);
 }

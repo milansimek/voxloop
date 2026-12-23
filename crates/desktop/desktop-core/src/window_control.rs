@@ -158,6 +158,18 @@ pub enum WindowScreenshotTarget {
     Window { query: String },
 }
 
+impl WindowScreenshotTarget {
+    /// Placement anchor for the screenshot notice overlay matching this capture target.
+    pub const fn notice_anchor(&self) -> ScreenshotNoticeAnchor {
+        match self {
+            Self::CurrentMonitor | Self::Monitor { .. } | Self::FullDesktop => {
+                ScreenshotNoticeAnchor::ScreenCenter
+            }
+            Self::ActiveWindow | Self::Window { .. } => ScreenshotNoticeAnchor::WindowTopCenter,
+        }
+    }
+}
+
 fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let head = input.get(..prefix.len())?;
     if head.eq_ignore_ascii_case(prefix) {
@@ -303,33 +315,54 @@ pub struct DesktopWindowInfo {
     pub height: Option<u32>,
 }
 
-/// Compute the top-left `(x, y)` coordinates for the screenshot notice bubble anchored to
-/// `target_rect = (x, y, width, height)`.
+/// Placement anchor mode for the screenshot notice overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotNoticeAnchor {
+    /// Horizontally centered on the target window and offset `44px` below its top edge
+    /// (falling back to vertically centered when the window is shorter than `bubble_h + 44`).
+    WindowTopCenter,
+    /// Centered both horizontally and vertically inside the target monitor/screen rect.
+    ScreenCenter,
+}
+
+/// Compute the top-left `(x, y)` coordinates for the screenshot notice overlay anchored to
+/// `target_rect = (x, y, width, height)` using `anchor`.
 ///
-/// Places the bubble at the top-right corner of `target_rect` inset by `24px`, falling back to
-/// horizontally centered when `target_rect.width < bubble_w + 48`. When `bounds_rect` (the
-/// containing monitor rect) is provided, clamps `(x, y)` inside `bounds_rect` inset by `12px` so
-/// the bubble never clips off-screen.
+/// - [`ScreenshotNoticeAnchor::WindowTopCenter`] centers horizontally on `target_rect` and
+///   offsets `44px` below `target_rect.y` (or centers vertically when the target window is
+///   shorter than `bubble_h + 44` so tiny windows are never overflowed).
+/// - [`ScreenshotNoticeAnchor::ScreenCenter`] centers both horizontally and vertically inside
+///   `target_rect`.
+///
+/// When `bounds_rect` (the containing monitor rect) is provided, clamps `(x, y)` inside
+/// `bounds_rect` inset by `12px` so the overlay never clips off-screen.
 pub fn compute_screenshot_notice_rect(
     target_rect: (i32, i32, u32, u32),
     bounds_rect: Option<(i32, i32, u32, u32)>,
     bubble_w: u32,
     bubble_h: u32,
+    anchor: ScreenshotNoticeAnchor,
 ) -> (i32, i32) {
-    const TARGET_INSET: i64 = 24;
+    const WINDOW_TOP_OFFSET: i64 = 44;
     const BOUNDS_INSET: i64 = 12;
 
-    let (tx, ty, tw, _th) = target_rect;
+    let (tx, ty, tw, th) = target_rect;
     let bw_i64 = i64::from(bubble_w);
     let bh_i64 = i64::from(bubble_h);
     let tw_i64 = i64::from(tw);
+    let th_i64 = i64::from(th);
 
-    let mut x = if tw_i64 >= bw_i64 + TARGET_INSET * 2 {
-        i64::from(tx) + tw_i64 - bw_i64 - TARGET_INSET
-    } else {
-        i64::from(tx) + (tw_i64 - bw_i64) / 2
+    let mut x = i64::from(tx) + (tw_i64 - bw_i64) / 2;
+    let mut y = match anchor {
+        ScreenshotNoticeAnchor::WindowTopCenter => {
+            if th_i64 >= bh_i64 + WINDOW_TOP_OFFSET {
+                i64::from(ty) + WINDOW_TOP_OFFSET
+            } else {
+                i64::from(ty) + (th_i64 - bh_i64) / 2
+            }
+        }
+        ScreenshotNoticeAnchor::ScreenCenter => i64::from(ty) + (th_i64 - bh_i64) / 2,
     };
-    let mut y = i64::from(ty) + TARGET_INSET;
 
     if let Some((bx, by, bounds_w, bounds_h)) = bounds_rect {
         let min_x = i64::from(bx) + BOUNDS_INSET;
@@ -2804,42 +2837,149 @@ DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 
     }
 
     #[test]
-    fn computes_screenshot_notice_rect_for_standard_narrow_and_clamped_monitors() {
-        // Standard window: top-right inset by 24px inside target rect.
+    fn maps_screenshot_targets_to_expected_notice_anchors() {
         assert_eq!(
-            compute_screenshot_notice_rect((100, 200, 1200, 800), Some((0, 0, 1920, 1080)), 360, 74),
-            (100 + 1200 - 360 - 24, 200 + 24)
+            WindowScreenshotTarget::CurrentMonitor.notice_anchor(),
+            ScreenshotNoticeAnchor::ScreenCenter
+        );
+        assert_eq!(
+            WindowScreenshotTarget::Monitor {
+                selector: "DP-2".to_string()
+            }
+            .notice_anchor(),
+            ScreenshotNoticeAnchor::ScreenCenter
+        );
+        assert_eq!(
+            WindowScreenshotTarget::FullDesktop.notice_anchor(),
+            ScreenshotNoticeAnchor::ScreenCenter
+        );
+        assert_eq!(
+            WindowScreenshotTarget::ActiveWindow.notice_anchor(),
+            ScreenshotNoticeAnchor::WindowTopCenter
+        );
+        assert_eq!(
+            WindowScreenshotTarget::Window {
+                query: "firefox".to_string()
+            }
+            .notice_anchor(),
+            ScreenshotNoticeAnchor::WindowTopCenter
+        );
+    }
+
+    #[test]
+    fn computes_screenshot_notice_rect_for_window_top_center_and_screen_center() {
+        let w = crate::SCREENSHOT_NOTICE_WIDTH;
+        let h = crate::SCREENSHOT_NOTICE_HEIGHT;
+        let landscape = (0, 0, 1920, 1080);
+        let portrait = (3840, 0, 2160, 3840);
+
+        // Standard window: horizontally centered on target window, 44px below top edge.
+        assert_eq!(
+            compute_screenshot_notice_rect(
+                (100, 200, 1200, 800),
+                Some(landscape),
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (100 + (1200 - w as i32) / 2, 200 + 44)
         );
 
-        // Narrow window (< bubble_w + 48): horizontally centered on target rect.
+        // Narrow window: still horizontally centered on target window, 44px below top edge.
         assert_eq!(
-            compute_screenshot_notice_rect((500, 300, 200, 400), Some((0, 0, 1920, 1080)), 360, 74),
-            (500 + (200 - 360) / 2, 324)
+            compute_screenshot_notice_rect(
+                (500, 300, 200, 400),
+                Some(landscape),
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (500 + (200 - w as i32) / 2, 300 + 44)
         );
 
-        // Portrait 2160x3840 monitor at x=3840, y=0: full-monitor target places at top-right inset 24px.
-        let portrait_bounds = (3840, 0, 2160, 3840);
+        // Tiny/short window (height < h + 44): centered vertically over the window so it does not
+        // overflow below the window.
         assert_eq!(
-            compute_screenshot_notice_rect(portrait_bounds, Some(portrait_bounds), 360, 74),
-            (3840 + 2160 - 360 - 24, 24)
+            compute_screenshot_notice_rect(
+                (500, 300, 200, 100),
+                Some(landscape),
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (500 + (200 - w as i32) / 2, 300 + (100 - h as i32) / 2)
         );
 
-        // Window extending off right/top edge of portrait 2160x3840 monitor at x=3840, y=0 gets clamped inset by 12px.
+        // Tiny window near top-left edge gets clamped inside monitor bounds inset by 12px.
         assert_eq!(
-            compute_screenshot_notice_rect((5800, -40, 600, 400), Some(portrait_bounds), 360, 74),
-            (3840 + 2160 - 360 - 12, 12)
+            compute_screenshot_notice_rect(
+                (0, 0, 150, 80),
+                Some(landscape),
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (12, 12)
+        );
+
+        // Full landscape monitor: ScreenCenter places horizontally and vertically centered.
+        assert_eq!(
+            compute_screenshot_notice_rect(
+                landscape,
+                Some(landscape),
+                w,
+                h,
+                ScreenshotNoticeAnchor::ScreenCenter,
+            ),
+            ((1920 - w as i32) / 2, (1080 - h as i32) / 2)
+        );
+
+        // Full portrait 2160x3840 monitor at x=3840, y=0: ScreenCenter places dead center on that monitor.
+        assert_eq!(
+            compute_screenshot_notice_rect(
+                portrait,
+                Some(portrait),
+                w,
+                h,
+                ScreenshotNoticeAnchor::ScreenCenter,
+            ),
+            (3840 + (2160 - w as i32) / 2, (3840 - h as i32) / 2)
+        );
+
+        // Window extending off right/top edge of portrait monitor gets clamped inset by 12px.
+        assert_eq!(
+            compute_screenshot_notice_rect(
+                (5800, -40, 600, 400),
+                Some(portrait),
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (3840 + 2160 - w as i32 - 12, 12)
         );
 
         // Window extending off left/bottom edge of portrait monitor gets clamped inset by 12px.
         assert_eq!(
-            compute_screenshot_notice_rect((3700, 3820, 200, 200), Some(portrait_bounds), 360, 74),
-            (3840 + 12, 3840 - 74 - 12)
+            compute_screenshot_notice_rect(
+                (3700, 3820, 200, 200),
+                Some(portrait),
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (3840 + 12, 3840 - h as i32 - 12)
         );
 
         // Without monitor bounds, raw placement is preserved without clamping.
         assert_eq!(
-            compute_screenshot_notice_rect((-50, -30, 600, 400), None, 360, 74),
-            (-50 + 600 - 360 - 24, -30 + 24)
+            compute_screenshot_notice_rect(
+                (-50, -30, 600, 400),
+                None,
+                w,
+                h,
+                ScreenshotNoticeAnchor::WindowTopCenter,
+            ),
+            (-50 + (600 - w as i32) / 2, -30 + 44)
         );
     }
 
@@ -2879,18 +3019,18 @@ DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 
         let pos_js = build_kwin_script(
             &KwinScriptOperation::PositionWindowByTitle {
                 title: "VoxLoop Screenshot Notice".to_string(),
-                x: 5616,
-                y: 24,
-                width: 360,
-                height: 74,
+                x: 4724,
+                y: 1858,
+                width: crate::SCREENSHOT_NOTICE_WIDTH,
+                height: crate::SCREENSHOT_NOTICE_HEIGHT,
             },
             &cb,
         );
         assert!(pos_js.contains("var targetTitle = \"VoxLoop Screenshot Notice\";"));
-        assert!(pos_js.contains("var targetX = 5616;"));
-        assert!(pos_js.contains("var targetY = 24;"));
-        assert!(pos_js.contains("var targetW = 360;"));
-        assert!(pos_js.contains("var targetH = 74;"));
+        assert!(pos_js.contains("var targetX = 4724;"));
+        assert!(pos_js.contains("var targetY = 1858;"));
+        assert!(pos_js.contains(&format!("var targetW = {};", crate::SCREENSHOT_NOTICE_WIDTH)));
+        assert!(pos_js.contains(&format!("var targetH = {};", crate::SCREENSHOT_NOTICE_HEIGHT)));
         assert!(pos_js.contains("String(w.caption || \"\") === targetTitle"));
         assert!(!pos_js.contains("indexOf(\"voxloop\")"));
         assert!(pos_js.contains("matched.keepAbove = true;"));

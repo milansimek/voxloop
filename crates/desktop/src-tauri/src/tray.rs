@@ -43,8 +43,7 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const RECORDING_HUD_WINDOW_LABEL: &str = "recording-hud";
 pub const SCREENSHOT_NOTICE_WINDOW_LABEL: &str = "screenshot-notice";
 pub const SCREENSHOT_NOTICE_WINDOW_TITLE: &str = "VoxLoop Screenshot Notice";
-pub const SCREENSHOT_NOTICE_WIDTH: u32 = 360;
-pub const SCREENSHOT_NOTICE_HEIGHT: u32 = 74;
+pub use voxloop_desktop_core::{SCREENSHOT_NOTICE_HEIGHT, SCREENSHOT_NOTICE_WIDTH};
 const RECORDING_HUD_PILL_TITLE: &str = "VoxLoop HUD — Pill";
 const RECORDING_HUD_COMPACT_TITLE: &str = "VoxLoop HUD — Compact";
 
@@ -1937,7 +1936,8 @@ pub fn init_recording_hud_window(app: &AppHandle, initial_mode: RecordingIndicat
 }
 
 /// Initialize the hidden `"screenshot-notice"` overlay window as non-focusable
-/// and sized to `360×74` so its first map never hits GTK3's `200×200` empty-child fallback.
+/// and sized to `SCREENSHOT_NOTICE_WIDTH×SCREENSHOT_NOTICE_HEIGHT` (`392×124`) so its first map
+/// never hits GTK3's `200×200` empty-child fallback.
 pub fn init_screenshot_notice_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window(SCREENSHOT_NOTICE_WINDOW_LABEL) else {
         return;

@@ -117,7 +117,7 @@ pub struct AskArgs {
     #[arg(long, value_name = "MULT")]
     pub speed: Option<f32>,
 
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long)]
     pub peer: Option<String>,
 
@@ -159,7 +159,7 @@ pub struct NotifyArgs {
     #[arg(long, value_name = "MULT")]
     pub speed: Option<f32>,
 
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long)]
     pub peer: Option<String>,
 
@@ -216,7 +216,7 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct ListenArgs {
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long)]
     pub peer: Option<String>,
 
@@ -253,7 +253,7 @@ pub struct VoicesArgs {
 
 #[derive(Debug, Args)]
 pub struct WhoamiArgs {
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long)]
     pub peer: Option<String>,
 
@@ -311,7 +311,7 @@ pub struct OpenArgs {
     #[arg(long, value_name = "TEXT")]
     pub label: Option<String>,
 
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long)]
     pub peer: Option<String>,
 
@@ -326,7 +326,7 @@ pub struct TvArgs {
     #[arg(long, global = true, value_name = "DEVICE")]
     pub device: Option<String>,
 
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long, global = true)]
     pub peer: Option<String>,
 
@@ -514,7 +514,7 @@ pub struct WindowArgs {
     #[arg(long, global = true, value_name = "DEVICE")]
     pub device: Option<String>,
 
-    /// Override detected agent peer name
+    /// Override detected agent peer name (or set VOXLOOP_PEER)
     #[arg(long, global = true)]
     pub peer: Option<String>,
 

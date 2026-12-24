@@ -50,18 +50,70 @@ pub struct ContextOverrides<'a> {
 pub fn detect_context(overrides: ContextOverrides<'_>) -> AgentContext {
     let session = detect_session();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let cache_path = session_projects_cache_path();
-    let detected_project = resolve_stable_project(&session, &cwd, cache_path.as_deref());
-    build_agent_context(session, detected_project, detect_hostname(), overrides)
+    let project_cache_path = session_projects_cache_path();
+    let detected_project = resolve_stable_project(&session, &cwd, project_cache_path.as_deref());
+    let env_peer = non_empty_env("VOXLOOP_PEER");
+    let peer_cache_path = session_peers_cache_path();
+    let resolved_peer = resolve_stable_peer(
+        &session,
+        overrides.peer,
+        env_peer.as_deref(),
+        peer_cache_path.as_deref(),
+    );
+    build_agent_context(
+        session,
+        detected_project,
+        detect_hostname(),
+        ContextOverrides {
+            peer: resolved_peer.as_deref(),
+            project: overrides.project,
+            voice: overrides.voice,
+        },
+    )
 }
 
 const MAX_CACHED_SESSION_PROJECTS: usize = 256;
+const MAX_CACHED_SESSION_PEERS: usize = 256;
+
+fn session_cache_path(filename: &str) -> Option<PathBuf> {
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("voxloop").join(filename));
+    }
+    non_empty_env("HOME").map(|home| PathBuf::from(home).join(".cache/voxloop").join(filename))
+}
 
 fn session_projects_cache_path() -> Option<PathBuf> {
-    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(xdg).join("voxloop/session-projects.json"));
+    session_cache_path("session-projects.json")
+}
+
+fn session_peers_cache_path() -> Option<PathBuf> {
+    session_cache_path("session-peers.json")
+}
+
+fn read_cache_map(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_bounded_cache(path: &Path, cache: &mut BTreeMap<String, String>, max_entries: usize) {
+    while cache.len() > max_entries {
+        if let Some(first_key) = cache.keys().next().cloned() {
+            cache.remove(&first_key);
+        } else {
+            break;
+        }
     }
-    non_empty_env("HOME").map(|home| PathBuf::from(home).join(".cache/voxloop/session-projects.json"))
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(serialized) = serde_json::to_string(cache) {
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, serialized).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
 }
 
 /// Resolve a stable project name for this session so changing working directories inside
@@ -95,35 +147,84 @@ fn resolve_stable_project(
     let key = format!("{harness}:{sid}");
 
     if let Some(path) = cache_path {
-        let mut cache: BTreeMap<String, String> = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut cache = read_cache_map(path);
         if let Some(existing) = cache.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
             return existing.to_string();
         }
         let project = detect_project_name(process_cwd);
         cache.insert(key, project.clone());
-        while cache.len() > MAX_CACHED_SESSION_PROJECTS {
-            if let Some(first_key) = cache.keys().next().cloned() {
-                cache.remove(&first_key);
-            } else {
-                break;
-            }
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(serialized) = serde_json::to_string(&cache) {
-            let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-            if std::fs::write(&tmp, serialized).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+        write_bounded_cache(path, &mut cache, MAX_CACHED_SESSION_PROJECTS);
         return project;
     }
 
     detect_project_name(process_cwd)
+}
+
+fn peer_matches_harness(peer: &str, detected_harness: HarnessKind) -> bool {
+    harness_from_peer_prefix(peer).is_none_or(|h| h == detected_harness)
+}
+
+/// Resolve the effective peer override for this session, caching explicit same-harness
+/// overrides per `(harness, session_id)` so subsequent subcommands without `--peer`
+/// (e.g. `voxloop window screenshot`) stay attached to the same thread.
+///
+/// Cross-harness guard: when a parent session (e.g. Antigravity) passes `--peer opencode-foo`
+/// on behalf of another harness, the mismatching prefix prevents polluting the parent's
+/// cached peer.
+fn resolve_stable_peer(
+    session: &DetectedSession,
+    flag_peer: Option<&str>,
+    env_peer: Option<&str>,
+    cache_path: Option<&Path>,
+) -> Option<String> {
+    let explicit_peer = flag_peer
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_peer_name)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env_peer
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_peer_name)
+                .filter(|s| !s.is_empty())
+        });
+
+    let detected_harness = session.harness.unwrap_or(HarnessKind::Other);
+    let sid = session
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(peer) = explicit_peer {
+        if let (Some(sid), Some(path)) = (sid, cache_path)
+            && peer_matches_harness(&peer, detected_harness)
+        {
+            let key = format!("{}:{sid}", detected_harness.as_str());
+            let mut cache = read_cache_map(path);
+            if cache.get(&key).map(String::as_str) != Some(peer.as_str()) {
+                cache.insert(key, peer.clone());
+                write_bounded_cache(path, &mut cache, MAX_CACHED_SESSION_PEERS);
+            }
+        }
+        return Some(peer);
+    }
+
+    let (Some(sid), Some(path)) = (sid, cache_path) else {
+        return None;
+    };
+
+    let key = format!("{}:{sid}", detected_harness.as_str());
+    let cache = read_cache_map(path);
+    cache
+        .get(&key)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_peer_name)
+        .filter(|s| !s.is_empty())
+        .filter(|cached| peer_matches_harness(cached, detected_harness))
 }
 
 fn harness_from_peer_prefix(peer: &str) -> Option<HarnessKind> {
@@ -993,6 +1094,195 @@ mod tests {
             resolve_stable_project(&agy_session, &other_repo, Some(&cache_file)),
             "game"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stable_peer_remembers_same_harness_override_per_session() {
+        let base = std::env::temp_dir().join(format!(
+            "voxloop-stable-peer-same-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_file = base.join("session-peers.json");
+
+        let opencode_session = DetectedSession {
+            harness: Some(HarnessKind::Opencode),
+            session_id: Some("ses_d1234567".to_string()),
+            title: None,
+            cwd: None,
+        };
+
+        // First call with explicit --peer caches it.
+        let first_peer = resolve_stable_peer(
+            &opencode_session,
+            Some("opencode-custom"),
+            None,
+            Some(&cache_file),
+        );
+        assert_eq!(first_peer.as_deref(), Some("opencode-custom"));
+
+        // Subsequent call in the same session without --peer reuses the cached peer.
+        let second_peer =
+            resolve_stable_peer(&opencode_session, None, None, Some(&cache_file));
+        assert_eq!(second_peer.as_deref(), Some("opencode-custom"));
+
+        let ctx = build_agent_context(
+            opencode_session,
+            "my-repo".to_string(),
+            "devbox".to_string(),
+            ContextOverrides {
+                peer: second_peer.as_deref(),
+                project: None,
+                voice: None,
+            },
+        );
+        assert_eq!(ctx.agent_peer, "opencode-custom");
+        assert_eq!(ctx.harness, HarnessKind::Opencode);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stable_peer_cross_harness_guard_prevents_parent_cache_pollution() {
+        let base = std::env::temp_dir().join(format!(
+            "voxloop-stable-peer-cross-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_file = base.join("session-peers.json");
+
+        let agy_session = DetectedSession {
+            harness: Some(HarnessKind::Agy),
+            session_id: Some("c658f340-test".to_string()),
+            title: Some("Parent Session".to_string()),
+            cwd: None,
+        };
+
+        // Calling with another harness's prefix still uses it for this call,
+        // but must NOT persist it under the Agy session key.
+        let explicit = resolve_stable_peer(
+            &agy_session,
+            Some("opencode-custom"),
+            None,
+            Some(&cache_file),
+        );
+        assert_eq!(explicit.as_deref(), Some("opencode-custom"));
+        assert!(!cache_file.exists());
+
+        // Subsequent Agy call without --peer still derives its own agy-... peer.
+        let fallback = resolve_stable_peer(&agy_session, None, None, Some(&cache_file));
+        assert!(fallback.is_none());
+
+        // Even if the cache file somehow contains a mismatched-harness peer, reads ignore it.
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            &cache_file,
+            r#"{"agy:c658f340-test":"opencode-polluted"}"#,
+        )
+        .unwrap();
+        assert!(resolve_stable_peer(&agy_session, None, None, Some(&cache_file)).is_none());
+
+        let ctx = build_agent_context(
+            agy_session,
+            "my-repo".to_string(),
+            "devbox".to_string(),
+            ContextOverrides {
+                peer: fallback.as_deref(),
+                project: None,
+                voice: None,
+            },
+        );
+        assert_eq!(ctx.agent_peer, "agy-my-repo-c658");
+        assert_eq!(ctx.harness, HarnessKind::Agy);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stable_peer_explicit_override_and_env_update_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "voxloop-stable-peer-update-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_file = base.join("session-peers.json");
+
+        let opencode_session = DetectedSession {
+            harness: Some(HarnessKind::Opencode),
+            session_id: Some("ses_update99".to_string()),
+            title: None,
+            cwd: None,
+        };
+
+        // VOXLOOP_PEER env populates the cache when no --peer flag is given.
+        assert_eq!(
+            resolve_stable_peer(
+                &opencode_session,
+                None,
+                Some("opencode-alpha"),
+                Some(&cache_file),
+            )
+            .as_deref(),
+            Some("opencode-alpha")
+        );
+        assert_eq!(
+            resolve_stable_peer(&opencode_session, None, None, Some(&cache_file)).as_deref(),
+            Some("opencode-alpha")
+        );
+
+        // Explicit --peer beats env and overwrites the cached value.
+        assert_eq!(
+            resolve_stable_peer(
+                &opencode_session,
+                Some("opencode-beta"),
+                Some("opencode-alpha"),
+                Some(&cache_file),
+            )
+            .as_deref(),
+            Some("opencode-beta")
+        );
+        assert_eq!(
+            resolve_stable_peer(&opencode_session, None, None, Some(&cache_file)).as_deref(),
+            Some("opencode-beta")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stable_peer_without_session_id_never_reads_or_writes_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "voxloop-stable-peer-nosid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cache_file = base.join("session-peers.json");
+
+        let no_sid_session = DetectedSession {
+            harness: Some(HarnessKind::Opencode),
+            session_id: None,
+            title: None,
+            cwd: None,
+        };
+
+        assert_eq!(
+            resolve_stable_peer(
+                &no_sid_session,
+                Some("opencode-custom"),
+                None,
+                Some(&cache_file),
+            )
+            .as_deref(),
+            Some("opencode-custom")
+        );
+        assert!(!cache_file.exists());
+
+        // Even if a cache file exists, a session without session_id never reads from it.
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&cache_file, r#"{"opencode:":"opencode-custom"}"#).unwrap();
+        assert!(resolve_stable_peer(&no_sid_session, None, None, Some(&cache_file)).is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

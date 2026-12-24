@@ -63,6 +63,7 @@
     manualRecording: false,
     isTtsPlaying: false,
     playingMessageId: null,
+    playingAgentLabel: null,
     liveTargetPeer: null,
     liveTargetLabel: null,
     liveTargetLocked: false,
@@ -925,11 +926,31 @@
     }
   });
 
-  const isAgentSpeaking = $derived(
-    audio.isOutputActive ||
-      audio.currentPhase === 'awaiting_body' ||
-      (store.nativeAndroidRuntime && nativeState.isTtsPlaying),
+  const isWebAudioSpeaking = $derived(
+    audio.isOutputActive || audio.currentPhase === 'awaiting_body',
   );
+  const isNativeAndroidSpeaking = $derived(
+    store.nativeAndroidRuntime && nativeState.isTtsPlaying,
+  );
+  const isAgentSpeaking = $derived(isWebAudioSpeaking || isNativeAndroidSpeaking);
+  const speakingAgentLabel = $derived.by((): string | null => {
+    if (!isAgentSpeaking) return null;
+    const playingId =
+      (isWebAudioSpeaking ? audio.currentMessageId : null) ??
+      (isNativeAndroidSpeaking ? nativeState.playingMessageId : null);
+    if (playingId) {
+      const msg = store.getMessageById(playingId);
+      if (msg) {
+        const label = formatMessageSenderLabel(msg).trim();
+        if (label) return label;
+      }
+    }
+    if (isNativeAndroidSpeaking) {
+      const nativeLabel = nativeState.playingAgentLabel?.trim();
+      if (nativeLabel) return nativeLabel;
+    }
+    return null;
+  });
   const queuedAudioCount = $derived(audio.queueIds.length);
   const isHandsFreeActive = $derived(
     vad.phase === 'speaking' ||
@@ -976,6 +997,7 @@
           ...nativeState,
           isTtsPlaying: false,
           playingMessageId: null,
+          playingAgentLabel: null,
         };
       }
     }
@@ -1389,6 +1411,7 @@
     <Header
       {store}
       {isAgentSpeaking}
+      {speakingAgentLabel}
       {queuedAudioCount}
       onStopPlayback={stopAgentPlayback}
     />

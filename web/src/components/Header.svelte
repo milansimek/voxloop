@@ -11,11 +11,13 @@
   let {
     store,
     isAgentSpeaking = false,
+    speakingAgentLabel = null,
     queuedAudioCount = 0,
     onStopPlayback,
   }: {
     store: VoxLoopStore;
     isAgentSpeaking?: boolean;
+    speakingAgentLabel?: string | null;
     queuedAudioCount?: number;
     onStopPlayback?: () => void;
   } = $props();
@@ -67,6 +69,17 @@
       ? 'Keep screen on: On (click to turn off)'
       : 'Keep screen on: Off (click to keep display awake)',
   );
+
+  const cleanSpeakingAgentLabel = $derived(speakingAgentLabel?.trim() || null);
+
+  const stopTtsAriaLabel = $derived.by(() => {
+    const base = cleanSpeakingAgentLabel
+      ? `Stop ${cleanSpeakingAgentLabel} speaking`
+      : 'Stop speaking';
+    return queuedAudioCount > 0 ? `${base} and clear ${queuedAudioCount} queued` : base;
+  });
+
+  const stopTtsTitle = $derived(`${stopTtsAriaLabel} (Esc)`);
 
   function cycleTheme() {
     store.updateSettings({ theme: themeMeta.next });
@@ -287,12 +300,8 @@
         type="button"
         class="vi-pill-btn vi-stop-tts-pill"
         data-no-drag
-        aria-label={queuedAudioCount > 0
-          ? `Stop speaking and clear ${queuedAudioCount} queued`
-          : 'Stop speaking'}
-        title={queuedAudioCount > 0
-          ? `Stop speaking and clear ${queuedAudioCount} queued (Esc)`
-          : 'Stop speaking (Esc)'}
+        aria-label={stopTtsAriaLabel}
+        title={stopTtsTitle}
         onclick={() => onStopPlayback?.()}
       >
         <svg
@@ -305,6 +314,10 @@
         >
           <rect x="2" y="2" width="8" height="8" rx="1.5" />
         </svg>
+        {#if cleanSpeakingAgentLabel}
+          <span class="vi-stop-tts-agent">{cleanSpeakingAgentLabel}</span>
+          <span class="vi-stop-tts-sep" aria-hidden="true">·</span>
+        {/if}
         <span class="vi-stop-tts-label">Stop</span>
         {#if queuedAudioCount > 0}
           <span class="vi-stop-tts-queue">+{queuedAudioCount}</span>
@@ -723,6 +736,7 @@
     font-weight: 620;
     gap: 4px;
     flex-shrink: 0;
+    min-width: 0;
   }
 
   .vi-stop-tts-pill:hover {
@@ -735,11 +749,29 @@
     flex-shrink: 0;
   }
 
+  .vi-stop-tts-agent {
+    max-width: 120px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .vi-stop-tts-sep {
+    flex-shrink: 0;
+    opacity: 0.65;
+  }
+
+  .vi-stop-tts-label {
+    flex-shrink: 0;
+  }
+
   .vi-stop-tts-queue {
     font-size: 10px;
     font-weight: 650;
     font-variant-numeric: tabular-nums;
     opacity: 0.9;
+    flex-shrink: 0;
   }
 
   @media (min-width: 521px) and (max-width: 767px) {
@@ -792,6 +824,10 @@
 
     .vi-speaker-suffix {
       display: none;
+    }
+
+    .vi-stop-tts-agent {
+      max-width: 96px;
     }
   }
 
@@ -859,6 +895,10 @@
 
     .vi-speaker-suffix {
       display: none;
+    }
+
+    .vi-stop-tts-agent {
+      max-width: 72px;
     }
   }
 
@@ -987,6 +1027,13 @@
     .vi-icon-btn :global(svg) {
       width: 13px;
       height: 13px;
+    }
+  }
+
+  @media (max-width: 380px) {
+    .vi-stop-tts-agent,
+    .vi-stop-tts-sep {
+      display: none;
     }
   }
 </style>

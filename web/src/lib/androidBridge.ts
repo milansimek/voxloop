@@ -44,6 +44,7 @@ export interface NativeAndroidLiveState {
   manualRecording: boolean;
   isTtsPlaying: boolean;
   playingMessageId: string | null;
+  playingAgentLabel: string | null;
   liveTargetPeer?: string | null;
   liveTargetLabel?: string | null;
   liveTargetLocked?: boolean;
@@ -225,6 +226,10 @@ export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveSt
     typeof parsed.playingMessageId === 'string' && parsed.playingMessageId.trim()
       ? parsed.playingMessageId.trim()
       : null;
+  const playingAgentLabel =
+    typeof parsed.playingAgentLabel === 'string' && parsed.playingAgentLabel.trim()
+      ? parsed.playingAgentLabel.trim()
+      : null;
   const liveTargetPeer =
     typeof parsed.liveTargetPeer === 'string' && parsed.liveTargetPeer.trim()
       ? parsed.liveTargetPeer.trim()
@@ -253,6 +258,7 @@ export function parseAndroidNativeStateDetail(raw: unknown): NativeAndroidLiveSt
     manualRecording: asBool(parsed.manualRecording, false),
     isTtsPlaying: asBool(parsed.isTtsPlaying, false),
     playingMessageId,
+    playingAgentLabel,
     liveTargetPeer,
     liveTargetLabel,
     liveTargetLocked,

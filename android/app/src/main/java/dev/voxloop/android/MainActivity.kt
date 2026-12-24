@@ -624,7 +624,12 @@ class MainActivity : AppCompatActivity() {
         when {
             state.isPlayingTts -> {
                 btnQuickStopCancel.setText(R.string.action_stop_short)
-                btnQuickStopCancel.contentDescription = getString(R.string.action_stop_speaking)
+                val speaker = state.activePlayingAgentLabel()
+                btnQuickStopCancel.contentDescription = if (speaker != null) {
+                    "Stop $speaker speaking"
+                } else {
+                    getString(R.string.action_stop_speaking)
+                }
                 btnQuickStopCancel.visibility = View.VISIBLE
             }
             (state.alwaysListening && state.vadPhase == VadPhase.SPEAKING) || state.transcribing -> {

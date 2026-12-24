@@ -530,4 +530,55 @@ class VoxLoopStateBusTest {
             pinnedListening.copy(alwaysListening = false, pinnedLabel = null).statusSummary(),
         )
     }
+
+    @Test
+    fun ttsSpeakingLabelsAndBridgeSnapshotUsePlayingAgentLabelWithCleanFallback() {
+        val base = VoxLoopServiceState(
+            serviceRunning = true,
+            connected = true,
+            alwaysListening = true,
+            vadPhase = VadPhase.ECHO_GATED,
+            isPlayingTts = true,
+            playingMessageId = "msg-99",
+            playingAgentLabel = "  Claude Game  ",
+        )
+
+        assertEquals("Claude Game", base.activePlayingAgentLabel())
+        assertEquals("Claude Game speaking", base.compactBarLabel())
+        assertEquals("Claude Game speaking…", base.statusSummary())
+        assertEquals(
+            "Hands-free VAD active (3.0s silence)",
+            base.compactBarSubtitle(isConfigured = true, silenceTimeoutMs = 3_000L),
+        )
+
+        val namedJson = org.json.JSONObject(base.toNativeBridgeSnapshot().toJsonString())
+        assertEquals(true, namedJson.getBoolean("isTtsPlaying"))
+        assertEquals("msg-99", namedJson.getString("playingMessageId"))
+        assertEquals("Claude Game", namedJson.getString("playingAgentLabel"))
+
+        // Null and blank playingAgentLabel fall back cleanly to generic labels and JSON null.
+        val nullLabel = base.copy(playingAgentLabel = null)
+        assertNull(nullLabel.activePlayingAgentLabel())
+        assertEquals("Agent Speaking", nullLabel.compactBarLabel())
+        assertEquals("Speaking agent message…", nullLabel.statusSummary())
+        val nullJson = org.json.JSONObject(nullLabel.toNativeBridgeSnapshot().toJsonString())
+        assertTrue(nullJson.has("playingAgentLabel"))
+        assertTrue(nullJson.isNull("playingAgentLabel"))
+
+        val blankLabel = base.copy(playingAgentLabel = "   ")
+        assertNull(blankLabel.activePlayingAgentLabel())
+        assertEquals("Agent Speaking", blankLabel.compactBarLabel())
+        assertEquals("Speaking agent message…", blankLabel.statusSummary())
+        val blankJson = org.json.JSONObject(blankLabel.toNativeBridgeSnapshot().toJsonString())
+        assertTrue(blankJson.has("playingAgentLabel"))
+        assertTrue(blankJson.isNull("playingAgentLabel"))
+
+        // When TTS stops, stale playingAgentLabel is excluded from snapshot and active helper.
+        val stopped = base.copy(isPlayingTts = false, playingAgentLabel = "Stale Agent")
+        assertNull(stopped.activePlayingAgentLabel())
+        val stoppedJson = org.json.JSONObject(stopped.toNativeBridgeSnapshot().toJsonString())
+        assertEquals(false, stoppedJson.getBoolean("isTtsPlaying"))
+        assertTrue(stoppedJson.has("playingAgentLabel"))
+        assertTrue(stoppedJson.isNull("playingAgentLabel"))
+    }
 }

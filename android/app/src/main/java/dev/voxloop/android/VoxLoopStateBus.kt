@@ -123,6 +123,7 @@ data class NativeBridgeStateSnapshot(
     val manualRecording: Boolean,
     val isTtsPlaying: Boolean,
     val playingMessageId: String?,
+    val playingAgentLabel: String? = null,
     val liveTargetPeer: String? = null,
     val liveTargetLabel: String? = null,
     val liveTargetLocked: Boolean = false,
@@ -138,6 +139,7 @@ data class NativeBridgeStateSnapshot(
             .put("manualRecording", manualRecording)
             .put("isTtsPlaying", isTtsPlaying)
             .put("playingMessageId", playingMessageId ?: JSONObject.NULL)
+            .put("playingAgentLabel", playingAgentLabel ?: JSONObject.NULL)
             .put("liveTargetPeer", liveTargetPeer ?: JSONObject.NULL)
             .put("liveTargetLabel", liveTargetLabel ?: JSONObject.NULL)
             .put("liveTargetLocked", liveTargetLocked)
@@ -167,6 +169,7 @@ data class VoxLoopServiceState(
     val transcribing: Boolean = false,
     val isPlayingTts: Boolean = false,
     val playingMessageId: String? = null,
+    val playingAgentLabel: String? = null,
     val isActiveSpeaker: Boolean = false,
     val dndEnabled: Boolean = false,
     val unreadCount: Int = 0,
@@ -185,6 +188,11 @@ data class VoxLoopServiceState(
     fun activePinnedDisplayLabel(): String? {
         val peer = pinnedPeer?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return pinnedLabel?.trim()?.takeIf { it.isNotEmpty() } ?: peer
+    }
+
+    fun activePlayingAgentLabel(): String? {
+        if (!isPlayingTts) return null
+        return playingAgentLabel?.trim()?.takeIf { it.isNotEmpty() }
     }
 
     fun toNativeBridgeSnapshot(): NativeBridgeStateSnapshot {
@@ -213,6 +221,7 @@ data class VoxLoopServiceState(
             manualRecording = manualRecording,
             isTtsPlaying = isPlayingTts,
             playingMessageId = if (isPlayingTts) playingMessageId else null,
+            playingAgentLabel = activePlayingAgentLabel(),
             liveTargetPeer = normalizedLivePeer,
             liveTargetLabel = normalizedLiveLabel,
             liveTargetLocked = liveTargetLocked && normalizedLivePeer != null,
@@ -225,7 +234,7 @@ data class VoxLoopServiceState(
     fun statusSummary(): String = when {
         !serviceRunning -> "Service stopped"
         manualRecording -> "Recording push-to-talk…"
-        isPlayingTts -> "Speaking agent message…"
+        isPlayingTts -> activePlayingAgentLabel()?.let { "$it speaking…" } ?: "Speaking agent message…"
         transcribing -> "Transcribing…"
         webMicActive -> "Web mic active · Hands-free paused"
         micForegroundBlocked -> "Open VoxLoop to restore background mic"
@@ -266,7 +275,7 @@ data class VoxLoopServiceState(
 
     fun compactBarLabel(): String = when {
         manualRecording -> "Recording PTT…"
-        isPlayingTts -> "Agent Speaking"
+        isPlayingTts -> activePlayingAgentLabel()?.let { "$it speaking" } ?: "Agent Speaking"
         transcribing -> "Sending…"
         webMicActive -> "Web mic active"
         micForegroundBlocked -> "Tap to restore mic"

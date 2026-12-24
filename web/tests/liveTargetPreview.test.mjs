@@ -841,4 +841,40 @@ describe('Live early target detection & manual quick-pick override', () => {
     assert.equal(setAndroidNativePinnedTarget('agent-beta', 'Beta', 'voxloop'), true);
     assert.equal(clearAndroidNativePinnedTarget(), true);
   });
+
+  it('parses playingAgentLabel from Android native state and defaults cleanly to null when absent', () => {
+    const withLabel = parseAndroidNativeStateDetail({
+      isAlwaysListening: true,
+      vadPhase: 'IDLE',
+      transcribing: false,
+      manualRecording: false,
+      isTtsPlaying: true,
+      playingMessageId: 'msg-123',
+      playingAgentLabel: '  Worker Alpha  ',
+    });
+    assert.equal(withLabel?.playingMessageId, 'msg-123');
+    assert.equal(withLabel?.playingAgentLabel, 'Worker Alpha');
+
+    const withoutLabel = parseAndroidNativeStateDetail({
+      isAlwaysListening: false,
+      vadPhase: 'IDLE',
+      transcribing: false,
+      manualRecording: false,
+      isTtsPlaying: true,
+      playingMessageId: 'msg-124',
+    });
+    assert.equal(withoutLabel?.playingMessageId, 'msg-124');
+    assert.equal(withoutLabel?.playingAgentLabel, null);
+
+    const blankLabel = parseAndroidNativeStateDetail({
+      isAlwaysListening: false,
+      vadPhase: 'IDLE',
+      transcribing: false,
+      manualRecording: false,
+      isTtsPlaying: true,
+      playingMessageId: 'msg-125',
+      playingAgentLabel: '   ',
+    });
+    assert.equal(blankLabel?.playingAgentLabel, null);
+  });
 });

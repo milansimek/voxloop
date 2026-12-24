@@ -229,6 +229,8 @@ class VoxLoopForegroundService : Service() {
     @Volatile private var lastConfiguredServerUrl: String = ""
     private val pendingPopoverLock = Any()
     private val pendingPopoverMessages = LinkedHashMap<String, BubblePopoverMessage>()
+    private val messageAgentLabelsLock = Any()
+    private val messageAgentLabels = LinkedHashMap<String, String>()
     private val stickyRouter = StickyConversationRouter(STICKY_TARGET_TTL_MS)
     private val alertNotificationId = AtomicInteger(2000)
 
@@ -425,10 +427,12 @@ class VoxLoopForegroundService : Service() {
                         fields = mapOf("playing" to playing),
                     )
                 }
+                val agentLabel = if (playing) resolvePlayingAgentLabel(messageId) else null
                 VoxLoopStateBus.update {
                     it.copy(
                         isPlayingTts = playing,
                         playingMessageId = if (playing) messageId else null,
+                        playingAgentLabel = agentLabel,
                     )
                 }
                 if (playing && messageId != null) {
@@ -559,6 +563,7 @@ class VoxLoopForegroundService : Service() {
                 ) {
                     notifyAutoAckTracker.clear()
                     prefs.clearPinnedTarget()
+                    clearMessageAgentLabels()
                 }
                 lastConfiguredServerUrl = currentServerUrl
                 cachedDefaultTarget = null
@@ -605,6 +610,7 @@ class VoxLoopForegroundService : Service() {
                 notifyAutoAckTracker.clear()
                 prefs.clearPinnedTarget()
                 syncPinnedTargetFromPrefs()
+                clearMessageAgentLabels()
                 lastConfiguredServerUrl = ""
             }
             promoteToForeground(includeMicrophone = false, trigger = "unconfigured")
@@ -737,6 +743,7 @@ class VoxLoopForegroundService : Service() {
         webMicActive.set(false)
         removeAllTempBalOverlays()
         clearPendingPopovers()
+        clearMessageAgentLabels()
         clearLiveTargetTracking()
         hideFloatingBubbleImmediate()
         manualRecordingRequested.set(false)
@@ -1059,14 +1066,26 @@ class VoxLoopForegroundService : Service() {
             ttsPlayer.clearAll()
             ourTtsPlaying.set(false)
             vadRecorder.setTtsPlaying(false)
-            VoxLoopStateBus.update { it.copy(isPlayingTts = false, playingMessageId = null) }
+            VoxLoopStateBus.update {
+                it.copy(
+                    isPlayingTts = false,
+                    playingMessageId = null,
+                    playingAgentLabel = null,
+                )
+            }
             mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = null) }
         } else {
             removePendingPopover(currentId)
             ttsPlayer.cancelMessage(currentId)
             ourTtsPlaying.set(false)
             vadRecorder.setTtsPlaying(false)
-            VoxLoopStateBus.update { it.copy(isPlayingTts = false, playingMessageId = null) }
+            VoxLoopStateBus.update {
+                it.copy(
+                    isPlayingTts = false,
+                    playingMessageId = null,
+                    playingAgentLabel = null,
+                )
+            }
             mainHandler.post { floatingBubble?.dismissReplyPopover(messageId = currentId) }
         }
         emitDiagnosticAsync(
@@ -2289,6 +2308,64 @@ class VoxLoopForegroundService : Service() {
             ?: session.project?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    private fun resolveMessageDisplayLabel(msg: JSONObject): String? {
+        val peer = optNonNullString(msg, "agent_peer")
+        val sessionLabel = peer.takeIf { it.isNotEmpty() }?.let { targetPeer ->
+            cachedSessions.firstOrNull { it.peer == targetPeer }?.let(::resolveSessionDisplayLabel)
+        }
+        return optNonNullString(msg, "sender_nickname").ifEmpty { null }
+            ?: optNonNullString(msg, "session_title").ifEmpty { null }
+            ?: sessionLabel
+            ?: optNonNullString(msg, "project").ifEmpty { null }
+            ?: peer.ifEmpty { null }
+    }
+
+    private fun rememberMessageAgentLabel(messageId: String, label: String?) {
+        val id = messageId.trim()
+        val cleanLabel = label?.trim()
+        if (id.isEmpty() || cleanLabel.isNullOrEmpty()) return
+        synchronized(messageAgentLabelsLock) {
+            messageAgentLabels.remove(id)
+            messageAgentLabels[id] = cleanLabel
+            while (messageAgentLabels.size > MAX_MESSAGE_AGENT_LABELS) {
+                val oldestKey = messageAgentLabels.entries.iterator().next().key
+                messageAgentLabels.remove(oldestKey)
+            }
+        }
+    }
+
+    private fun clearMessageAgentLabels() {
+        synchronized(messageAgentLabelsLock) {
+            messageAgentLabels.clear()
+        }
+    }
+
+    private fun resolvePlayingAgentLabel(messageId: String?): String? {
+        val id = messageId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val tracked = waitingMessages[id]
+        if (tracked != null) {
+            val sessionLabel = tracked.agentPeer.takeIf { it.isNotBlank() }?.let { peer ->
+                cachedSessions.firstOrNull { it.peer == peer }?.let(::resolveSessionDisplayLabel)
+            }
+            val fromTracked = tracked.displayLabel.trim().takeIf { it.isNotEmpty() && it != tracked.agentPeer }
+                ?: sessionLabel
+                ?: tracked.displayLabel.trim().takeIf { it.isNotEmpty() }
+                ?: tracked.agentPeer.trim().takeIf { it.isNotEmpty() }
+            if (fromTracked != null) {
+                rememberMessageAgentLabel(id, fromTracked)
+                return fromTracked
+            }
+        }
+        val cached = synchronized(messageAgentLabelsLock) {
+            messageAgentLabels[id]
+        }
+        if (!cached.isNullOrBlank()) {
+            val upgraded = cachedSessions.firstOrNull { it.peer == cached }?.let(::resolveSessionDisplayLabel)
+            return upgraded ?: cached
+        }
+        return null
+    }
+
     private fun handleQueueSnapshot(json: JSONObject) {
         refreshCachedSessionsAsync(force = true)
         val previousReceivedAt = waitingMessages.mapValues { it.value.receivedAtElapsedMs }
@@ -2297,13 +2374,16 @@ class VoxLoopForegroundService : Service() {
         val messages = json.optJSONArray("messages") ?: JSONArray()
         for (i in 0 until messages.length()) {
             val msg = messages.optJSONObject(i) ?: continue
+            val id = optNonNullString(msg, "id")
+            if (id.isNotEmpty()) {
+                rememberMessageAgentLabel(id, resolveMessageDisplayLabel(msg))
+            }
             val msgPeer = optNonNullString(msg, "agent_peer")
             if (msgPeer.isNotEmpty()) {
                 recordSessionInteraction(msgPeer, parseOptionalIsoMillis(optNonNullString(msg, "created_at")))
                 recordSessionInteraction(msgPeer, parseOptionalIsoMillis(optNonNullString(msg, "replied_at")))
             }
             if (optNonNullString(msg, "status") == "waiting") {
-                val id = optNonNullString(msg, "id")
                 trackWaitingMessage(
                     msg = msg,
                     receivedAtElapsedMs = previousReceivedAt[id] ?: snapshotElapsedMs,
@@ -2378,6 +2458,8 @@ class VoxLoopForegroundService : Service() {
         val msg = json.optJSONObject("message") ?: return
         val id = optNonNullString(msg, "id")
         if (id.isEmpty()) return
+        val resolvedDisplayLabel = resolveMessageDisplayLabel(msg)
+        rememberMessageAgentLabel(id, resolvedDisplayLabel)
         val agentPeer = optNonNullString(msg, "agent_peer")
         if (agentPeer.isNotEmpty()) {
             recordSessionInteraction(agentPeer, parseIsoMillis(optNonNullString(msg, "created_at")))
@@ -2413,10 +2495,7 @@ class VoxLoopForegroundService : Service() {
                 prefs.bubbleReplyPopoverEnabled &&
                 state.floatingBubbleVisible
             ) {
-                val senderLabel = optNonNullString(msg, "sender_nickname")
-                    .ifEmpty { optNonNullString(msg, "session_title") }
-                    .ifEmpty { optNonNullString(msg, "agent_peer") }
-                    .ifEmpty { "Agent" }
+                val senderLabel = resolvedDisplayLabel ?: "Agent"
                 val links = parseMessageLinks(msg.optJSONArray("links"))
                 val pausedForMedia = shouldPlay &&
                     prefs.pauseDuringMediaPlayback &&
@@ -2508,9 +2587,8 @@ class VoxLoopForegroundService : Service() {
         if (id.isEmpty()) return null
         val mode = optNonNullString(msg, "mode").ifEmpty { "notify" }
         val peer = optNonNullString(msg, "agent_peer")
-        val displayLabel = optNonNullString(msg, "sender_nickname")
-            .ifEmpty { optNonNullString(msg, "session_title") }
-            .ifEmpty { peer }
+        val displayLabel = resolveMessageDisplayLabel(msg).orEmpty()
+        rememberMessageAgentLabel(id, displayLabel)
         val createdAtMs = parseIsoMillis(optNonNullString(msg, "created_at"))
         val tracked = TrackedWaitingMessage(
             id = id,
@@ -4269,6 +4347,7 @@ class VoxLoopForegroundService : Service() {
         private const val SESSIONS_CACHE_TTL_MS = 15_000L
         private const val QUICK_PICK_LIMIT = 3
         private const val MAX_PENDING_POPOVER_MESSAGES = 32
+        private const val MAX_MESSAGE_AGENT_LABELS = 128
         private val VAD_RECOVERY_BACKOFF_MS = longArrayOf(1_500L, 3_000L, 5_000L, 10_000L)
         private const val DEFAULT_DISPATCH_SOURCE = "voxloop"
         const val STICKY_TARGET_TTL_MS = StickyConversationRouter.STICKY_TARGET_TTL_MS

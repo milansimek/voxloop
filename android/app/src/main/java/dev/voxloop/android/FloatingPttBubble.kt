@@ -527,7 +527,11 @@ class FloatingPttBubble(
                 hideCameraButton()
                 val bounds = currentScreenBounds()
                 val cancelPlacement = computeBelowCancelPlacement(bounds)
-                showCancelButton(cancelPlacement, mode)
+                showCancelButton(
+                    placement = cancelPlacement,
+                    mode = mode,
+                    playingAgentLabel = state.activePlayingAgentLabel(),
+                )
             }
             SecondaryActionMode.NONE -> {
                 if (cancelButtonView != null || cameraButtonView != null) {
@@ -592,11 +596,16 @@ class FloatingPttBubble(
     private fun showCancelButton(
         placement: BubbleCancelPlacement,
         mode: SecondaryActionMode,
+        playingAgentLabel: String? = null,
     ) {
         cancelButtonPlacement = placement
         cancelButtonMode = mode
         val accessibilityLabel = if (mode == SecondaryActionMode.TTS_STOP) {
-            "Stop agent speech"
+            if (!playingAgentLabel.isNullOrBlank()) {
+                "Stop $playingAgentLabel speaking"
+            } else {
+                "Stop agent speech"
+            }
         } else {
             "Cancel recording"
         }
@@ -1813,13 +1822,21 @@ private class FloatingBubbleButtonView(
         }
 
         val nextPinned = !state.pinnedPeer.isNullOrBlank()
-        if (nextPinned != isPinned) {
-            isPinned = nextPinned
-            contentDescription = if (isPinned) {
-                "VoxLoop Push-to-Talk (Pinned to ${state.activePinnedDisplayLabel()})"
-            } else {
-                "VoxLoop Push-to-Talk"
+        isPinned = nextPinned
+        val nextContentDescription = when {
+            nextMode == BubbleVisualMode.AGENT_SPEAKING -> {
+                val speaker = state.activePlayingAgentLabel()
+                if (speaker != null) {
+                    "VoxLoop Push-to-Talk ($speaker speaking)"
+                } else {
+                    "VoxLoop Push-to-Talk (Agent speaking)"
+                }
             }
+            nextPinned -> "VoxLoop Push-to-Talk (Pinned to ${state.activePinnedDisplayLabel()})"
+            else -> "VoxLoop Push-to-Talk"
+        }
+        if (contentDescription != nextContentDescription) {
+            contentDescription = nextContentDescription
         }
 
         if (nextMode != mode) {

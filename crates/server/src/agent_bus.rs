@@ -378,7 +378,11 @@ pub(crate) fn normalized_dedupe_title(title: Option<&str>) -> Option<String> {
 
 pub(crate) fn agent_bus_candidate_rank(
     s: &RoutableSession,
+    has_explicit_nickname: bool,
+    has_explicit_voice: bool,
 ) -> (
+    bool,
+    bool,
     bool,
     DateTime<Utc>,
     bool,
@@ -391,6 +395,8 @@ pub(crate) fn agent_bus_candidate_rank(
         .map_or(s.last_seen_at, |ts| ts.max(s.last_seen_at));
     (
         s.listening,
+        has_explicit_nickname,
+        has_explicit_voice,
         freshest,
         s.last_interaction_at.is_some(),
         s.last_seen_at,
@@ -459,7 +465,8 @@ fn merge_duplicate_sessions(
         match (a.source, b.source) {
             (SessionSource::Voxloop, SessionSource::AgentBus) => a.listening || !b.listening,
             (SessionSource::AgentBus, SessionSource::Voxloop) => a.listening && !b.listening,
-            _ => agent_bus_candidate_rank(&a) >= agent_bus_candidate_rank(&b),
+            _ => agent_bus_candidate_rank(&a, false, false)
+                >= agent_bus_candidate_rank(&b, false, false),
         }
     } else if a_is_native_backed && b.source == SessionSource::AgentBus {
         // Keep canonical native-backed sessions primary over shadow agent-bus peers.
@@ -477,7 +484,7 @@ fn merge_duplicate_sessions(
     {
         !b.listening && a.listening && !has_voxloop_identity(&b) && has_voxloop_identity(&a)
     } else {
-        agent_bus_candidate_rank(&a) >= agent_bus_candidate_rank(&b)
+        agent_bus_candidate_rank(&a, false, false) >= agent_bus_candidate_rank(&b, false, false)
     };
 
     let (mut primary, secondary) = if a_is_primary { (a, b) } else { (b, a) };

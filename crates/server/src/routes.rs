@@ -3571,49 +3571,95 @@ struct ListSessionsQuery {
     refresh: Option<String>,
 }
 
-fn is_protected_agent_bus_peer(
+fn explicit_nickname_override(
+    peer: &str,
+    nickname_overrides: &BTreeMap<String, String>,
+) -> Option<String> {
+    nickname_overrides
+        .get(peer.trim())
+        .and_then(|v| sanitize_nickname(Some(v)))
+}
+
+fn has_explicit_voice_override(peer: &str, voice_overrides: &BTreeMap<String, String>) -> bool {
+    voice_overrides
+        .get(peer.trim())
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn effective_peer_nickname_lower(
     session: &RoutableSession,
     nickname_overrides: &BTreeMap<String, String>,
+) -> Option<String> {
+    explicit_nickname_override(&session.peer, nickname_overrides)
+        .or_else(|| sanitize_nickname(session.nickname.as_deref()))
+        .map(|n| n.to_ascii_lowercase())
+}
+
+fn rank_agent_bus_candidate<'a>(
+    session: &'a RoutableSession,
+    nickname_overrides: &BTreeMap<String, String>,
     voice_overrides: &BTreeMap<String, String>,
-) -> bool {
-    let peer = session.peer.trim();
-    nickname_overrides.contains_key(peer)
-        || sanitize_nickname(session.nickname.as_deref()).is_some()
-        || voice_overrides.contains_key(peer)
-        || session.last_voice_id.is_some()
+) -> (
+    bool,
+    bool,
+    bool,
+    DateTime<Utc>,
+    bool,
+    DateTime<Utc>,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<&'a str>,
+) {
+    agent_bus_candidate_rank(
+        session,
+        explicit_nickname_override(&session.peer, nickname_overrides).is_some(),
+        has_explicit_voice_override(&session.peer, voice_overrides),
+    )
 }
 
 /// Filter shadow `agent-bus`-only duplicate peers out of a merged session list while
-/// keeping every canonical native VoxLoop session, every explicitly configured or
-/// VoxLoop-speaking `agent-bus` peer, every distinct `agent-bus` peer, and the single
-/// best candidate when multiple `agent-bus`-only peers share a `(harness, host, suffix)`.
+/// keeping every canonical native VoxLoop session, every `agent-bus` peer with a
+/// distinct explicit user nickname override, every distinct `agent-bus` peer, and
+/// the single best candidate when multiple `agent-bus`-only peers share a
+/// `(harness, host, suffix)` or `(harness, host, non-generic title)`.
 pub fn dedupe_shadow_agent_bus_peers(
     sessions: Vec<RoutableSession>,
     nickname_overrides: &BTreeMap<String, String>,
     voice_overrides: &BTreeMap<String, String>,
 ) -> Vec<RoutableSession> {
+    type DedupeKey = (&'static str, String, String);
+
     let mut canonical_peers: HashSet<String> = HashSet::new();
-    let mut canonical_suffix_keys: HashSet<(&'static str, String, String)> = HashSet::new();
-    let mut canonical_title_keys: HashSet<(&'static str, String, String)> = HashSet::new();
+    let mut canonical_suffix_nicknames: HashMap<DedupeKey, HashSet<String>> = HashMap::new();
+    let mut canonical_title_nicknames: HashMap<DedupeKey, HashSet<String>> = HashMap::new();
 
     for session in &sessions {
         if session.source != SessionSource::Voxloop {
             continue;
         }
         canonical_peers.insert(session.peer.trim().to_string());
+        let canonical_nick = effective_peer_nickname_lower(session, nickname_overrides);
         if let Some(host) = normalized_host(&session.host) {
             if let Some(suffix) = extract_session_hex_suffix(&session.peer) {
-                canonical_suffix_keys.insert((session.harness.as_str(), host.clone(), suffix));
+                let entry = canonical_suffix_nicknames
+                    .entry((session.harness.as_str(), host.clone(), suffix))
+                    .or_default();
+                if let Some(ref nick) = canonical_nick {
+                    entry.insert(nick.clone());
+                }
             }
             if let Some(title) = normalized_dedupe_title(session.title.as_deref()) {
-                canonical_title_keys.insert((session.harness.as_str(), host, title));
+                let entry = canonical_title_nicknames
+                    .entry((session.harness.as_str(), host, title))
+                    .or_default();
+                if let Some(nick) = canonical_nick {
+                    entry.insert(nick);
+                }
             }
         }
     }
 
     let mut kept: Vec<RoutableSession> = Vec::with_capacity(sessions.len());
-    let mut protected_suffix_keys: HashSet<(&'static str, String, String)> = HashSet::new();
-    let mut unprotected_bus: Vec<RoutableSession> = Vec::new();
+    let mut bus_candidates: Vec<RoutableSession> = Vec::new();
 
     for session in sessions {
         if session.source == SessionSource::Voxloop {
@@ -3626,60 +3672,143 @@ pub fn dedupe_shadow_agent_bus_peers(
             continue;
         }
 
-        if is_protected_agent_bus_peer(&session, nickname_overrides, voice_overrides) {
-            if let (Some(host), Some(suffix)) = (
-                normalized_host(&session.host),
-                extract_session_hex_suffix(&session.peer),
-            ) {
-                protected_suffix_keys.insert((session.harness.as_str(), host, suffix));
+        if let Some(host) = normalized_host(&session.host) {
+            let suffix_match = extract_session_hex_suffix(&session.peer).and_then(|suffix| {
+                canonical_suffix_nicknames.get(&(session.harness.as_str(), host.clone(), suffix))
+            });
+            let title_match = normalized_dedupe_title(session.title.as_deref()).and_then(|title| {
+                canonical_title_nicknames.get(&(session.harness.as_str(), host, title))
+            });
+
+            if suffix_match.is_some() || title_match.is_some() {
+                let is_distinct_override = explicit_nickname_override(peer, nickname_overrides)
+                    .map(|n| n.to_ascii_lowercase())
+                    .is_some_and(|override_lower| {
+                        let matches_suffix_nick =
+                            suffix_match.is_some_and(|nicks| nicks.contains(&override_lower));
+                        let matches_title_nick =
+                            title_match.is_some_and(|nicks| nicks.contains(&override_lower));
+                        !matches_suffix_nick && !matches_title_nick
+                    });
+
+                if !is_distinct_override {
+                    continue;
+                }
             }
-            kept.push(session);
-            continue;
+        }
+
+        bus_candidates.push(session);
+    }
+
+    let n = bus_candidates.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(parent, a);
+        let rb = uf_find(parent, b);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let mut seen_by_peer: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut seen_by_suffix: HashMap<DedupeKey, usize> = HashMap::new();
+    let mut seen_by_title: HashMap<DedupeKey, usize> = HashMap::new();
+
+    for (idx, session) in bus_candidates.iter().enumerate() {
+        let peer_key = session.peer.trim().to_string();
+        if let Some(&prev) = seen_by_peer.get(&peer_key) {
+            uf_union(&mut parent, prev, idx);
+        } else {
+            seen_by_peer.insert(peer_key, idx);
         }
 
         if let Some(host) = normalized_host(&session.host) {
-            if let Some(suffix) = extract_session_hex_suffix(&session.peer)
-                && canonical_suffix_keys.contains(&(session.harness.as_str(), host.clone(), suffix))
-            {
-                continue;
+            if let Some(suffix) = extract_session_hex_suffix(&session.peer) {
+                let key = (session.harness.as_str(), host.clone(), suffix);
+                if let Some(&prev) = seen_by_suffix.get(&key) {
+                    uf_union(&mut parent, prev, idx);
+                } else {
+                    seen_by_suffix.insert(key, idx);
+                }
             }
-            if let Some(title) = normalized_dedupe_title(session.title.as_deref())
-                && canonical_title_keys.contains(&(session.harness.as_str(), host, title))
-            {
-                continue;
+            if let Some(title) = normalized_dedupe_title(session.title.as_deref()) {
+                let key = (session.harness.as_str(), host, title);
+                if let Some(&prev) = seen_by_title.get(&key) {
+                    uf_union(&mut parent, prev, idx);
+                } else {
+                    seen_by_title.insert(key, idx);
+                }
             }
         }
-
-        unprotected_bus.push(session);
     }
 
-    let mut best_bus_by_suffix: HashMap<(&'static str, String, String), RoutableSession> =
-        HashMap::new();
-    for session in unprotected_bus {
-        if let (Some(host), Some(suffix)) = (
-            normalized_host(&session.host),
-            extract_session_hex_suffix(&session.peer),
-        ) {
-            let key = (session.harness.as_str(), host, suffix);
-            if protected_suffix_keys.contains(&key) {
-                continue;
-            }
-            match best_bus_by_suffix.entry(key) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(session);
-                }
-                std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if agent_bus_candidate_rank(&session) > agent_bus_candidate_rank(slot.get()) {
-                        slot.insert(session);
+    let mut groups: HashMap<usize, Vec<RoutableSession>> = HashMap::new();
+    for (idx, session) in bus_candidates.into_iter().enumerate() {
+        let root = uf_find(&mut parent, idx);
+        groups.entry(root).or_default().push(session);
+    }
+
+    for group in groups.into_values() {
+        if group.len() == 1 {
+            kept.extend(group);
+            continue;
+        }
+
+        let any_explicit_override = group
+            .iter()
+            .any(|s| explicit_nickname_override(&s.peer, nickname_overrides).is_some());
+
+        if any_explicit_override {
+            let distinct_nicks: HashSet<String> = group
+                .iter()
+                .filter_map(|s| effective_peer_nickname_lower(s, nickname_overrides))
+                .collect();
+            if distinct_nicks.len() >= 2 {
+                let mut best_by_nick: HashMap<String, RoutableSession> = HashMap::new();
+                for session in group {
+                    if let Some(nick) = effective_peer_nickname_lower(&session, nickname_overrides)
+                    {
+                        match best_by_nick.entry(nick) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(session);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                if rank_agent_bus_candidate(
+                                    &session,
+                                    nickname_overrides,
+                                    voice_overrides,
+                                ) > rank_agent_bus_candidate(
+                                    slot.get(),
+                                    nickname_overrides,
+                                    voice_overrides,
+                                ) {
+                                    slot.insert(session);
+                                }
+                            }
+                        }
                     }
                 }
+                kept.extend(best_by_nick.into_values());
+                continue;
             }
-        } else {
-            kept.push(session);
+        }
+
+        if let Some(best) = group.into_iter().max_by(|a, b| {
+            rank_agent_bus_candidate(a, nickname_overrides, voice_overrides).cmp(
+                &rank_agent_bus_candidate(b, nickname_overrides, voice_overrides),
+            )
+        }) {
+            kept.push(best);
         }
     }
 
-    kept.extend(best_bus_by_suffix.into_values());
     sort_merged_sessions(&mut kept);
     kept
 }
@@ -3718,13 +3847,14 @@ async fn load_merged_sessions_with_bus(
         .iter()
         .map(|s| s.peer.trim().to_string())
         .collect();
-    let (merge_bus, protected_bus): (Vec<_>, Vec<_>) = bus_sessions.into_iter().partition(|s| {
+    let (merge_bus, deferred_bus): (Vec<_>, Vec<_>) = bus_sessions.into_iter().partition(|s| {
         let peer = s.peer.trim();
         standalone_peers.contains(peer)
-            || !is_protected_agent_bus_peer(s, &overrides, &voice_overrides)
+            || (explicit_nickname_override(peer, &overrides).is_none()
+                && !has_explicit_voice_override(peer, &voice_overrides))
     });
     let mut merged = merge_sessions(standalone, merge_bus);
-    merged.extend(protected_bus);
+    merged.extend(deferred_bus);
     merged = dedupe_shadow_agent_bus_peers(merged, &overrides, &voice_overrides);
     let friendly_names_enabled = effective_friendly_names_enabled(state);
     resolve_session_nicknames(&mut merged, &overrides, friendly_names_enabled);
@@ -5152,5 +5282,244 @@ mod tests {
         assert!(peers.contains(&"claude-game-2a58"));
         assert!(peers.contains(&"claude-films-2a58"));
         assert!(!peers.contains(&"claude-world-2a58"));
+    }
+
+    #[test]
+    fn dedupe_drops_agent_bus_shadow_despite_historical_voice_or_voice_override() {
+        let now = Utc::now();
+        let canonical = make_session(
+            "claude-mobile-designer",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Mobile designer 3D"),
+            SessionSource::Voxloop,
+            true,
+            now,
+        );
+        let mut shadow = make_session(
+            "claude-mobile-designer-fcc3",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Mobile designer 3D"),
+            SessionSource::AgentBus,
+            false,
+            now + ChronoDuration::seconds(10),
+        );
+        shadow.last_voice_id = Some("bm_george".to_string());
+
+        let mut voice_overrides = BTreeMap::new();
+        voice_overrides.insert(
+            "claude-mobile-designer-fcc3".to_string(),
+            "bm_george".to_string(),
+        );
+
+        let deduped = dedupe_shadow_agent_bus_peers(
+            vec![canonical, shadow],
+            &BTreeMap::new(),
+            &voice_overrides,
+        );
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert_eq!(peers, vec!["claude-mobile-designer"]);
+    }
+
+    #[test]
+    fn dedupe_drops_agent_bus_shadow_with_identical_nickname_but_keeps_distinct_override() {
+        let now = Utc::now();
+        let mut canonical = make_session(
+            "claude-game-2a58",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Game Project"),
+            SessionSource::Voxloop,
+            true,
+            now,
+        );
+        canonical.nickname = Some("Game".to_string());
+
+        let mut identical_nick_shadow = make_session(
+            "claude-java-rpg-2a58",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Game Project"),
+            SessionSource::AgentBus,
+            true,
+            now + ChronoDuration::seconds(5),
+        );
+        identical_nick_shadow.nickname = Some("Game".to_string());
+        identical_nick_shadow.last_voice_id = Some("bm_george".to_string());
+
+        let same_override_shadow = make_session(
+            "claude-rpg-copy-2a58",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Game Project"),
+            SessionSource::AgentBus,
+            true,
+            now + ChronoDuration::seconds(8),
+        );
+
+        let distinct_override_peer = make_session(
+            "claude-custom-2a58",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Game Project"),
+            SessionSource::AgentBus,
+            true,
+            now,
+        );
+
+        let mut nickname_overrides = BTreeMap::new();
+        // Case-insensitive match with canonical nickname "Game" -> still a shadow, must drop.
+        nickname_overrides.insert("claude-rpg-copy-2a58".to_string(), "game".to_string());
+        // Distinct explicit user nickname override -> must be preserved.
+        nickname_overrides.insert(
+            "claude-custom-2a58".to_string(),
+            "Custom Alias".to_string(),
+        );
+
+        let deduped = dedupe_shadow_agent_bus_peers(
+            vec![
+                canonical,
+                identical_nick_shadow,
+                same_override_shadow,
+                distinct_override_peer,
+            ],
+            &nickname_overrides,
+            &BTreeMap::new(),
+        );
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.contains(&"claude-game-2a58"));
+        assert!(peers.contains(&"claude-custom-2a58"));
+        assert!(!peers.contains(&"claude-java-rpg-2a58"));
+        assert!(!peers.contains(&"claude-rpg-copy-2a58"));
+    }
+
+    #[test]
+    fn dedupe_collapses_multiple_agent_bus_only_peers_sharing_title_to_best() {
+        let now = Utc::now();
+        let mut live_peer = make_session(
+            "claude-commerce-sync",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Commerce integration"),
+            SessionSource::AgentBus,
+            true,
+            now,
+        );
+        live_peer.last_voice_id = Some("bm_george".to_string());
+
+        let idle_shadow = make_session(
+            "claude-mobile-designer-8f36",
+            HarnessKind::Claude,
+            "devbox",
+            Some("  commerce   integration  "),
+            SessionSource::AgentBus,
+            false,
+            now + ChronoDuration::seconds(30),
+        );
+
+        // Two listening peers sharing a title where one has an explicit voice override -> override wins.
+        let voice_pinned = make_session(
+            "claude-billing-api",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Billing API"),
+            SessionSource::AgentBus,
+            true,
+            now,
+        );
+        let newer_unpinned = make_session(
+            "claude-billing-api-9c12",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Billing API"),
+            SessionSource::AgentBus,
+            true,
+            now + ChronoDuration::seconds(20),
+        );
+
+        // Two AgentBus peers sharing a title with DISTINCT explicit user nickname overrides -> both kept.
+        let custom_a = make_session(
+            "claude-studio-a",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Design Studio"),
+            SessionSource::AgentBus,
+            true,
+            now,
+        );
+        let custom_b = make_session(
+            "claude-studio-b",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Design Studio"),
+            SessionSource::AgentBus,
+            true,
+            now,
+        );
+        let studio_unconfigured_shadow = make_session(
+            "claude-studio-4d1a",
+            HarnessKind::Claude,
+            "devbox",
+            Some("Design Studio"),
+            SessionSource::AgentBus,
+            true,
+            now + ChronoDuration::seconds(5),
+        );
+
+        // Generic titles ("workspace") must NOT collapse distinct AgentBus-only peers.
+        let generic_a = make_session(
+            "claude-alpha-1111",
+            HarnessKind::Claude,
+            "devbox",
+            Some("workspace"),
+            SessionSource::AgentBus,
+            true,
+            now,
+        );
+        let generic_b = make_session(
+            "claude-beta-2222",
+            HarnessKind::Claude,
+            "devbox",
+            Some("workspace"),
+            SessionSource::AgentBus,
+            false,
+            now,
+        );
+
+        let mut nickname_overrides = BTreeMap::new();
+        nickname_overrides.insert("claude-studio-a".to_string(), "Lead".to_string());
+        nickname_overrides.insert("claude-studio-b".to_string(), "Reviewer".to_string());
+
+        let mut voice_overrides = BTreeMap::new();
+        voice_overrides.insert("claude-billing-api".to_string(), "af_heart".to_string());
+
+        let deduped = dedupe_shadow_agent_bus_peers(
+            vec![
+                live_peer,
+                idle_shadow,
+                voice_pinned,
+                newer_unpinned,
+                custom_a,
+                custom_b,
+                studio_unconfigured_shadow,
+                generic_a,
+                generic_b,
+            ],
+            &nickname_overrides,
+            &voice_overrides,
+        );
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert_eq!(peers.len(), 6, "unexpected deduped peers: {peers:?}");
+        assert!(peers.contains(&"claude-commerce-sync"));
+        assert!(!peers.contains(&"claude-mobile-designer-8f36"));
+        assert!(peers.contains(&"claude-billing-api"));
+        assert!(!peers.contains(&"claude-billing-api-9c12"));
+        assert!(peers.contains(&"claude-studio-a"));
+        assert!(peers.contains(&"claude-studio-b"));
+        assert!(!peers.contains(&"claude-studio-4d1a"));
+        assert!(peers.contains(&"claude-alpha-1111"));
+        assert!(peers.contains(&"claude-beta-2222"));
     }
 }

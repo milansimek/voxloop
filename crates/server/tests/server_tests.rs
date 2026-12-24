@@ -11846,3 +11846,223 @@ async fn merged_sessions_dedupe_suppresses_shadow_agent_bus_peers_and_blocks_rou
             .any(|c| c.session.peer == "claude-films-2a58" || c.session.peer == "claude-world-2a58")
     );
 }
+
+#[tokio::test]
+async fn merged_sessions_dedupe_handles_historical_voices_same_nickname_and_title_only_bus_duplicates() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("dedupe-live-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config).unwrap();
+
+    // 1. Canonical VoxLoop peer for "Mobile designer 3D"
+    state
+        .store
+        .upsert_session(&RegisterSessionRequest {
+            peer: "claude-mobile-designer".to_string(),
+            harness: HarnessKind::Claude,
+            host: "devbox".to_string(),
+            project: "mobile-designer".to_string(),
+            title: Some("Mobile designer 3D".to_string()),
+            nickname: None,
+            listening: true,
+        })
+        .unwrap();
+    let _waiter_mobile = state.acquire_session_waiter("claude-mobile-designer").unwrap();
+
+    // 2. Canonical VoxLoop peer for "Game Project" with nickname "Game"
+    state
+        .store
+        .upsert_session(&RegisterSessionRequest {
+            peer: "claude-game-2a58".to_string(),
+            harness: HarnessKind::Claude,
+            host: "devbox".to_string(),
+            project: "game".to_string(),
+            title: Some("Game Project".to_string()),
+            nickname: Some("Game".to_string()),
+            listening: true,
+        })
+        .unwrap();
+    let _waiter_game = state.acquire_session_waiter("claude-game-2a58").unwrap();
+
+    // Seed historical last_voice_id in SQLite for shadow & AgentBus-only peers.
+    let now = Utc::now();
+    for (id, peer) in [
+        ("hist-voice-1", "claude-mobile-designer-fcc3"),
+        ("hist-voice-2", "claude-commerce-sync"),
+        ("hist-voice-3", "claude-java-rpg-2a58"),
+    ] {
+        state
+            .store
+            .insert_message(&VoiceMessage {
+                id: id.to_string(),
+                mode: MessageMode::Notify,
+                status: MessageStatus::Replied,
+                agent_peer: peer.to_string(),
+                harness: HarnessKind::Claude,
+                host: "devbox".to_string(),
+                project: "proj".to_string(),
+                session_title: Some("Historical".to_string()),
+                sender_nickname: None,
+                spoken_text: "Done".to_string(),
+                lang: "en".to_string(),
+                voice_id: "bm_george".to_string(),
+                choices: Vec::new(),
+                links: Vec::new(),
+                attachments: Vec::new(),
+                audio_hash: None,
+                audio_url: None,
+                duration_ms: None,
+                intro_audio_url: None,
+                intro_duration_ms: None,
+                reply_text: None,
+                reply_via: None,
+                reply_attachments: Vec::new(),
+                created_at: now - chrono::Duration::minutes(10),
+                replied_at: Some(now - chrono::Duration::minutes(9)),
+            })
+            .unwrap();
+    }
+
+    // Seed agent-bus cache covering all 4 live-server scenarios.
+    {
+        let mut cache = state.agent_bus_cache.lock().await;
+        *cache = Some((
+            std::time::Instant::now(),
+            vec![
+                // Shadow of claude-mobile-designer (same title, historical last_voice_id + voice override) -> drop
+                RoutableSession {
+                    id: "agent-bus:claude-mobile-designer-fcc3".to_string(),
+                    peer: "claude-mobile-designer-fcc3".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "mobile-designer".to_string(),
+                    title: Some("Mobile designer 3D".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: false,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                // Two AgentBus-only peers sharing non-generic title -> keep listening claude-commerce-sync
+                RoutableSession {
+                    id: "agent-bus:claude-commerce-sync".to_string(),
+                    peer: "claude-commerce-sync".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "commerce".to_string(),
+                    title: Some("Commerce integration".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                RoutableSession {
+                    id: "agent-bus:claude-mobile-designer-8f36".to_string(),
+                    peer: "claude-mobile-designer-8f36".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "mobile-designer".to_string(),
+                    title: Some("Commerce integration".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: false,
+                    last_seen_at: now + chrono::Duration::seconds(15),
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                // Shadow of claude-game-2a58 with identical nickname override "Game" + old voice -> drop
+                RoutableSession {
+                    id: "agent-bus:claude-java-rpg-2a58".to_string(),
+                    peer: "claude-java-rpg-2a58".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "java-rpg".to_string(),
+                    title: Some("Game Project".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                // AgentBus peer with DISTINCT explicit user nickname override -> preserve
+                RoutableSession {
+                    id: "agent-bus:claude-custom-2a58".to_string(),
+                    peer: "claude-custom-2a58".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "custom".to_string(),
+                    title: Some("Game Project".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+            ],
+        ));
+    }
+
+    state
+        .store
+        .set_setting(
+            "session_nicknames",
+            r#"{"claude-java-rpg-2a58":"game","claude-custom-2a58":"Custom Alias"}"#,
+        )
+        .unwrap();
+    state
+        .store
+        .set_setting(
+            "tts_session_voices",
+            r#"{"claude-mobile-designer-fcc3":"bm_george"}"#,
+        )
+        .unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let sessions: Vec<RoutableSession> = client
+        .get(format!("http://{addr}{API_PREFIX}/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peers: Vec<&str> = sessions.iter().map(|s| s.peer.as_str()).collect();
+    assert_eq!(
+        peers.len(),
+        4,
+        "expected canonical mobile-designer, commerce-sync, game-2a58, and custom-2a58, got {peers:?}"
+    );
+    assert!(peers.contains(&"claude-mobile-designer"));
+    assert!(peers.contains(&"claude-commerce-sync"));
+    assert!(peers.contains(&"claude-game-2a58"));
+    assert!(peers.contains(&"claude-custom-2a58"));
+    assert!(!peers.contains(&"claude-mobile-designer-fcc3"));
+    assert!(!peers.contains(&"claude-mobile-designer-8f36"));
+    assert!(!peers.contains(&"claude-java-rpg-2a58"));
+}

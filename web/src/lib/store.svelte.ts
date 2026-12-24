@@ -3296,33 +3296,49 @@ export class VoxLoopStore {
     const isFreshNotify = Boolean(
       isWaitingNotify && lockedReply && isNotifyFreshForAutoReply(lockedReply, captureNow),
     );
-    const sticky = snapshot.stickyTarget;
+    const liveSticky = this.getActiveStickyTarget();
+    const sticky =
+      liveSticky && liveSticky.setAt >= captureNow ? liveSticky : snapshot.stickyTarget;
     const stickyOverridesNotify = Boolean(
       isWaitingNotify && lockedReply && shouldStickyOverrideNotify(sticky, lockedReply, captureNow),
     );
     const passActiveNotifyToMatcher = isFreshNotify && !stickyOverridesNotify;
     const hasPendingAttachments = this.pendingAttachments.length > 0;
 
+    const dispatchFollowUpToLockedReply = async (
+      replyTarget: LockedReplyMessageSnapshot,
+      text: string,
+      pendingSessions?: Promise<unknown>,
+    ): Promise<{ text: string; targetLabel: string | null } | null> => {
+      if (pendingSessions && !this.sessions.some((s) => s.peer === replyTarget.agent_peer)) {
+        await pendingSessions;
+        if (isCancelled()) return null;
+      }
+      if (isCancelled()) return null;
+      const targetSession = this.resolveSessionForPeer(
+        replyTarget.agent_peer,
+        replyTarget.source,
+        replyTarget.label,
+      );
+      const targetLabel = this.formatHandsFreeSessionLabel(targetSession) || replyTarget.label;
+      const ok = await this.dispatchToSession(targetSession, text, {
+        silentToast: true,
+        preserveSelection: this.waitingMessages.length > 0,
+        fromVoiceCommit: true,
+      });
+      if (isCancelled()) return null;
+      return ok ? { text, targetLabel } : null;
+    };
+
     const hardPin = snapshot.hardPinnedSession;
     if (hardPin) {
       if (isCancelled()) return null;
-      if (isWaitingAsk && lockedReply && lockedReply.agent_peer === hardPin.peer) {
-        if (!this.canCommitLockedReply(lockedReply)) {
-          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
-          return null;
-        }
-        const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
-          silentToast: true,
-          fromVoiceCommit: true,
-        });
-        if (isCancelled()) return null;
-        return ok ? { text: trimmed, targetLabel: lockedReply.label } : null;
-      }
-      if (isWaitingNotify && lockedReply && lockedReply.agent_peer === hardPin.peer) {
-        if (!this.canCommitLockedReply(lockedReply)) {
-          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
-          return null;
-        }
+      if (
+        (isWaitingAsk || isWaitingNotify) &&
+        lockedReply &&
+        lockedReply.agent_peer === hardPin.peer &&
+        this.canCommitLockedReply(lockedReply)
+      ) {
         const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
           silentToast: true,
           fromVoiceCommit: true,
@@ -3346,11 +3362,12 @@ export class VoxLoopStore {
 
     if (overrideSession) {
       if (isCancelled()) return null;
-      if (isWaitingAsk && lockedReply && overrideSession.peer === lockedReply.agent_peer) {
-        if (!this.canCommitLockedReply(lockedReply)) {
-          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
-          return null;
-        }
+      if (
+        isWaitingAsk &&
+        lockedReply &&
+        overrideSession.peer === lockedReply.agent_peer &&
+        this.canCommitLockedReply(lockedReply)
+      ) {
         const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
           silentToast: true,
           fromVoiceCommit: true,
@@ -3450,7 +3467,12 @@ export class VoxLoopStore {
       const cleaned = (match.cleaned_body ?? '').trim();
       const body = hasPendingAttachments ? cleaned : cleaned || trimmed;
       if (isCancelled()) return null;
-      if (isReplyMode && lockedReply && match.matched.session.peer === lockedReply.agent_peer) {
+      if (
+        isReplyMode &&
+        lockedReply &&
+        match.matched.session.peer === lockedReply.agent_peer &&
+        this.canCommitLockedReply(lockedReply)
+      ) {
         const ok = await this.replyToLockedMessage(lockedReply, body, 'voice', {
           silentToast: true,
           fromVoiceCommit: true,
@@ -3475,6 +3497,10 @@ export class VoxLoopStore {
     if (isWaitingAsk && lockedReply) {
       if (isCancelled()) return null;
       if (!this.canCommitLockedReply(lockedReply)) {
+        const liveStatus = this.getMessageById(lockedReply.id)?.status ?? null;
+        if (liveStatus === 'replied' && lockedReply.agent_peer.trim()) {
+          return dispatchFollowUpToLockedReply(lockedReply, trimmed, sessionsPromise);
+        }
         this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
         return null;
       }
@@ -3497,11 +3523,12 @@ export class VoxLoopStore {
     );
     if (sticky && !newerNotifyBeatsSticky) {
       if (isCancelled()) return null;
-      if (isWaitingNotify && lockedReply && lockedReply.agent_peer === sticky.peer) {
-        if (!this.canCommitLockedReply(lockedReply)) {
-          this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
-          return null;
-        }
+      if (
+        isWaitingNotify &&
+        lockedReply &&
+        lockedReply.agent_peer === sticky.peer &&
+        this.canCommitLockedReply(lockedReply)
+      ) {
         const ok = await this.replyToLockedMessage(lockedReply, trimmed, 'voice', {
           silentToast: true,
           fromVoiceCommit: true,
@@ -3529,6 +3556,10 @@ export class VoxLoopStore {
     if (isFreshNotify && lockedReply) {
       if (isCancelled()) return null;
       if (!this.canCommitLockedReply(lockedReply)) {
+        const liveStatus = this.getMessageById(lockedReply.id)?.status ?? null;
+        if (liveStatus === 'replied' && lockedReply.agent_peer.trim()) {
+          return dispatchFollowUpToLockedReply(lockedReply, trimmed, sessionsPromise);
+        }
         this.setHandsFreeNotice(`Already answered (${lockedReply.label})`, 'info', 3000);
         return null;
       }

@@ -750,4 +750,63 @@ class StickyConversationRouterTest {
         assertEquals("Builder", baseline.label)
         assertEquals("agent-bus", baseline.source)
     }
+
+    @Test
+    fun backToBackFollowUpRemainsStickyWhenRefreshedAfterSpeechOnset() {
+        val router = StickyConversationRouter()
+        val recordingStartedElapsedMs = 20_000L
+        val recordingStartedWallMs = WALL_BASE_MS + recordingStartedElapsedMs
+
+        // Previous reply/dispatch finishes 30ms after follow-up speech onset and refreshes sticky.
+        router.recordRoutedTarget(
+            peer = "codex-1",
+            source = "agent-bus",
+            label = "Codex",
+            nowMs = recordingStartedElapsedMs + 30L,
+        )
+
+        val sticky = router.activeTarget(recordingStartedElapsedMs)
+        assertNotNull(sticky)
+        assertEquals("codex-1", sticky!!.peer)
+        assertEquals("agent-bus", sticky.source)
+        assertEquals("Codex", sticky.label)
+        assertEquals(recordingStartedElapsedMs + 30L, sticky.addressedAtMs)
+
+        val decision = router.resolve(
+            transcript = "Also run the linter before pushing",
+            match = match(
+                peer = "default-agent",
+                displayName = "Default",
+                cleanedBody = "Also run the linter before pushing",
+                explicitAddress = false,
+            ),
+            latestAsk = null,
+            latestNotify = null,
+            atElapsedMs = recordingStartedElapsedMs,
+            atWallMs = recordingStartedWallMs,
+        ) as TranscriptRouteDecision.SendDispatch
+
+        assertEquals("codex-1", decision.peer)
+        assertEquals("agent-bus", decision.source)
+        assertEquals("Codex", decision.label)
+        assertEquals("Also run the linter before pushing", decision.text)
+        assertTrue(decision.viaSticky)
+    }
+
+    @Test
+    fun clearIfExpiredDoesNotClearStickyRefreshedAfterTimestamp() {
+        val router = StickyConversationRouter()
+        router.recordRoutedTarget(
+            peer = "codex-1",
+            source = "agent-bus",
+            label = "Codex",
+            nowMs = 20_030L,
+        )
+
+        assertFalse(router.clearIfExpired(20_000L))
+        assertEquals("codex-1", router.lastAddressedPeer)
+        assertEquals("Codex", router.lastAddressedLabel)
+        assertEquals(20_030L, router.lastAddressedAtMs)
+        assertEquals("codex-1", router.activeTarget(20_000L)?.peer)
+    }
 }

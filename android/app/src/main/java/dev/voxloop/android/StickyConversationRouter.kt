@@ -62,7 +62,8 @@ internal class StickyConversationRouter(
     fun activeTarget(atElapsedMs: Long): StickyTarget? = synchronized(lock) {
         val peer = lastAddressedPeer ?: return null
         val elapsed = atElapsedMs - lastAddressedAtMs
-        if (elapsed < 0L || elapsed >= ttlMs) {
+        // Negative elapsed means the sticky target was refreshed after speech onset by an in-flight reply/dispatch or SSE event, so it is strictly active.
+        if (elapsed >= ttlMs) {
             return null
         }
         StickyTarget(
@@ -98,7 +99,7 @@ internal class StickyConversationRouter(
     fun clearIfExpired(nowMs: Long): Boolean = synchronized(lock) {
         val peer = lastAddressedPeer ?: return false
         val elapsed = nowMs - lastAddressedAtMs
-        if (elapsed < 0L || elapsed >= ttlMs) {
+        if (elapsed >= ttlMs) {
             lastAddressedPeer = null
             lastAddressedSource = null
             lastAddressedLabel = null

@@ -1800,3 +1800,358 @@ describe('Hard Pin Session routing and lifecycle', () => {
     assert.equal(localStorage.getItem('voxloop_hard_pin_target'), null);
   });
 });
+
+describe('Hands-Free back-to-back utterance races', () => {
+  it('dispatches Utterance 2 as a follow-up instead of dropping it when Utterance 1 finishes replying to a locked notify card', async () => {
+    const store = new VoxLoopStore();
+    trackCleanup(() => store.destroy());
+
+    const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+    store.sessions = [alpha];
+
+    const alphaNotify = makeMessage({
+      id: 'notify-back-to-back',
+      mode: 'notify',
+      status: 'waiting',
+      agent_peer: 'agent-alpha',
+      session_title: 'Alpha',
+      created_at: new Date().toISOString(),
+    });
+    store.messages = [alphaNotify];
+    store.selectedMessageId = alphaNotify.id;
+
+    let transcribeCall = 0;
+    let releaseFirstTranscribe;
+    mockHandlers.transcribe = () => {
+      transcribeCall += 1;
+      if (transcribeCall === 1) {
+        return new Promise((resolve) => {
+          releaseFirstTranscribe = () =>
+            resolve({
+              text: 'Got it, check the logs',
+              inference_ms: 25,
+              duration_ms: 900,
+              language: 'en',
+            });
+        });
+      }
+      return {
+        text: 'And also check the database migration',
+        inference_ms: 22,
+        duration_ms: 1000,
+        language: 'en',
+      };
+    };
+    mockHandlers.matchDispatch = (body) => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: body.transcript,
+      explicit_address: false,
+    });
+    mockHandlers.sessions = () => store.sessions;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...alphaNotify, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    // Utterance 1 starts while notify is waiting and sticky is null
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await waitUntil(() => typeof releaseFirstTranscribe === 'function');
+
+    // Utterance 2 starts BEFORE Utterance 1 finishes replying (captures the same waiting notify)
+    store.beginHandsFreeSpeech();
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+
+    releaseFirstTranscribe();
+    await waitUntil(() => store.lastHandsFreeSent?.seq === 2);
+
+    const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(replyCalls.length, 1);
+    assert.match(replyCalls[0].url, /\/messages\/notify-back-to-back\/reply$/);
+    assert.equal(replyCalls[0].body.text, 'Got it, check the logs');
+
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'agent-alpha');
+    assert.equal(dispatchCalls[0].body.text, 'And also check the database migration');
+    assert.equal(store.handsFreeNotice, null);
+  });
+
+  it('dispatches Utterance 2 as a follow-up when Utterance 1 answers a locked ask card, but still drops dismissed ask cards', async () => {
+    // Part A: Utterance 1 answers ask card -> Utterance 2 dispatches follow-up to same peer
+    {
+      const store = new VoxLoopStore();
+      trackCleanup(() => store.destroy());
+
+      const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+      store.sessions = [alpha];
+
+      const alphaAsk = makeMessage({
+        id: 'ask-back-to-back',
+        mode: 'ask',
+        status: 'waiting',
+        agent_peer: 'agent-alpha',
+        session_title: 'Alpha',
+        created_at: new Date().toISOString(),
+      });
+      store.messages = [alphaAsk];
+      store.selectedMessageId = alphaAsk.id;
+
+      let transcribeCall = 0;
+      let releaseFirstTranscribe;
+      mockHandlers.transcribe = () => {
+        transcribeCall += 1;
+        if (transcribeCall === 1) {
+          return new Promise((resolve) => {
+            releaseFirstTranscribe = () =>
+              resolve({
+                text: 'Yes, deploy to staging',
+                inference_ms: 24,
+                duration_ms: 850,
+                language: 'en',
+              });
+          });
+        }
+        return {
+          text: 'Watch the error logs right after',
+          inference_ms: 21,
+          duration_ms: 950,
+          language: 'en',
+        };
+      };
+      mockHandlers.matchDispatch = (body) => ({
+        matched: null,
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      });
+      mockHandlers.sessions = () => store.sessions;
+      mockHandlers.reply = (msgId, body) => ({
+        message: { ...alphaAsk, id: msgId, status: 'replied', reply_text: body.text },
+      });
+
+      store.beginHandsFreeSpeech();
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await waitUntil(() => typeof releaseFirstTranscribe === 'function');
+
+      store.beginHandsFreeSpeech();
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+
+      releaseFirstTranscribe();
+      await waitUntil(() => store.lastHandsFreeSent?.seq === 2);
+
+      const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+      const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+      assert.equal(replyCalls.length, 1);
+      assert.match(replyCalls[0].url, /\/messages\/ask-back-to-back\/reply$/);
+      assert.equal(replyCalls[0].body.text, 'Yes, deploy to staging');
+
+      assert.equal(dispatchCalls.length, 1);
+      assert.equal(dispatchCalls[0].body.peer, 'agent-alpha');
+      assert.equal(dispatchCalls[0].body.text, 'Watch the error logs right after');
+      assert.equal(store.handsFreeNotice, null);
+    }
+
+    // Part B: Locked ask card dismissed before transcription finishes -> notice shown, nothing sent
+    {
+      installMockFetch();
+      const store = new VoxLoopStore();
+      trackCleanup(() => store.destroy());
+
+      const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+      store.sessions = [alpha];
+
+      const dismissedAsk = makeMessage({
+        id: 'ask-dismissed-hf',
+        mode: 'ask',
+        status: 'waiting',
+        agent_peer: 'agent-alpha',
+        session_title: 'Alpha',
+        created_at: new Date().toISOString(),
+      });
+      store.messages = [dismissedAsk];
+      store.selectedMessageId = dismissedAsk.id;
+
+      let releaseTranscribe;
+      mockHandlers.transcribe = () =>
+        new Promise((resolve) => {
+          releaseTranscribe = () =>
+            resolve({
+              text: 'Go ahead',
+              inference_ms: 20,
+              duration_ms: 700,
+              language: 'en',
+            });
+        });
+      mockHandlers.matchDispatch = (body) => ({
+        matched: null,
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+      });
+      mockHandlers.sessions = () => store.sessions;
+
+      store.beginHandsFreeSpeech();
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await waitUntil(() => typeof releaseTranscribe === 'function');
+
+      store.applyStreamEvent({
+        type: 'message_dismissed',
+        id: 'ask-dismissed-hf',
+        unread_count: 0,
+      });
+
+      releaseTranscribe();
+      await waitUntil(() => store.handsFreeNotice !== null);
+
+      assert.match(store.handsFreeNotice.text, /Already answered/);
+      assert.equal(fetchLog.filter((c) => c.url.includes('/reply')).length, 0);
+      assert.equal(fetchLog.filter((c) => c.url.endsWith('/dispatch/send')).length, 0);
+    }
+  });
+
+  it('prefers fresh live sticky updated after snapshot.capturedAt over null or stale snapshot sticky', async () => {
+    // Part A: Utterance 2 started with null sticky while Utterance 1 explicitly addressed Beta
+    {
+      const store = new VoxLoopStore();
+      trackCleanup(() => store.destroy());
+
+      const beta = makeSession('agent-beta', { title: 'Beta', nickname: 'Beta' });
+      const fallback = makeSession('agent-default', { title: 'Default', nickname: 'Default' });
+      store.sessions = [beta, fallback];
+      store.defaultDispatchTarget = 'agent-default';
+
+      let transcribeCall = 0;
+      let releaseFirstTranscribe;
+      mockHandlers.transcribe = () => {
+        transcribeCall += 1;
+        if (transcribeCall === 1) {
+          return new Promise((resolve) => {
+            releaseFirstTranscribe = () =>
+              resolve({
+                text: 'Beta, inspect the staging logs',
+                inference_ms: 25,
+                duration_ms: 1000,
+                language: 'en',
+              });
+          });
+        }
+        return {
+          text: 'And restart the worker if it is stuck',
+          inference_ms: 20,
+          duration_ms: 950,
+          language: 'en',
+        };
+      };
+      mockHandlers.matchDispatch = (body) => {
+        if (/^Beta/i.test(body.transcript)) {
+          return {
+            matched: { session: beta, score: 200, reason: 'explicit' },
+            candidates: [],
+            address_phrase: 'Beta',
+            cleaned_body: 'inspect the staging logs',
+            explicit_address: true,
+          };
+        }
+        return {
+          matched: { session: fallback, score: 0.5, reason: 'default_target' },
+          candidates: [],
+          cleaned_body: body.transcript,
+          explicit_address: false,
+        };
+      };
+      mockHandlers.sessions = () => store.sessions;
+
+      store.beginHandsFreeSpeech();
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await waitUntil(() => typeof releaseFirstTranscribe === 'function');
+
+      // Utterance 2 starts while Utterance 1 is in flight -> snapshot2.stickyTarget is null
+      const snapshot2 = store.beginHandsFreeSpeech();
+      assert.equal(snapshot2.stickyTarget, null);
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+
+      releaseFirstTranscribe();
+      await waitUntil(() => store.lastHandsFreeSent?.seq === 2);
+
+      const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+      assert.equal(dispatchCalls.length, 2);
+      assert.equal(dispatchCalls[0].body.peer, 'agent-beta');
+      assert.equal(dispatchCalls[0].body.text, 'inspect the staging logs');
+      assert.equal(dispatchCalls[1].body.peer, 'agent-beta');
+      assert.equal(dispatchCalls[1].body.text, 'And restart the worker if it is stuck');
+    }
+
+    // Part B: Utterance 2 started with older sticky on Alpha while Utterance 1 switched sticky to Beta
+    {
+      installMockFetch();
+      const store = new VoxLoopStore();
+      trackCleanup(() => store.destroy());
+
+      const alpha = makeSession('agent-alpha', { title: 'Alpha', nickname: 'Alpha' });
+      const beta = makeSession('agent-beta', { title: 'Beta', nickname: 'Beta' });
+      store.sessions = [alpha, beta];
+      store.setStickyTarget('agent-alpha', 'voxloop', 'Alpha', Date.now() - 30_000);
+
+      let transcribeCall = 0;
+      let releaseFirstTranscribe;
+      mockHandlers.transcribe = () => {
+        transcribeCall += 1;
+        if (transcribeCall === 1) {
+          return new Promise((resolve) => {
+            releaseFirstTranscribe = () =>
+              resolve({
+                text: 'Beta, check the deployment',
+                inference_ms: 23,
+                duration_ms: 900,
+                language: 'en',
+              });
+          });
+        }
+        return {
+          text: 'Also tail the worker errors',
+          inference_ms: 19,
+          duration_ms: 850,
+          language: 'en',
+        };
+      };
+      mockHandlers.matchDispatch = (body) => {
+        if (/^Beta/i.test(body.transcript)) {
+          return {
+            matched: { session: beta, score: 200, reason: 'explicit' },
+            candidates: [],
+            address_phrase: 'Beta',
+            cleaned_body: 'check the deployment',
+            explicit_address: true,
+          };
+        }
+        return {
+          matched: null,
+          candidates: [],
+          cleaned_body: body.transcript,
+          explicit_address: false,
+        };
+      };
+      mockHandlers.sessions = () => store.sessions;
+
+      store.beginHandsFreeSpeech();
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+      await waitUntil(() => typeof releaseFirstTranscribe === 'function');
+
+      // Utterance 2 starts while Utterance 1 is in flight -> snapshot2 still has older Alpha sticky
+      const snapshot2 = store.beginHandsFreeSpeech();
+      assert.equal(snapshot2.stickyTarget?.peer, 'agent-alpha');
+      store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+
+      releaseFirstTranscribe();
+      await waitUntil(() => store.lastHandsFreeSent?.seq === 2);
+
+      const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+      assert.equal(dispatchCalls.length, 2);
+      assert.equal(dispatchCalls[0].body.peer, 'agent-beta');
+      assert.equal(dispatchCalls[0].body.text, 'check the deployment');
+      assert.equal(dispatchCalls[1].body.peer, 'agent-beta');
+      assert.equal(dispatchCalls[1].body.text, 'Also tail the worker errors');
+    }
+  });
+});

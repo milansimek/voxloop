@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use voxloop_core::{
     AttachmentRef, BROWSER_ACTION_MAX_AMOUNT, BROWSER_ACTION_MAX_ZOOM_PERCENT,
     BROWSER_ACTION_MIN_AMOUNT, BROWSER_ACTION_MIN_ZOOM_PERCENT, BrowserActionRequest,
-    CreateMessageRequest, DesktopMonitorInfo, DesktopWindowInfo, MAX_MESSAGE_LINKS, MessageLink,
+    CreateMessageRequest, DesktopMonitorInfo, DesktopWindowInfo, MAX_MESSAGE_ATTACHMENTS,
+    MAX_MESSAGE_LINKS, MessageLink,
     MessageMode, MessageStatus, OpenUrlRequest, RegisterSessionRequest, ReplyRequest, ReplyVia,
     TvPictureSettings, WindowActionRequest, attachment_ext_for_mime, attachment_local_ext,
     clamp_link_label, derive_link_label, is_http_scheme, is_valid_attachment_ext,
@@ -105,6 +106,10 @@ pub struct AskArgs {
     #[arg(long = "link", value_name = "LABEL=URL|URL")]
     pub links: Vec<String>,
 
+    /// Attach an image or file (repeatable, up to 4 per message, e.g. --attach shot.png)
+    #[arg(long = "attach", value_name = "PATH")]
+    pub attach: Vec<PathBuf>,
+
     /// Spoken language code
     #[arg(long, default_value = "en")]
     pub lang: String,
@@ -146,6 +151,10 @@ pub struct NotifyArgs {
     /// Attach a clickable link button (repeatable: "Label=https://..." or "https://...")
     #[arg(long = "link", value_name = "LABEL=URL|URL")]
     pub links: Vec<String>,
+
+    /// Attach an image or file (repeatable, up to 4 per message, e.g. --attach shot.png)
+    #[arg(long = "attach", value_name = "PATH")]
+    pub attach: Vec<PathBuf>,
 
     /// Spoken language code
     #[arg(long, default_value = "en")]
@@ -666,6 +675,7 @@ async fn handle_ask(
 ) -> Result<i32, String> {
     let spoken_text = read_message_text(&args.message, args.stdin)?;
     let links = parse_links(&args.links)?;
+    let prepared_attachments = prepare_attachments(&args.attach)?;
     let speed = validate_speed(args.speed)?;
     let wait_timeout = if args.wait {
         Some(parse_duration(&args.timeout).map_err(|e| e.to_string())?)
@@ -680,6 +690,8 @@ async fn handle_ask(
     let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
     let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
         .map_err(|e| e.to_string())?;
+
+    let attachment_ids = upload_attachments(&client, prepared_attachments).await?;
 
     let ctx = detect_context(ContextOverrides {
         peer: args.peer.as_deref(),
@@ -702,6 +714,7 @@ async fn handle_ask(
         speed,
         choices,
         links,
+        attachment_ids,
     };
 
     let created = client
@@ -802,6 +815,7 @@ async fn handle_notify(
 ) -> Result<i32, String> {
     let spoken_text = read_message_text(&args.message, args.stdin)?;
     let links = parse_links(&args.links)?;
+    let prepared_attachments = prepare_attachments(&args.attach)?;
     let speed = validate_speed(args.speed)?;
     for warning in check_spoken_text(&spoken_text) {
         eprintln!("{warning}");
@@ -810,6 +824,8 @@ async fn handle_notify(
     let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
     let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
         .map_err(|e| e.to_string())?;
+
+    let attachment_ids = upload_attachments(&client, prepared_attachments).await?;
 
     let ctx = detect_context(ContextOverrides {
         peer: args.peer.as_deref(),
@@ -831,6 +847,7 @@ async fn handle_notify(
         speed,
         choices: Vec::new(),
         links,
+        attachment_ids,
     };
 
     let created = client
@@ -2059,6 +2076,98 @@ pub fn parse_links(specs: &[String]) -> Result<Vec<MessageLink>, String> {
     specs.iter().map(|s| parse_link_spec(s)).collect()
 }
 
+struct PreparedAttachment {
+    filename: String,
+    bytes: Vec<u8>,
+    mime_hint: Option<&'static str>,
+}
+
+fn guess_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim().to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "json" => Some("application/json"),
+        "md" | "markdown" => Some("text/markdown"),
+        "html" | "htm" => Some("text/html"),
+        "css" => Some("text/css"),
+        "csv" => Some("text/csv"),
+        "txt" | "log" | "diff" | "patch" => Some("text/plain"),
+        "mp4" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "ogg" | "opus" => Some("audio/ogg"),
+        "zip" => Some("application/zip"),
+        "gz" | "tgz" => Some("application/gzip"),
+        _ => None,
+    }
+}
+
+fn prepare_attachments(paths: &[PathBuf]) -> Result<Vec<PreparedAttachment>, String> {
+    if paths.len() > MAX_MESSAGE_ATTACHMENTS {
+        return Err(format!(
+            "too many --attach flags ({}); at most {MAX_MESSAGE_ATTACHMENTS} attachments are allowed per message",
+            paths.len()
+        ));
+    }
+    let mut prepared = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = fs::metadata(path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                format!("attachment file not found: {}", path.display())
+            } else {
+                format!("cannot read attachment '{}': {e}", path.display())
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(format!(
+                "attachment path is not a regular file: {}",
+                path.display()
+            ));
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed reading attachment '{}': {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("attachment file is empty: {}", path.display()));
+        }
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        prepared.push(PreparedAttachment {
+            filename,
+            bytes,
+            mime_hint: guess_mime_for_path(path),
+        });
+    }
+    Ok(prepared)
+}
+
+async fn upload_attachments(
+    client: &VoiceClient,
+    prepared: Vec<PreparedAttachment>,
+) -> Result<Vec<String>, String> {
+    let mut ids = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        let uploaded = client
+            .upload_attachment(&item.filename, item.bytes, item.mime_hint)
+            .await
+            .map_err(|e| format!("failed uploading attachment '{}': {e}", item.filename))?;
+        ids.push(uploaded.id);
+    }
+    Ok(ids)
+}
+
 pub fn validate_speed(speed: Option<f32>) -> Result<Option<f32>, String> {
     match speed {
         Some(s) if !s.is_finite() || !(0.75..=1.50).contains(&s) => Err(format!(
@@ -2156,6 +2265,10 @@ mod tests {
             "30m",
             "--choices",
             "Deploy,Hold",
+            "--attach",
+            "a.png",
+            "--attach",
+            "b.pdf",
             "--lang",
             "en",
             "--voice",
@@ -2180,7 +2293,24 @@ mod tests {
                 assert!(a.wait);
                 assert_eq!(a.timeout, "30m");
                 assert_eq!(a.choices.as_deref(), Some("Deploy,Hold"));
+                assert_eq!(a.attach, vec![PathBuf::from("a.png"), PathBuf::from("b.pdf")]);
                 assert!(a.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let notify_cli = Cli::try_parse_from([
+            "voxloop",
+            "notify",
+            "--attach",
+            "chart.png",
+            "Done.",
+        ])
+        .expect("parsed notify with attach");
+        match notify_cli.command {
+            Command::Notify(n) => {
+                assert_eq!(n.message, vec!["Done."]);
+                assert_eq!(n.attach, vec![PathBuf::from("chart.png")]);
             }
             other => panic!("unexpected command: {other:?}"),
         }

@@ -7,12 +7,14 @@ use voxloop_core::{
     API_PREFIX, BrowserActionRequest, BrowserActionResponse, CreateMessageRequest,
     CreateMessageResponse, DeviceInfo, DispatchWaitResponse, MessageStatus, OpenUrlRequest,
     OpenUrlResponse, RegisterSessionRequest, ReplyRequest, ReplyResponse, RoutableSession,
-    VoiceMessage, VoicesCatalogResponse, WaitResponse, WindowActionRequest, WindowActionResponse,
+    UploadAttachmentResponse, VoiceMessage, VoicesCatalogResponse, WaitResponse,
+    WindowActionRequest, WindowActionResponse,
 };
 
 pub const MAX_WAIT_SLICE: Duration = Duration::from_secs(60);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTACHMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_HTTP_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
@@ -549,6 +551,42 @@ impl VoiceClient {
         }
 
         resp.json::<Vec<DeviceInfo>>()
+            .await
+            .map_err(|source| ClientError::Decode { url, source })
+    }
+
+    pub async fn upload_attachment(
+        &self,
+        filename: &str,
+        bytes: Vec<u8>,
+        mime_hint: Option<&str>,
+    ) -> Result<UploadAttachmentResponse, ClientError> {
+        let url = self.endpoint("/attachments");
+        let mut part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_string());
+        if let Some(mime) = mime_hint {
+            part = part.mime_str(mime).map_err(ClientError::Build)?;
+        }
+        let form = reqwest::multipart::Form::new().part("file", part);
+
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(ATTACHMENT_UPLOAD_TIMEOUT)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|source| ClientError::Network {
+                url: url.clone(),
+                source,
+            })?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http { url, status, body });
+        }
+
+        resp.json::<UploadAttachmentResponse>()
             .await
             .map_err(|source| ClientError::Decode { url, source })
     }

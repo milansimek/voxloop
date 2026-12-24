@@ -12,7 +12,7 @@ pub const DEFAULT_PREVIEW_SECS: u32 = 5;
 /// Maximum number of clickable link buttons allowed on a single voice message.
 pub const MAX_MESSAGE_LINKS: usize = 8;
 
-/// Maximum number of attachments allowed on a single dispatch or reply.
+/// Maximum number of attachments allowed on a single message, dispatch, or reply.
 pub const MAX_MESSAGE_ATTACHMENTS: usize = 4;
 
 /// Maximum character length of a message link button label.
@@ -1168,6 +1168,8 @@ pub struct CreateMessageRequest {
     pub choices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<MessageLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_ids: Vec<String>,
 }
 
 fn default_lang() -> String {
@@ -2081,23 +2083,32 @@ mod tests {
             speed: None,
             choices: Vec::new(),
             links: Vec::new(),
+            attachment_ids: Vec::new(),
         };
         let empty_json = serde_json::to_string(&req).unwrap();
         assert!(!empty_json.contains("\"links\""));
         assert!(!empty_json.contains("\"speed\""));
+        assert!(!empty_json.contains("\"attachment_ids\""));
 
         let decoded: CreateMessageRequest = serde_json::from_str(&empty_json).unwrap();
         assert!(decoded.links.is_empty());
         assert_eq!(decoded.speed, None);
+        assert!(decoded.attachment_ids.is_empty());
 
         let with_speed = CreateMessageRequest {
             speed: Some(1.25),
+            attachment_ids: vec!["att-01TESTATTACHMENT00000000".to_string()],
             ..req
         };
         let speed_json = serde_json::to_string(&with_speed).unwrap();
         assert!(speed_json.contains("\"speed\":1.25"));
+        assert!(speed_json.contains("\"attachment_ids\":[\"att-01TESTATTACHMENT00000000\"]"));
         let decoded_speed: CreateMessageRequest = serde_json::from_str(&speed_json).unwrap();
         assert_eq!(decoded_speed.speed, Some(1.25));
+        assert_eq!(
+            decoded_speed.attachment_ids,
+            vec!["att-01TESTATTACHMENT00000000".to_string()]
+        );
 
         assert_eq!(
             validate_http_url("  https://example.com/a?x=1&y=2  ").unwrap(),

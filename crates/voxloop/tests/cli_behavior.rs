@@ -14,8 +14,8 @@ use voxloop_core::{
     HarnessKind,
     InboundDispatch, MessageLink, MessageMode, MessageStatus, OpenUrlRequest, OpenUrlResponse,
     RegisterSessionRequest, ReplyRequest, ReplyResponse, ReplyVia, RoutableSession, SessionSource,
-    TvPictureSettings, VoiceMessage, VoicePreset, VoicesCatalogResponse, WaitResponse,
-    WindowActionRequest, WindowActionResponse,
+    TvPictureSettings, UploadAttachmentResponse, VoiceMessage, VoicePreset, VoicesCatalogResponse,
+    WaitResponse, WindowActionRequest, WindowActionResponse,
 };
 
 fn voxloop_bin() -> &'static str {
@@ -57,6 +57,7 @@ struct CapturedHttpRequest {
     target: String,
     headers: String,
     body: String,
+    raw_body: Vec<u8>,
 }
 
 async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<CapturedHttpRequest> {
@@ -103,12 +104,14 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Capture
         buf.extend_from_slice(&tmp[..n]);
     }
 
-    let body = String::from_utf8_lossy(&buf[body_start..body_start + content_length]).to_string();
+    let raw_body = buf[body_start..body_start + content_length].to_vec();
+    let body = String::from_utf8_lossy(&raw_body).to_string();
     Some(CapturedHttpRequest {
         method,
         target,
         headers,
         body,
+        raw_body,
     })
 }
 
@@ -3346,4 +3349,266 @@ async fn window_screenshot_dispatches_modes_and_downloads_attachment_locally() {
     }
 
     let _ = std::fs::remove_dir_all(&xdg_data);
+}
+
+#[tokio::test]
+async fn notify_and_ask_attach_uploads_multipart_and_errors_on_missing_file() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "voxloop-cli-attach-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Minimal valid PNG header + IHDR bytes
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x08, 0x02, 0x00, 0x00, 0x00,
+    ];
+    let png_path = tmp_dir.join("preview.png");
+    std::fs::write(&png_path, &png_bytes).unwrap();
+
+    let log_bytes = b"build step ok\n".to_vec();
+    let log_path = tmp_dir.join("build.log");
+    std::fs::write(&log_path, &log_bytes).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upload_count = Arc::new(AtomicUsize::new(0));
+    let upload_count_srv = Arc::clone(&upload_count);
+    let png_bytes_srv = png_bytes.clone();
+    let log_bytes_srv = log_bytes.clone();
+
+    let server = tokio::spawn(async move {
+        // Expect:
+        // 1) notify with 2 attachments -> 2 POST /attachments + 1 POST /messages
+        // 2) ask with 1 attachment -> 1 POST /attachments + 1 POST /messages
+        // 3) notify with missing file -> 0 HTTP requests
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert!(
+                req.headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer attach-tok"),
+                "expected bearer auth header on {} {}, got: {}",
+                req.method,
+                req.target,
+                req.headers
+            );
+
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/api/v1/voice/attachments") => {
+                    assert!(
+                        req.headers
+                            .to_ascii_lowercase()
+                            .contains("content-type: multipart/form-data; boundary="),
+                        "expected multipart content-type, got: {}",
+                        req.headers
+                    );
+                    assert!(
+                        req.body.contains("name=\"file\""),
+                        "expected multipart field name=\"file\", got: {}",
+                        req.body
+                    );
+                    let idx = upload_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let resp = match idx {
+                        0 => {
+                            assert!(req.body.contains("filename=\"preview.png\""));
+                            assert!(req.body.to_ascii_lowercase().contains("image/png"));
+                            assert!(
+                                req.raw_body
+                                    .windows(png_bytes_srv.len())
+                                    .any(|w| w == png_bytes_srv.as_slice()),
+                                "uploaded multipart body must contain exact PNG bytes"
+                            );
+                            UploadAttachmentResponse {
+                                id: "att-01NOTIFYPNG000000000000".to_string(),
+                                url: "/api/v1/voice/attachments/att-01NOTIFYPNG000000000000"
+                                    .to_string(),
+                                mime: "image/png".to_string(),
+                                width: Some(16),
+                                height: Some(16),
+                                bytes: png_bytes_srv.len() as u64,
+                                filename: Some("preview.png".to_string()),
+                            }
+                        }
+                        1 => {
+                            assert!(req.body.contains("filename=\"build.log\""));
+                            assert!(req.body.to_ascii_lowercase().contains("text/plain"));
+                            assert!(
+                                req.raw_body
+                                    .windows(log_bytes_srv.len())
+                                    .any(|w| w == log_bytes_srv.as_slice()),
+                                "uploaded multipart body must contain exact log bytes"
+                            );
+                            UploadAttachmentResponse {
+                                id: "att-01NOTIFYLOG000000000000".to_string(),
+                                url: "/api/v1/voice/attachments/att-01NOTIFYLOG000000000000"
+                                    .to_string(),
+                                mime: "text/plain".to_string(),
+                                width: None,
+                                height: None,
+                                bytes: log_bytes_srv.len() as u64,
+                                filename: Some("build.log".to_string()),
+                            }
+                        }
+                        2 => {
+                            assert!(req.body.contains("filename=\"preview.png\""));
+                            UploadAttachmentResponse {
+                                id: "att-01ASKPNG000000000000000".to_string(),
+                                url: "/api/v1/voice/attachments/att-01ASKPNG000000000000000"
+                                    .to_string(),
+                                mime: "image/png".to_string(),
+                                width: Some(16),
+                                height: Some(16),
+                                bytes: png_bytes_srv.len() as u64,
+                                filename: Some("preview.png".to_string()),
+                            }
+                        }
+                        other => panic!("unexpected extra upload #{other}"),
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "201 Created",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                ("POST", "/api/v1/voice/messages") => {
+                    let parsed: CreateMessageRequest = serde_json::from_str(&req.body).unwrap();
+                    let id = match parsed.mode {
+                        MessageMode::Notify => {
+                            assert_eq!(parsed.spoken_text, "hello");
+                            assert_eq!(
+                                parsed.attachment_ids,
+                                vec![
+                                    "att-01NOTIFYPNG000000000000".to_string(),
+                                    "att-01NOTIFYLOG000000000000".to_string(),
+                                ]
+                            );
+                            "msg-01ATTACHNOTIFY"
+                        }
+                        MessageMode::Ask => {
+                            assert_eq!(parsed.spoken_text, "Does this look right?");
+                            assert_eq!(
+                                parsed.attachment_ids,
+                                vec!["att-01ASKPNG000000000000000".to_string()]
+                            );
+                            "msg-01ATTACHASK"
+                        }
+                    };
+                    let resp = CreateMessageResponse {
+                        message: sample_message(
+                            id,
+                            parsed.mode,
+                            MessageStatus::Waiting,
+                            &parsed.spoken_text,
+                        ),
+                        tts_warning: None,
+                        assigned_voice: None,
+                        voice_label: None,
+                        voice_style_hint: None,
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "201 Created",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let url_clone = server_url.clone();
+    let png_arg = png_path.to_string_lossy().to_string();
+    let log_arg = log_path.to_string_lossy().to_string();
+    let missing_arg = tmp_dir.join("does-not-exist.png").to_string_lossy().to_string();
+
+    let (notify_out, ask_out, missing_out) = tokio::task::spawn_blocking(move || {
+        let notify_out = Command::new(voxloop_bin())
+            .args([
+                "notify",
+                "--attach",
+                &png_arg,
+                "--attach",
+                &log_arg,
+                "hello",
+                "--server",
+                &url_clone,
+                "--token",
+                "attach-tok",
+            ])
+            .output()
+            .unwrap();
+
+        let ask_out = Command::new(voxloop_bin())
+            .args([
+                "ask",
+                "--attach",
+                &png_arg,
+                "Does this look right?",
+                "--server",
+                &url_clone,
+                "--token",
+                "attach-tok",
+            ])
+            .output()
+            .unwrap();
+
+        let missing_out = Command::new(voxloop_bin())
+            .args([
+                "notify",
+                "--attach",
+                &missing_arg,
+                "hello",
+                "--server",
+                &url_clone,
+                "--token",
+                "attach-tok",
+            ])
+            .output()
+            .unwrap();
+
+        (notify_out, ask_out, missing_out)
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    assert_eq!(
+        notify_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&notify_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&notify_out.stdout).trim(),
+        "msg-01ATTACHNOTIFY"
+    );
+
+    assert_eq!(
+        ask_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ask_out.stdout).trim(),
+        "msg-01ATTACHASK"
+    );
+
+    assert_eq!(missing_out.status.code(), Some(1));
+    let missing_err = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_err.contains("not found") && missing_err.contains("does-not-exist.png"),
+        "expected clear missing-file error on stderr, got: {missing_err}"
+    );
+    assert_eq!(upload_count.load(Ordering::SeqCst), 3);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

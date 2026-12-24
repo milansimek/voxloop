@@ -90,6 +90,7 @@ fn sample_create_req(mode: MessageMode, text: &str) -> CreateMessageRequest {
         speed: None,
         choices: vec!["Approve".to_string(), "Cancel".to_string()],
         links: Vec::new(),
+        attachment_ids: Vec::new(),
     }
 }
 
@@ -1255,6 +1256,7 @@ async fn replying_to_notify_message_forwards_dispatch_to_agent_peer() {
             speed: None,
             choices: Vec::new(),
             links: Vec::new(),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -9674,6 +9676,7 @@ async fn assigned_voice_and_style_hint_propagate_to_register_create_and_wait_res
             speed: None,
             choices: Vec::new(),
             links: Vec::new(),
+            attachment_ids: Vec::new(),
         })
         .send()
         .await
@@ -12065,4 +12068,159 @@ async fn merged_sessions_dedupe_handles_historical_voices_same_nickname_and_titl
     assert!(!peers.contains(&"claude-mobile-designer-fcc3"));
     assert!(!peers.contains(&"claude-mobile-designer-8f36"));
     assert!(!peers.contains(&"claude-java-rpg-2a58"));
+}
+
+#[tokio::test]
+async fn create_message_attachments_persist_broadcast_and_validate() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("msg-att-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer msg-att-secret";
+
+    // Connect SSE stream before posting the message.
+    let sse_resp = client
+        .get(format!("{base}/stream?device_id=web-att-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse = BufferedSseReader::new(sse_resp);
+    let (_, snap) = sse.next_named_event().await;
+    assert!(matches!(snap, StreamEvent::QueueSnapshot { .. }));
+
+    // 1. Upload PNG attachment via multipart POST /api/v1/voice/attachments
+    let png = minimal_png_bytes(80, 60);
+    let boundary = "----voxloop-msg-att-boundary";
+    let mut multipart_body = Vec::new();
+    multipart_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"preview.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    multipart_body.extend_from_slice(&png);
+    multipart_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let upload_resp = client
+        .post(format!("{base}/attachments"))
+        .header(header::AUTHORIZATION, auth)
+        .header(
+            header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(multipart_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), StatusCode::CREATED);
+    let uploaded: UploadAttachmentResponse = upload_resp.json().await.unwrap();
+    assert_eq!(uploaded.mime, "image/png");
+    assert_eq!(uploaded.width, Some(80));
+    assert_eq!(uploaded.height, Some(60));
+    assert_eq!(uploaded.filename.as_deref(), Some("preview.png"));
+
+    // 2. Create message with uploaded attachment_id (duplicate ID deduplicated cleanly)
+    let mut req = sample_create_req(MessageMode::Notify, "Look at this screenshot.");
+    req.attachment_ids = vec![uploaded.id.clone(), uploaded.id.clone()];
+    let create_resp = client
+        .post(format!("{base}/messages"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: CreateMessageResponse = create_resp.json().await.unwrap();
+    assert_eq!(created.message.attachments.len(), 1);
+    let att = &created.message.attachments[0];
+    assert_eq!(att.id, uploaded.id);
+    assert_eq!(att.url, uploaded.url);
+    assert_eq!(att.mime, "image/png");
+    assert_eq!(att.width, Some(80));
+    assert_eq!(att.height, Some(60));
+    assert_eq!(att.bytes, png.len() as u64);
+    assert_eq!(att.filename.as_deref(), Some("preview.png"));
+
+    // 3. GET /api/v1/voice/messages/{id} persists and returns resolved AttachmentRef
+    let fetched: VoiceMessage = client
+        .get(format!("{base}/messages/{}", created.message.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched.attachments, created.message.attachments);
+
+    // 4. SSE MessageCreated event carries the resolved AttachmentRef
+    let (_, ev) = sse.next_named_event().await;
+    match ev {
+        StreamEvent::MessageCreated { message, .. } => {
+            assert_eq!(message.id, created.message.id);
+            assert_eq!(message.attachments, created.message.attachments);
+        }
+        other => panic!("expected MessageCreated, got {other:?}"),
+    }
+
+    // 5. Unknown attachment_id -> 400 Bad Request
+    let mut unknown_req = sample_create_req(MessageMode::Ask, "Missing attachment?");
+    unknown_req.attachment_ids = vec!["att-01UNKNOWN000000000000000".to_string()];
+    let unknown_resp = client
+        .post(format!("{base}/messages"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&unknown_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Invalid attachment_id format -> 400 Bad Request
+    let mut bad_fmt_req = sample_create_req(MessageMode::Notify, "Malformed id.");
+    bad_fmt_req.attachment_ids = vec!["../escape".to_string()];
+    let bad_fmt_resp = client
+        .post(format!("{base}/messages"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&bad_fmt_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 7. More than MAX_MESSAGE_ATTACHMENTS distinct IDs -> 400 Bad Request
+    let mut ids = vec![uploaded.id.clone()];
+    for i in 0..4u32 {
+        let extra: UploadAttachmentResponse = client
+            .post(format!("{base}/attachments"))
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(minimal_png_bytes(16 + i, 16 + i))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(extra.id);
+    }
+    let mut too_many_req = sample_create_req(MessageMode::Notify, "Too many files.");
+    too_many_req.attachment_ids = ids;
+    let too_many_resp = client
+        .post(format!("{base}/messages"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&too_many_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_many_resp.status(), StatusCode::BAD_REQUEST);
 }

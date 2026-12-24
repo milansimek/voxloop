@@ -49,13 +49,13 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 use voxloop_core::{
-    API_PREFIX, ActiveSpeakerRequest, BrowserActionEvent, BrowserActionRequest,
+    API_PREFIX, ActiveSpeakerRequest, AttachmentRef, BrowserActionEvent, BrowserActionRequest,
     BrowserActionResponse, ClientDiagnosticRequest, CreateMessageRequest, CreateMessageResponse,
     DEFAULT_PREFERRED_VOICE_PROVIDER, DEFAULT_TTS_PAUSE_PRESET, DeviceInfo, DictionaryResponse,
     DispatchConfigResponse, DispatchMatchRequest, DispatchMatchResponse, DispatchSendRequest,
     DispatchSendResponse, DispatchWaitResponse, DndRequest, FRIENDLY_AGENT_NAMES, HarnessKind,
-    InboundDispatch,
-    KOKORO_EN_VOICES, MAX_MESSAGE_LINKS, MAX_TTS_SPEED, MIN_TTS_SPEED, MarkAllReadResponse,
+    InboundDispatch, KOKORO_EN_VOICES, MAX_MESSAGE_ATTACHMENTS, MAX_MESSAGE_LINKS, MAX_TTS_SPEED,
+    MIN_TTS_SPEED, MarkAllReadResponse,
     MessageLink, MessageMode, MessageStatus, OpenUrlEvent, OpenUrlRequest, OpenUrlResponse,
     PushSubscriptionRequest, RegisterDeviceRequest, RegisterSessionRequest, ReplyRequest,
     ReplyResponse, RoutableSession, SentDispatchItem, ServerConfigInfo, SessionSource,
@@ -1441,6 +1441,47 @@ fn sanitize_message_links(raw_links: Vec<MessageLink>) -> Result<Vec<MessageLink
     Ok(sanitized)
 }
 
+fn resolve_message_attachment_ids(
+    state: &AppState,
+    raw_ids: &[String],
+) -> Result<Vec<AttachmentRef>, ApiError> {
+    if raw_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let id = raw.trim();
+        if !is_valid_attachment_id(id) {
+            return Err(ApiError::bad_request(format!(
+                "invalid attachment_id '{id}'"
+            )));
+        }
+        if seen.insert(id.to_string()) {
+            if deduped.len() >= MAX_MESSAGE_ATTACHMENTS {
+                return Err(ApiError::bad_request(format!(
+                    "at most {MAX_MESSAGE_ATTACHMENTS} attachments are allowed per message"
+                )));
+            }
+            deduped.push(id.to_string());
+        }
+    }
+
+    let resolved = state.store.resolve_attachments(&deduped)?;
+    if resolved.len() != deduped.len() {
+        let found: HashSet<&str> = resolved.iter().map(|a| a.id.as_str()).collect();
+        let missing = deduped
+            .iter()
+            .find(|id| !found.contains(id.as_str()))
+            .map(String::as_str)
+            .unwrap_or("unknown");
+        return Err(ApiError::bad_request(format!(
+            "unknown attachment_id '{missing}'"
+        )));
+    }
+    Ok(resolved)
+}
+
 async fn create_message(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1461,6 +1502,7 @@ async fn create_message(
         return Err(ApiError::bad_request("project must not be empty"));
     }
     let links = sanitize_message_links(req.links)?;
+    let attachments = resolve_message_attachment_ids(&state, &req.attachment_ids)?;
     let requested_speed = match req.speed {
         Some(raw) => {
             if !raw.is_finite() {
@@ -1631,7 +1673,7 @@ async fn create_message(
         voice_id,
         choices: req.choices,
         links,
-        attachments: Vec::new(),
+        attachments,
         audio_hash,
         audio_url,
         duration_ms,

@@ -1,6 +1,6 @@
 # Maintainer: VoxLoop Contributors <https://github.com/milansimek/voxloop>
 pkgname=voxloop
-pkgver=0.3.48
+pkgver=0.3.49
 pkgrel=1
 pkgdesc="Hands-free local voice loop and system tray companion for coding agents"
 arch=('x86_64')

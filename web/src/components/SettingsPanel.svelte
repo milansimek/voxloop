@@ -176,7 +176,7 @@
     return store.settings.handsFreeSilenceMs;
   });
 
-  const effectiveVadSensitivity = $derived.by((): string => {
+  const effectiveVadSensitivity = $derived.by((): HandsFreeSensitivity => {
     if (androidBridgeFull && androidSettings) {
       return androidSettings.vadSensitivity;
     }
@@ -409,7 +409,14 @@
   const handsFreeSensitivityOptions: Array<{ value: HandsFreeSensitivity; label: string }> =
     HANDS_FREE_SENSITIVITY_OPTIONS.map((level) => ({
       value: level,
-      label: level === 'low' ? 'Low' : level === 'high' ? 'High' : 'Medium',
+      label:
+        level === 'very_low'
+          ? 'Very Low'
+          : level === 'low'
+            ? 'Low'
+            : level === 'high'
+              ? 'High'
+              : 'Medium',
     }));
 
   const previewOptions: Array<{ value: PreviewSecs; label: string }> = [
@@ -1899,7 +1906,7 @@
               <div class="vi-monitor-head">
                 <span>Mic sensitivity & echo gate</span>
               </div>
-              <div class="vi-seg" role="group" aria-label="Hands-Free microphone sensitivity">
+              <div class="vi-seg vi-seg-sensitivity" role="group" aria-label="Hands-Free microphone sensitivity">
                 {#each handsFreeSensitivityOptions as opt}
                   <button
                     type="button"
@@ -1910,6 +1917,7 @@
                   </button>
                 {/each}
               </div>
+              <span class="vi-sub-row">Use Very Low in noisy rooms or near loud mechanical keyboards.</span>
             </div>
 
             <div class="vi-monitor-section">
@@ -3304,6 +3312,25 @@
     color: var(--vi-ink);
     min-width: 44px;
     text-align: center;
+  }
+
+  .vi-seg-sensitivity {
+    width: 100%;
+    flex-wrap: nowrap;
+  }
+
+  .vi-seg-sensitivity button {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 5px 6px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  @media (max-width: 360px) {
+    .vi-seg-sensitivity button {
+      padding: 5px 4px;
+    }
   }
 
   .vi-ptt-key-list {

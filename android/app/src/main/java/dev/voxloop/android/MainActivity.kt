@@ -720,6 +720,7 @@ class MainActivity : AppCompatActivity() {
         toggleSilence.check(silenceBtnId)
 
         val sensBtnId = when (prefs.vadSensitivity) {
+            VadSensitivity.VERY_LOW -> R.id.btnSensVeryLow
             VadSensitivity.LOW -> R.id.btnSensLow
             VadSensitivity.HIGH -> R.id.btnSensHigh
             VadSensitivity.MEDIUM -> R.id.btnSensMed
@@ -829,6 +830,7 @@ class MainActivity : AppCompatActivity() {
                 else -> if (initialSilenceMs == 2500L) 2500L else 3000L
             }
             prefs.vadSensitivity = when (toggleSens.checkedButtonId) {
+                R.id.btnSensVeryLow -> VadSensitivity.VERY_LOW
                 R.id.btnSensLow -> VadSensitivity.LOW
                 R.id.btnSensHigh -> VadSensitivity.HIGH
                 else -> VadSensitivity.MEDIUM

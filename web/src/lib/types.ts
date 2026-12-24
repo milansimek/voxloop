@@ -24,9 +24,18 @@ export type HandsFreeSilenceMs = (typeof HANDS_FREE_SILENCE_OPTIONS)[number];
 export const DEFAULT_HANDS_FREE_SILENCE_MS: HandsFreeSilenceMs = 3000;
 export const STICKY_TARGET_TTL_MS = 300_000;
 export const FRESH_NOTIFY_WINDOW_MS = 60_000;
-export const HANDS_FREE_SENSITIVITY_OPTIONS = ['low', 'medium', 'high'] as const;
+export const HANDS_FREE_SENSITIVITY_OPTIONS = ['very_low', 'low', 'medium', 'high'] as const;
 export type HandsFreeSensitivity = (typeof HANDS_FREE_SENSITIVITY_OPTIONS)[number];
 export const DEFAULT_HANDS_FREE_SENSITIVITY: HandsFreeSensitivity = 'medium';
+
+export function normalizeHandsFreeSensitivity(raw: unknown): HandsFreeSensitivity | null {
+  if (typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase();
+  if ((HANDS_FREE_SENSITIVITY_OPTIONS as readonly string[]).includes(norm)) {
+    return norm as HandsFreeSensitivity;
+  }
+  return null;
+}
 export const DEFAULT_UI_ZOOM = 1.0;
 export const MIN_UI_ZOOM = 0.8;
 export const MAX_UI_ZOOM = 1.6;

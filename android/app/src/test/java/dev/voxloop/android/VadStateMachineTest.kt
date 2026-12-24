@@ -25,20 +25,20 @@ class VadStateMachineTest {
         val vad = VadStateMachine(silenceTimeoutMs = 1_500L, sensitivity = VadSensitivity.LOW)
         var now = 1_000L
 
-        // Feed steady sub-threshold ambient noise (RMS ~0.013 < LOW minRms 0.016)
+        // Feed steady sub-threshold ambient noise (RMS ~0.0247 < LOW minRms 0.032)
         // so the adaptive noise floor climbs above its initial baseline,
-        // raising onsetThreshold well above 0.028 (noiseFloor * 3.8 -> ~0.048).
-        val ambientNoise = toneFrame(0.018)
+        // raising onsetThreshold well above 0.057 (noiseFloor * 5.0 -> ~0.12).
+        val ambientNoise = toneFrame(0.035)
         repeat(150) {
             val res = vad.processFrame(ambientNoise, now)
             assertEquals(VadPhase.LISTENING, res.phase)
             now += VadStateMachine.FRAME_DURATION_MS
         }
 
-        // Moderate speech (RMS ~0.028) is suppressed while the stale elevated noise floor holds.
-        val moderateSpeech = toneFrame(0.040)
+        // Moderate speech (RMS ~0.0566) is suppressed while the stale elevated noise floor holds.
+        val moderateSpeech = toneFrame(0.080)
         var triggeredBeforeReset = false
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES + 4) {
+        repeat(VadSensitivity.LOW.onsetFrames + 4) {
             val res = vad.processFrame(moderateSpeech, now)
             if (res.phase == VadPhase.SPEAKING) triggeredBeforeReset = true
             now += VadStateMachine.FRAME_DURATION_MS
@@ -52,7 +52,7 @@ class VadStateMachineTest {
         // After reset(), the noise floor returns to baseline so the same moderate speech triggers SPEAKING.
         vad.reset()
         var triggeredAfterReset = false
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES + 2) {
+        repeat(VadSensitivity.LOW.onsetFrames + 2) {
             val res = vad.processFrame(moderateSpeech, now)
             if (res.phase == VadPhase.SPEAKING) triggeredAfterReset = true
             now += VadStateMachine.FRAME_DURATION_MS
@@ -76,15 +76,15 @@ class VadStateMachineTest {
             now += VadStateMachine.FRAME_DURATION_MS
         }
 
-        // Desk-distance VOICE_RECOGNITION speech (~0.012 RMS) triggers SPEAKING cleanly.
-        val deskSpeech = toneFrame(0.017)
+        // Desk-distance VOICE_RECOGNITION speech (~0.018 RMS >= MEDIUM 0.014) triggers SPEAKING cleanly.
+        val deskSpeech = toneFrame(0.025)
         var enteredSpeaking = false
         repeat(25) {
             val res = vad.processFrame(deskSpeech, now)
             if (res.phase == VadPhase.SPEAKING) enteredSpeaking = true
             now += VadStateMachine.FRAME_DURATION_MS
         }
-        assertTrue("Expected desk-distance speech (~0.012 RMS) to trigger SPEAKING on MEDIUM", enteredSpeaking)
+        assertTrue("Expected desk-distance speech (~0.018 RMS) to trigger SPEAKING on MEDIUM", enteredSpeaking)
 
         var emitted: ShortArray? = null
         repeat(40) {
@@ -220,7 +220,7 @@ class VadStateMachineTest {
         now += VadStateMachine.FRAME_DURATION_MS
 
         val speech = toneFrame(0.25)
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES) {
+        repeat(VadSensitivity.MEDIUM.onsetFrames) {
             vad.processFrame(speech, now)
             now += VadStateMachine.FRAME_DURATION_MS
         }
@@ -296,7 +296,7 @@ class VadStateMachineTest {
         assertTrue("Expected quiet room floor < 0.001, got $learnedFloor", learnedFloor < 0.001f)
 
         // Speak a complete utterance and let trailing silence emit it.
-        val speech = toneFrame(0.020)
+        val speech = toneFrame(0.028)
         repeat(20) {
             vad.processFrame(speech, now)
             now += VadStateMachine.FRAME_DURATION_MS
@@ -376,9 +376,9 @@ class VadStateMachineTest {
             now += VadStateMachine.FRAME_DURATION_MS
         }
 
-        // Soft speech (~0.0078 RMS >= MEDIUM 0.007) and a brief consonant dip (~0.0035 RMS < 0.007).
-        val softSpeech = toneFrame(0.011)
-        val briefDip = toneFrame(0.005)
+        // Soft speech (~0.017 RMS >= MEDIUM 0.014) and a brief consonant dip (~0.0056 RMS < 0.014).
+        val softSpeech = toneFrame(0.024)
+        val briefDip = toneFrame(0.008)
 
         // 1-frame and 2-frame transient clicks/taps must stay LISTENING.
         for (clickFrames in listOf(1, 2)) {
@@ -395,8 +395,11 @@ class VadStateMachineTest {
             assertFalse("Expected $clickFrames-frame click to stay LISTENING", vad.isSpeaking())
         }
 
-        // Two dips before reaching ONSET_CONFIRM_FRAMES must still abort onset.
-        val twoDipSequence = listOf(softSpeech, softSpeech, briefDip, softSpeech, briefDip, softSpeech, softSpeech)
+        // Two dips before reaching MEDIUM onsetFrames (8) must still abort onset.
+        val twoDipSequence = listOf(
+            softSpeech, softSpeech, briefDip, softSpeech, briefDip,
+            softSpeech, softSpeech, softSpeech, softSpeech,
+        )
         for (frame in twoDipSequence) {
             val res = vad.processFrame(frame, now)
             assertEquals(VadPhase.LISTENING, res.phase)
@@ -408,8 +411,11 @@ class VadStateMachineTest {
             now += VadStateMachine.FRAME_DURATION_MS
         }
 
-        // Single brief dip mid-onset (active, active, dip, active, active, active) must confirm SPEAKING on frame 6.
-        val singleDipOnset = listOf(softSpeech, softSpeech, briefDip, softSpeech, softSpeech, softSpeech)
+        // Single brief dip mid-onset (2 active + 1 dip + 6 active = 9 frames) must confirm SPEAKING on frame 9 (idx 8).
+        val singleDipOnset = listOf(
+            softSpeech, softSpeech, briefDip,
+            softSpeech, softSpeech, softSpeech, softSpeech, softSpeech, softSpeech,
+        )
         var confirmedOnIdx = -1
         singleDipOnset.forEachIndexed { idx, frame ->
             val res = vad.processFrame(frame, now)
@@ -418,7 +424,7 @@ class VadStateMachineTest {
             }
             now += VadStateMachine.FRAME_DURATION_MS
         }
-        assertEquals("Expected SPEAKING confirmation on 6th frame (5 active + 1 dip)", 5, confirmedOnIdx)
+        assertEquals("Expected SPEAKING confirmation on 9th frame (8 active + 1 dip)", 8, confirmedOnIdx)
         assertTrue("Expected VAD to be in SPEAKING phase after single-dip onset", vad.isSpeaking())
     }
 
@@ -471,7 +477,7 @@ class VadStateMachineTest {
 
         // Once cooldown expires, normal speech detection resumes cleanly.
         var retriggered = false
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES + 2) {
+        repeat(VadSensitivity.MEDIUM.onsetFrames + 2) {
             val res = vad.processFrame(speech, now)
             if (res.phase == VadPhase.SPEAKING) retriggered = true
             now += VadStateMachine.FRAME_DURATION_MS
@@ -490,8 +496,8 @@ class VadStateMachineTest {
         var now = 2_000L
         val speech = toneFrame(0.25)
 
-        // Feed fewer than ONSET_CONFIRM_FRAMES so onsetFrames are buffered without entering SPEAKING.
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES - 1) {
+        // Feed fewer than MEDIUM onsetFrames so onsetFrames are buffered without entering SPEAKING.
+        repeat(VadSensitivity.MEDIUM.onsetFrames - 1) {
             val res = vad.processFrame(speech, now)
             assertEquals(VadPhase.LISTENING, res.phase)
             now += VadStateMachine.FRAME_DURATION_MS
@@ -607,9 +613,9 @@ class VadStateMachineTest {
             now += VadStateMachine.FRAME_DURATION_MS
         }
 
-        // After cooldown elapses, normal 5-frame onset triggers SPEAKING.
+        // After cooldown elapses, normal MEDIUM onset triggers SPEAKING.
         var entered = false
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES) {
+        repeat(VadSensitivity.MEDIUM.onsetFrames) {
             val res = vad.processFrame(speech, now)
             if (res.phase == VadPhase.SPEAKING) entered = true
             now += VadStateMachine.FRAME_DURATION_MS
@@ -668,7 +674,7 @@ class VadStateMachineTest {
         vad.setTtsPlaying(false, now)
         assertFalse("Post-TTS echo cooldown must be skipped when bargeInActive=true", vad.isEchoGated(now))
         var triggeredRightAfterTts = false
-        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES) {
+        repeat(VadSensitivity.MEDIUM.onsetFrames) {
             val res = vad.processFrame(speech, now)
             assertTrue("Must not be ECHO_GATED right after TTS", res.phase != VadPhase.ECHO_GATED)
             if (res.phase == VadPhase.SPEAKING) triggeredRightAfterTts = true
@@ -683,7 +689,7 @@ class VadStateMachineTest {
         vad.setBargeInConfig(active = true, strictSpeaker = true)
         var now = 1_000L
 
-        // Adapt down to quiet room floor so base onsetThreshold == MEDIUM.minRms (0.007).
+        // Adapt down to quiet room floor so base onsetThreshold == MEDIUM.minRms (0.014).
         repeat(50) {
             vad.processFrame(silenceFrame(), now)
             now += VadStateMachine.FRAME_DURATION_MS
@@ -691,12 +697,12 @@ class VadStateMachineTest {
         val floorBeforeTts = vad.currentNoiseFloorRms
         assertEquals(VadSensitivity.MEDIUM.minRms, vad.currentOnsetThreshold, 0.0001f)
 
-        // Start TTS under strictSpeaker=true -> onset threshold becomes 0.007 * 1.5 = 0.0105.
+        // Start TTS under strictSpeaker=true -> onset threshold becomes 0.014 * 1.5 = 0.021.
         vad.setTtsPlaying(true, now)
 
-        // Speaker bleed at ~0.0092 RMS (> 0.007 normal threshold, but < 0.0105 strict threshold)
+        // Speaker bleed at ~0.0177 RMS (> 0.014 normal threshold, but < 0.021 strict threshold)
         // must NOT trigger barge-in AND must NOT inflate the ambient noise floor.
-        val speakerBleed = toneFrame(0.013) // RMS ~ 0.00919
+        val speakerBleed = toneFrame(0.025) // RMS ~ 0.0177
         repeat(30) {
             val res = vad.processFrame(speakerBleed, now)
             assertEquals("Speaker bleed below 1.5x threshold must stay LISTENING", VadPhase.LISTENING, res.phase)
@@ -741,5 +747,209 @@ class VadStateMachineTest {
             expectedFrames * VadStateMachine.FRAME_SAMPLES,
             flushed!!.size,
         )
+    }
+
+    private fun sineFrame(freqHz: Double, amplitude: Double): ShortArray {
+        return ShortArray(VadStateMachine.FRAME_SAMPLES) { idx ->
+            val angle = 2.0 * PI * freqHz * idx / VadStateMachine.SAMPLE_RATE_HZ
+            (sin(angle) * amplitude * Short.MAX_VALUE).toInt().toShort()
+        }
+    }
+
+    @Test
+    fun mechanicalKeystrokeImpulsesAreRejectedAndNeverTriggerSpeaking() {
+        val threshold = VadSensitivity.MEDIUM.minRms
+
+        // Case 1: High crest factor (> 6.5) sharp transient (4-sample spike well above onsetThreshold).
+        val sharpImpulse = ShortArray(VadStateMachine.FRAME_SAMPLES).apply {
+            this[10] = 22_000
+            this[11] = -22_000
+            this[12] = 18_000
+            this[13] = -18_000
+        }
+        val sharpRms = VadStateMachine.computeRms(sharpImpulse)
+        assertTrue("Expected sharp impulse RMS ($sharpRms) >> onset threshold ($threshold)", sharpRms > threshold * 3f)
+        assertFalse(
+            "High crest factor keystroke spike must be rejected by onset classifier",
+            VadStateMachine.isSpeechLikeOnsetFrame(sharpImpulse, sharpRms, threshold),
+        )
+
+        // Case 2: Single 5 ms subframe burst (80 samples of 400 Hz tone in subframe 0 only, rest silent).
+        // Crest factor is ~2.83 (<= 6.5) and ZCR is ~0.0125 (>= 0.012), but only 1 of 4 subframes is active!
+        val singleSubframeClick = ShortArray(VadStateMachine.FRAME_SAMPLES) { idx ->
+            if (idx < 80) {
+                val angle = 2.0 * PI * 400.0 * idx / VadStateMachine.SAMPLE_RATE_HZ
+                (sin(angle) * 0.25 * Short.MAX_VALUE).toInt().toShort()
+            } else {
+                0
+            }
+        }
+        val subClickRms = VadStateMachine.computeRms(singleSubframeClick)
+        assertTrue("Expected single-subframe click RMS ($subClickRms) >> onset threshold ($threshold)", subClickRms > threshold * 4f)
+        assertFalse(
+            "Single 5ms subframe click must be rejected by 4-subframe steadiness check",
+            VadStateMachine.isSpeechLikeOnsetFrame(singleSubframeClick, subClickRms, threshold),
+        )
+
+        // Feed repeated keystroke impulses into VadStateMachine — must NEVER trigger SPEAKING.
+        val vad = VadStateMachine(silenceTimeoutMs = 1_000L, sensitivity = VadSensitivity.HIGH)
+        var now = 1_000L
+        repeat(30) {
+            val res1 = vad.processFrame(sharpImpulse, now)
+            assertEquals(VadPhase.LISTENING, res1.phase)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+
+            val res2 = vad.processFrame(singleSubframeClick, now)
+            assertEquals(VadPhase.LISTENING, res2.phase)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+    }
+
+    @Test
+    fun highFrequencyHissAndLowFrequencyDeskThumpAreRejectedWhileVoicedSpeechPasses() {
+        val threshold = VadSensitivity.MEDIUM.minRms
+
+        // Ultra-high-frequency click/hiss: 4500 Hz (ZCR ~ 0.56 > 0.38)
+        val highFreqHiss = sineFrame(freqHz = 4500.0, amplitude = 0.25)
+        val hissRms = VadStateMachine.computeRms(highFreqHiss)
+        assertTrue(hissRms > threshold * 5f)
+        assertFalse(
+            "High-frequency hiss (ZCR > 0.38) must be rejected on onset",
+            VadStateMachine.isSpeechLikeOnsetFrame(highFreqHiss, hissRms, threshold),
+        )
+
+        // DC / sub-bass desk thump: 40 Hz (ZCR ~ 0.003 < 0.012) and pure DC offset (ZCR = 0)
+        val subBassThump = sineFrame(freqHz = 40.0, amplitude = 0.25)
+        val thumpRms = VadStateMachine.computeRms(subBassThump)
+        assertTrue(thumpRms > threshold * 5f)
+        assertFalse(
+            "Sub-bass desk thump (ZCR < 0.012) must be rejected on onset",
+            VadStateMachine.isSpeechLikeOnsetFrame(subBassThump, thumpRms, threshold),
+        )
+
+        val dcOffset = ShortArray(VadStateMachine.FRAME_SAMPLES) { 4_000 }
+        val dcRms = VadStateMachine.computeRms(dcOffset)
+        assertFalse(
+            "DC offset thump (ZCR = 0) must be rejected on onset",
+            VadStateMachine.isSpeechLikeOnsetFrame(dcOffset, dcRms, threshold),
+        )
+
+        // 200 Hz and 400 Hz voiced fundamentals pass effortlessly with ample headroom.
+        for (freq in listOf(200.0, 300.0, 440.0)) {
+            val voiced = sineFrame(freqHz = freq, amplitude = 0.08)
+            val voicedRms = VadStateMachine.computeRms(voiced)
+            assertTrue(
+                "Voiced fundamental ${freq}Hz must pass onset classifier",
+                VadStateMachine.isSpeechLikeOnsetFrame(voiced, voicedRms, threshold),
+            )
+        }
+
+        // Verify VAD never enters SPEAKING on hiss/thumps, AND never clips high-ZCR fricatives
+        // once already in SPEAKING (sustain is RMS-only).
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        var now = 1_000L
+        repeat(20) {
+            assertEquals(VadPhase.LISTENING, vad.processFrame(highFreqHiss, now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+            assertEquals(VadPhase.LISTENING, vad.processFrame(subBassThump, now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertFalse(vad.isSpeaking())
+
+        // Enter SPEAKING with voiced speech, then sustain with high-ZCR fricative (must keep SPEAKING without timing out).
+        val voicedSpeech = sineFrame(freqHz = 300.0, amplitude = 0.25)
+        repeat(VadSensitivity.MEDIUM.onsetFrames) {
+            vad.processFrame(voicedSpeech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue(vad.isSpeaking())
+        repeat(40) {
+            val res = vad.processFrame(highFreqHiss, now)
+            assertEquals("Active speech sustain must not reject high-ZCR fricatives", VadPhase.SPEAKING, res.phase)
+            assertNull(res.completedUtterancePcm)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+    }
+
+    @Test
+    fun lowSensitivityIgnoresDistantRoomNoiseAt0025AndTriggersOnRealVoiceAt006Plus() {
+        val vad = VadStateMachine(silenceTimeoutMs = 1_000L, sensitivity = VadSensitivity.LOW)
+        var now = 1_000L
+
+        // Quiet room baseline first.
+        repeat(30) {
+            assertEquals(VadPhase.LISTENING, vad.processFrame(silenceFrame(), now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Distant room noise at ~0.025 RMS (< LOW minRms 0.032) stays LISTENING indefinitely.
+        val distantNoise = toneFrame(0.0354) // RMS ~ 0.0250
+        val noiseRms = VadStateMachine.computeRms(distantNoise)
+        assertEquals(0.025f, noiseRms, 0.001f)
+        repeat(25) {
+            val res = vad.processFrame(distantNoise, now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Reset to clean quiet room floor, then verify real voice at ~0.065 RMS triggers after 10 frames (200 ms).
+        vad.reset()
+        repeat(30) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val realVoice = toneFrame(0.092) // RMS ~ 0.065
+        assertTrue(VadStateMachine.computeRms(realVoice) >= 0.06f)
+        repeat(VadSensitivity.LOW.onsetFrames - 1) {
+            val res = vad.processFrame(realVoice, now)
+            assertEquals("LOW must require full 10 onset frames (200 ms)", VadPhase.LISTENING, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val confirmed = vad.processFrame(realVoice, now)
+        assertEquals(VadPhase.SPEAKING, confirmed.phase)
+        assertTrue(vad.isSpeaking())
+    }
+
+    @Test
+    fun veryLowSensitivityIgnores0042NoiseAndTriggersOnRealVoiceAt008Plus() {
+        val vad = VadStateMachine(silenceTimeoutMs = 1_000L, sensitivity = VadSensitivity.VERY_LOW)
+        var now = 1_000L
+
+        // Quiet room baseline first.
+        repeat(30) {
+            assertEquals(VadPhase.LISTENING, vad.processFrame(silenceFrame(), now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Room/office chatter at ~0.042 RMS (< VERY_LOW minRms 0.050) stays LISTENING.
+        val officeNoise = toneFrame(0.0594) // RMS ~ 0.0420
+        val noiseRms = VadStateMachine.computeRms(officeNoise)
+        assertEquals(0.042f, noiseRms, 0.001f)
+        repeat(25) {
+            val res = vad.processFrame(officeNoise, now)
+            assertEquals(VadPhase.LISTENING, res.phase)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Reset to clean quiet room floor, then verify close-mic voice at ~0.085 RMS triggers after 12 frames (240 ms).
+        vad.reset()
+        repeat(30) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val closeVoice = toneFrame(0.120) // RMS ~ 0.085
+        assertTrue(VadStateMachine.computeRms(closeVoice) >= 0.08f)
+        repeat(VadSensitivity.VERY_LOW.onsetFrames - 1) {
+            val res = vad.processFrame(closeVoice, now)
+            assertEquals("VERY_LOW must require full 12 onset frames (240 ms)", VadPhase.LISTENING, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val confirmed = vad.processFrame(closeVoice, now)
+        assertEquals(VadPhase.SPEAKING, confirmed.phase)
+        assertTrue(vad.isSpeaking())
     }
 }

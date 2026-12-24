@@ -368,6 +368,30 @@ class VoxLoopPrefsTest {
         assertFalse(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE))
     }
 
+    @Test
+    fun vadSensitivityParsesAndPersistsAllFourPresetsIncludingVeryLow() {
+        val backing = InMemorySharedPreferences()
+        val prefs = VoxLoopPrefs(backing)
+
+        assertEquals(VadSensitivity.MEDIUM, prefs.vadSensitivity)
+        assertEquals(VadSensitivity.VERY_LOW, VadSensitivity.parseOrNull("very_low"))
+        assertEquals(VadSensitivity.VERY_LOW, VadSensitivity.parseOrNull(" VERY_LOW "))
+        assertEquals(VadSensitivity.VERY_LOW, VadSensitivity.fromKey("very_low"))
+        assertEquals(VadSensitivity.MEDIUM, VadSensitivity.fromKey("unknown"))
+        assertEquals(null, VadSensitivity.parseOrNull("unknown"))
+
+        for (preset in listOf(
+            VadSensitivity.VERY_LOW,
+            VadSensitivity.LOW,
+            VadSensitivity.MEDIUM,
+            VadSensitivity.HIGH,
+        )) {
+            prefs.vadSensitivity = preset
+            val reloaded = VoxLoopPrefs(backing)
+            assertEquals(preset, reloaded.vadSensitivity)
+        }
+    }
+
     private class InMemorySharedPreferences : SharedPreferences {
         private val data = LinkedHashMap<String, Any?>()
 

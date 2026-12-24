@@ -94,7 +94,6 @@ import {
   DEFAULT_PREVIEW_SECS,
   DEFAULT_VOICE_PROVIDER_PREFERENCE,
   DEFAULT_VOLUME,
-  HANDS_FREE_SENSITIVITY_OPTIONS,
   HANDS_FREE_SILENCE_OPTIONS,
   MAX_ATTACHMENT_BYTES,
   MAX_PENDING_ATTACHMENTS,
@@ -107,6 +106,7 @@ import {
   VOICE_SPEED_STEPS,
   isImageAttachment,
   isNotifyFreshForAutoReply,
+  normalizeHandsFreeSensitivity,
   shouldStickyOverrideNotify,
   type AppSettings,
   type AttachmentRef,
@@ -502,10 +502,7 @@ function loadSettings(platform: PlatformKind): {
       ? (parsedSilenceMs as HandsFreeSilenceMs)
       : defaults.handsFreeSilenceMs;
     const validSensitivity: HandsFreeSensitivity =
-      typeof parsed.handsFreeSensitivity === 'string' &&
-      (HANDS_FREE_SENSITIVITY_OPTIONS as readonly string[]).includes(parsed.handsFreeSensitivity)
-        ? (parsed.handsFreeSensitivity as HandsFreeSensitivity)
-        : defaults.handsFreeSensitivity;
+      normalizeHandsFreeSensitivity(parsed.handsFreeSensitivity) ?? defaults.handsFreeSensitivity;
 
     return {
       settings: {
@@ -2219,6 +2216,14 @@ export class VoxLoopStore {
         normalizedPatch.playbackRate = validRate;
       } else {
         delete normalizedPatch.playbackRate;
+      }
+    }
+    if (patch.handsFreeSensitivity !== undefined) {
+      const validSensitivity = normalizeHandsFreeSensitivity(patch.handsFreeSensitivity);
+      if (validSensitivity !== null) {
+        normalizedPatch.handsFreeSensitivity = validSensitivity;
+      } else {
+        delete normalizedPatch.handsFreeSensitivity;
       }
     }
 

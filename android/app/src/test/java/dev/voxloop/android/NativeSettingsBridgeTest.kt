@@ -172,6 +172,7 @@ class NativeSettingsBridgeTest {
         }
 
         for ((wire, expected) in listOf(
+            "very_low" to VadSensitivity.VERY_LOW,
             "low" to VadSensitivity.LOW,
             "medium" to VadSensitivity.MEDIUM,
             "high" to VadSensitivity.HIGH,

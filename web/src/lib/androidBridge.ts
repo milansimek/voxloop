@@ -1,3 +1,9 @@
+import {
+  DEFAULT_HANDS_FREE_SENSITIVITY,
+  normalizeHandsFreeSensitivity,
+  type HandsFreeSensitivity,
+} from './types';
+
 export type AndroidPermissionKind =
   | 'mic'
   | 'notifications'
@@ -22,7 +28,7 @@ export interface AndroidNativeSettings {
   allowRemoteOpen: boolean;
   backgroundServiceEnabled: boolean;
   silenceTimeoutMs: number;
-  vadSensitivity: string;
+  vadSensitivity: HandsFreeSensitivity;
   permissions: AndroidPermissionsState;
 }
 
@@ -154,9 +160,7 @@ export function readAndroidNativeSettings(): AndroidNativeSettings | null {
       backgroundServiceEnabled: asBool(parsed.backgroundServiceEnabled, true),
       silenceTimeoutMs: asNumber(parsed.silenceTimeoutMs, 3000),
       vadSensitivity:
-        typeof parsed.vadSensitivity === 'string' && parsed.vadSensitivity.trim()
-          ? parsed.vadSensitivity.trim().toLowerCase()
-          : 'medium',
+        normalizeHandsFreeSensitivity(parsed.vadSensitivity) ?? DEFAULT_HANDS_FREE_SENSITIVITY,
       permissions: {
         mic: asBool(perms.mic, false),
         notifications: asBool(perms.notifications, false),

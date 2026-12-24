@@ -12,10 +12,12 @@ enum class VadSensitivity(
     val label: String,
     val minRms: Float,
     val noiseMultiplier: Float,
+    val onsetFrames: Int,
 ) {
-    LOW("low", "Low", 0.016f, 3.8f),
-    MEDIUM("medium", "Medium", 0.007f, 3.0f),
-    HIGH("high", "High", 0.0045f, 2.3f);
+    VERY_LOW("very_low", "Very Low", 0.050f, 6.5f, 12),
+    LOW("low", "Low", 0.032f, 5.0f, 10),
+    MEDIUM("medium", "Medium", 0.014f, 3.5f, 8),
+    HIGH("high", "High", 0.006f, 2.5f, 6);
 
     companion object {
         fun parseOrNull(raw: String?): VadSensitivity? {

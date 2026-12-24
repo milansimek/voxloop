@@ -35,6 +35,7 @@ interface SensitivityConfig {
 }
 
 const SENSITIVITY_CONFIG: Record<HandsFreeSensitivity, SensitivityConfig> = {
+  very_low: { absFloor: 0.068, floorMult: 4.8, continueRatio: 0.70 },
   low: { absFloor: 0.040, floorMult: 3.8, continueRatio: 0.65 },
   medium: { absFloor: 0.024, floorMult: 2.8, continueRatio: 0.60 },
   high: { absFloor: 0.012, floorMult: 2.1, continueRatio: 0.56 },

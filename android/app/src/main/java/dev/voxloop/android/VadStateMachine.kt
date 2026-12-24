@@ -24,8 +24,9 @@ data class VadFrameResult(
  *
  * Features:
  * - 400 ms circular pre-roll buffer so initial consonants are never clipped.
- * - Adaptive ambient noise floor + configurable sensitivity threshold.
- * - 100 ms speech-onset confirmation to reject brief taps, clicks, or bumps.
+ * - Adaptive ambient noise floor + configurable sensitivity threshold & onset duration.
+ * - Speech-vs-click onset classifier (crest factor, zero-crossing rate, 4-subframe steadiness)
+ *   to reject typing, mouse clicks, desk thumps, and high-frequency hiss without clipping active speech.
  * - Configurable trailing silence timeout (default 3000 ms) + 180 s (3 min) max utterance cap.
  * - Self-playback echo gate (active during TTS playback + 450 ms post-playback cooldown).
  */
@@ -35,7 +36,9 @@ class VadStateMachine(
 ) {
     private val stateLock = Any()
     private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAME_COUNT + 2)
-    private val onsetFrames = ArrayList<ShortArray>(BARGE_IN_ONSET_FRAMES + MAX_ONSET_DIP_FRAMES + 2)
+    private val onsetFrames = ArrayList<ShortArray>(
+        max(VadSensitivity.entries.maxOf { it.onsetFrames }, BARGE_IN_ONSET_FRAMES) + MAX_ONSET_DIP_FRAMES + 2,
+    )
     private val utteranceFrames = ArrayList<ShortArray>(256)
 
     @Volatile private var noiseFloorRms = INITIAL_NOISE_FLOOR
@@ -211,9 +214,9 @@ class VadStateMachine(
             baseOnsetThreshold
         }
         val requiredOnsetFrames = if (inBargeInWindow) {
-            BARGE_IN_ONSET_FRAMES
+            max(sens.onsetFrames, BARGE_IN_ONSET_FRAMES)
         } else {
-            ONSET_CONFIRM_FRAMES
+            sens.onsetFrames
         }
         lastFrameRms = rms
         lastOnsetThreshold = onsetThreshold
@@ -222,7 +225,7 @@ class VadStateMachine(
         val frameCopy = frame.copyOf()
 
         if (!speaking) {
-            val isSpeechEnergy = rms >= onsetThreshold
+            val isSpeechEnergy = isSpeechLikeOnsetFrame(frame, rms, onsetThreshold)
             if (isSpeechEnergy) {
                 onsetActiveFrames += 1
                 onsetFrames.add(frameCopy)
@@ -267,9 +270,9 @@ class VadStateMachine(
                     onsetDipFrames = 0
                 }
                 pushPreRollLocked(frameCopy)
-                // Freeze ambient noise floor during TTS playback so loudspeaker/headset bleed
-                // cannot inflate the threshold and deafen barge-in or subsequent speech.
-                if (!inBargeInWindow) {
+                // Adapt ambient noise floor only on sub-threshold background frames while TTS is idle,
+                // so rejected impulsive clicks/thumps/hiss and TTS bleed cannot inflate the threshold.
+                if (!inBargeInWindow && rms < baseOnsetThreshold) {
                     updateNoiseFloorLocked(rms)
                 }
             }
@@ -354,7 +357,8 @@ class VadStateMachine(
         var keepFrames = totalFrames
         if (trimTrailingSilence && trailingSilenceMs > TAIL_KEEP_MS) {
             val excessFrames = ((trailingSilenceMs - TAIL_KEEP_MS) / FRAME_DURATION_MS).toInt()
-            keepFrames = max(ONSET_CONFIRM_FRAMES, totalFrames - excessFrames)
+            val minKeepFrames = min(totalFrames, sensitivity.onsetFrames)
+            keepFrames = max(minKeepFrames, totalFrames - excessFrames)
         }
         keepFrames = keepFrames.coerceIn(0, totalFrames)
         var totalSamples = 0
@@ -377,9 +381,7 @@ class VadStateMachine(
         const val FRAME_SAMPLES = 320 // 20 ms @ 16 kHz
         const val PRE_ROLL_MS = 400L
         const val PRE_ROLL_FRAME_COUNT = (PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 20 frames
-        const val SPEECH_ONSET_MS = 100L
-        const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 5 frames
-        const val BARGE_IN_ONSET_FRAMES = 9 // ~180 ms confirmation during TTS playback
+        const val BARGE_IN_ONSET_FRAMES = 9 // ~180 ms minimum confirmation during TTS playback
         const val BARGE_IN_STRICT_SPEAKER_MULTIPLIER = 1.5f
         const val BARGE_IN_STRICT_PRE_ROLL_MS = 140L
         const val BARGE_IN_STRICT_PRE_ROLL_FRAMES = (BARGE_IN_STRICT_PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 7 frames
@@ -389,6 +391,13 @@ class VadStateMachine(
         const val TTS_ECHO_COOLDOWN_MS = 450L
         const val DEFAULT_CANCEL_COOLDOWN_MS = 550L
 
+        const val ONSET_MAX_CREST_FACTOR = 6.5f
+        const val ONSET_MIN_ZCR = 0.012f
+        const val ONSET_MAX_ZCR = 0.38f
+        const val ONSET_SUBFRAME_COUNT = 4
+        const val ONSET_SUBFRAME_MIN_ACTIVE = 2
+        const val ONSET_SUBFRAME_RATIO = 0.45f
+
         private const val TAIL_KEEP_MS = 240L
         private const val MAX_ONSET_DIP_FRAMES = 1
         private const val SUSTAIN_HYSTERESIS_RATIO = 0.72f
@@ -397,6 +406,76 @@ class VadStateMachine(
         private const val MAX_NOISE_FLOOR = 0.060f
         private const val NOISE_ALPHA_UP = 0.03f
         private const val NOISE_ALPHA_DOWN = 0.12f
+
+        /**
+         * Pure onset classifier separating sustained speech frames from sharp impulsive
+         * transients (keyboard clacks, mouse clicks, desk taps), ultra-low desk thumps,
+         * and high-frequency clicks/hiss. Applied only during onset (!speaking) so soft
+         * consonants and fricatives inside active speech are never clipped.
+         */
+        fun isSpeechLikeOnsetFrame(
+            frame: ShortArray,
+            rms: Float,
+            onsetThreshold: Float,
+        ): Boolean {
+            if (
+                frame.size < ONSET_SUBFRAME_COUNT ||
+                !rms.isFinite() ||
+                rms <= 0f ||
+                !onsetThreshold.isFinite() ||
+                rms < onsetThreshold
+            ) {
+                return false
+            }
+
+            // 1. Crest factor (peak / rms) + 2. Normalized zero-crossing rate
+            var peakRaw = 0
+            var crossings = 0
+            val firstSample = frame[0].toInt()
+            peakRaw = if (firstSample < 0) -firstSample else firstSample
+            var prevNonNeg = firstSample >= 0
+            for (i in 1 until frame.size) {
+                val s = frame[i].toInt()
+                val absS = if (s < 0) -s else s
+                if (absS > peakRaw) {
+                    peakRaw = absS
+                }
+                val curNonNeg = s >= 0
+                if (curNonNeg != prevNonNeg) {
+                    crossings += 1
+                    prevNonNeg = curNonNeg
+                }
+            }
+
+            val peak = peakRaw / 32768.0f
+            if (peak / rms > ONSET_MAX_CREST_FACTOR) {
+                return false
+            }
+
+            val zcr = crossings.toFloat() / (frame.size - 1)
+            if (zcr < ONSET_MIN_ZCR || zcr > ONSET_MAX_ZCR) {
+                return false
+            }
+
+            // 3. 4-subframe steadiness: isolated 3-5 ms keystrokes spike only 1 subframe
+            val subLen = frame.size / ONSET_SUBFRAME_COUNT
+            val subThreshold = onsetThreshold * ONSET_SUBFRAME_RATIO
+            var activeSubFrames = 0
+            for (s in 0 until ONSET_SUBFRAME_COUNT) {
+                val start = s * subLen
+                val end = start + subLen
+                var sumSq = 0.0
+                for (i in start until end) {
+                    val normalized = frame[i] / 32768.0
+                    sumSq += normalized * normalized
+                }
+                val subRms = sqrt(sumSq / subLen).toFloat()
+                if (subRms >= subThreshold) {
+                    activeSubFrames += 1
+                }
+            }
+            return activeSubFrames >= ONSET_SUBFRAME_MIN_ACTIVE
+        }
 
         fun computeRms(frame: ShortArray): Float {
             if (frame.isEmpty()) return 0f

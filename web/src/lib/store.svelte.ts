@@ -169,6 +169,7 @@ const STORAGE_SELECTED_TV_DEVICE_ID = 'voxloop.selectedTvDeviceId';
 const STORAGE_HARD_PIN_TARGET = 'voxloop_hard_pin_target';
 const DEFAULT_INTRO_VOICE = 'us_warm_female';
 const SPLIT_VIEW_MIN_WIDTH = 580;
+const PENDING_FOLLOW_TIMEOUT_MS = 10_000;
 
 const VALID_PTT_KEYS: readonly PttKey[] = [
   'RightAlt',
@@ -899,6 +900,11 @@ export class VoxLoopStore {
   private liveTargetProbeAbortController: AbortController | null = null;
   private externalVoiceCaptureProvider: (() => VoiceCaptureSnapshot | null) | null = null;
   private externalAudioPlaybackProvider: (() => ReadonlySet<string>) | null = null;
+  private externalPlaybackActive = false;
+  private activePlaybackMessageId: string | null = null;
+  private pendingFollowMessageId: string | null = null;
+  private pendingFollowTimer: number | null = null;
+  private lastPlaybackFollowMessageId: string | null = null;
   private pttPollTimers: number[] = [];
   private recentOpenUrls = new Map<string, number>();
   private pendingDeepLinkId: string | null = null;
@@ -1254,6 +1260,95 @@ export class VoxLoopStore {
     this.externalAudioPlaybackProvider = provider;
   }
 
+  private clearPendingFollow(): void {
+    this.pendingFollowMessageId = null;
+    if (this.pendingFollowTimer !== null) {
+      window.clearTimeout(this.pendingFollowTimer);
+      this.pendingFollowTimer = null;
+    }
+  }
+
+  private setPendingFollow(messageId: string): void {
+    this.clearPendingFollow();
+    this.pendingFollowMessageId = messageId;
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      this.pendingFollowTimer = window.setTimeout(() => {
+        this.pendingFollowTimer = null;
+        if (this.pendingFollowMessageId === messageId) {
+          this.pendingFollowMessageId = null;
+        }
+      }, PENDING_FOLLOW_TIMEOUT_MS);
+    }
+  }
+
+  private hasActivePendingFollow(): boolean {
+    if (!this.pendingFollowMessageId) return false;
+    const msg = this.getMessageById(this.pendingFollowMessageId);
+    if (!msg || msg.status !== 'waiting') {
+      this.clearPendingFollow();
+      return false;
+    }
+    return true;
+  }
+
+  private isPlaybackBusyForAutoFollow(): boolean {
+    if (!this.isActiveSpeaker || this.isDnd) {
+      return false;
+    }
+    if (this.externalPlaybackActive) {
+      return true;
+    }
+    const pendingIds = this.externalAudioPlaybackProvider?.();
+    if (pendingIds && pendingIds.size > 0) {
+      return true;
+    }
+    return this.hasActivePendingFollow();
+  }
+
+  private canAutoFollowIncomingChat(): boolean {
+    return Boolean(
+      this.viewMode === 'chat' &&
+        !this.settingsOpen &&
+        !this.hardPinnedSession &&
+        this.settings.chatFollowIncoming &&
+        !this.isVoiceCaptureLocked(),
+    );
+  }
+
+  private maybeFollowPlaybackMessage(messageId: string): void {
+    if (this.lastPlaybackFollowMessageId === messageId) {
+      return;
+    }
+    const msg = this.getMessageById(messageId);
+    if (!msg) {
+      return;
+    }
+    this.lastPlaybackFollowMessageId = messageId;
+    if (!this.canAutoFollowIncomingChat()) {
+      return;
+    }
+    const peer = msg.agent_peer?.trim();
+    if (peer && peer !== this.activeThreadPeer) {
+      this.selectChatSession(peer);
+    }
+  }
+
+  syncPlaybackState(
+    playingMessageId: string | null,
+    isPlaybackBusy = Boolean(playingMessageId),
+  ): void {
+    const cleanId = playingMessageId?.trim() || null;
+    this.externalPlaybackActive = Boolean(isPlaybackBusy || cleanId);
+    this.activePlaybackMessageId = cleanId;
+
+    if (cleanId) {
+      if (this.pendingFollowMessageId) {
+        this.clearPendingFollow();
+      }
+      this.maybeFollowPlaybackMessage(cleanId);
+    }
+  }
+
   isVoiceCaptureLocked(): boolean {
     return Boolean(
       this.externalVoiceCaptureProvider?.() ||
@@ -1364,6 +1459,7 @@ export class VoxLoopStore {
     }
     this.closeStream();
     this.clearStickyTarget();
+    this.clearPendingFollow();
     if (this.toastTimer !== null) {
       window.clearTimeout(this.toastTimer);
     }
@@ -4561,6 +4657,12 @@ export class VoxLoopStore {
             this.messageRemovedListener?.(id);
           }
         }
+        if (
+          this.pendingFollowMessageId &&
+          (!this.isActiveSpeaker || this.isDnd || !nextWaitingIds.has(this.pendingFollowMessageId))
+        ) {
+          this.clearPendingFollow();
+        }
 
         if (this.pendingDeepLinkId) {
           const target = this.messages.find((m) => m.id === this.pendingDeepLinkId);
@@ -4590,6 +4692,9 @@ export class VoxLoopStore {
         ) {
           this.selectedMessageId = this.waitingAskMessages[0]?.id ?? this.messages[0]?.id ?? null;
         }
+        if (this.activePlaybackMessageId) {
+          this.maybeFollowPlaybackMessage(this.activePlaybackMessageId);
+        }
         break;
       }
 
@@ -4605,6 +4710,10 @@ export class VoxLoopStore {
             this.activeMessage.mode === 'ask' &&
             (!this.activeThreadPeer || this.activeMessage.agent_peer === this.activeThreadPeer),
         );
+        const isCurrentPlaybackMsg = Boolean(
+          this.activePlaybackMessageId && this.activePlaybackMessageId === event.message.id,
+        );
+        const playbackIdle = !this.isPlaybackBusyForAutoFollow();
         this.upsertMessage(event.message);
         this.setUnreadCount(event.unread_count);
 
@@ -4619,9 +4728,15 @@ export class VoxLoopStore {
           this.settings.chatFollowIncoming &&
           !alreadyKnown &&
           event.message.agent_peer &&
-          event.message.agent_peer !== this.activeThreadPeer
+          (playbackIdle || isCurrentPlaybackMsg)
         ) {
-          this.selectChatSession(event.message.agent_peer);
+          this.lastPlaybackFollowMessageId = event.message.id;
+          if (event.message.agent_peer !== this.activeThreadPeer) {
+            this.selectChatSession(event.message.agent_peer);
+          } else if (!viewingWaitingAsk) {
+            this.selectedDispatchId = null;
+            this.selectedMessageId = event.message.id;
+          }
         } else if (this.activeThreadPeer) {
           if (
             event.message.agent_peer === this.activeThreadPeer &&
@@ -4638,6 +4753,9 @@ export class VoxLoopStore {
           this.selectedMessageId = event.message.id;
         }
         if (!alreadyKnown && isWaiting) {
+          if (this.isActiveSpeaker && !this.isDnd && playbackIdle && !isCurrentPlaybackMsg) {
+            this.setPendingFollow(event.message.id);
+          }
           if (this.isActiveSpeaker && !this.nativeAndroidRuntime) {
             this.autoAcknowledgeOlderNotifications(event.message.id);
           }
@@ -4656,6 +4774,9 @@ export class VoxLoopStore {
               }
             : m,
         );
+        if (this.pendingFollowMessageId === event.id && !event.audio_url && event.error) {
+          this.clearPendingFollow();
+        }
         this.messageAudioReadyListener?.(
           event.id,
           event.audio_url ?? null,
@@ -4669,6 +4790,9 @@ export class VoxLoopStore {
         this.upsertMessage(event.message);
         this.pruneConsumedPendingAttachments(event.message.reply_attachments);
         this.setUnreadCount(event.unread_count);
+        if (this.pendingFollowMessageId === event.message.id) {
+          this.clearPendingFollow();
+        }
         this.messageRemovedListener?.(event.message.id);
         this.advanceSelectionAfterResolve(event.message.id);
         if (event.message.agent_peer) {
@@ -4684,6 +4808,9 @@ export class VoxLoopStore {
       case 'message_dismissed': {
         this.markDismissed(event.id);
         this.setUnreadCount(event.unread_count);
+        if (this.pendingFollowMessageId === event.id) {
+          this.clearPendingFollow();
+        }
         this.messageRemovedListener?.(event.id);
         this.advanceSelectionAfterResolve(event.id);
         break;
@@ -4726,6 +4853,9 @@ export class VoxLoopStore {
       case 'speaker_changed': {
         this.activeSpeakerDeviceId = event.active_speaker_device_id;
         this.devices = event.devices;
+        if (!this.isActiveSpeaker) {
+          this.clearPendingFollow();
+        }
         break;
       }
 
@@ -4994,6 +5124,9 @@ export class VoxLoopStore {
   }
 
   acknowledgeFinishedNotificationIfSuperseded(finishedId: string): void {
+    if (this.pendingFollowMessageId === finishedId) {
+      this.clearPendingFollow();
+    }
     if (!this.isActiveSpeaker || this.nativeAndroidRuntime) return;
     const finished = this.messages.find((m) => m.id === finishedId);
     if (!finished || finished.status !== 'waiting' || finished.mode !== 'notify') return;
@@ -5014,6 +5147,9 @@ export class VoxLoopStore {
   }
 
   private updateLocalDnd(deviceId: string, enabled: boolean): void {
+    if (deviceId === this.deviceId && enabled) {
+      this.clearPendingFollow();
+    }
     const exists = this.devices.some((d) => d.device_id === deviceId);
     if (exists) {
       this.devices = this.devices.map((d) =>

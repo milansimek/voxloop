@@ -119,6 +119,7 @@ Object.defineProperty(globalThis, 'navigator', {
 let viteServer;
 let VoxLoopStore;
 let PttController;
+let AudioQueue;
 let parseSwitchChatCommand;
 let resolveMatchedSwitchSession;
 let isBareSessionAddress;
@@ -272,11 +273,13 @@ before(async () => {
   const voiceCmdMod = await viteServer.ssrLoadModule('/src/lib/voiceCommands.ts');
   const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
   const pttMod = await viteServer.ssrLoadModule('/src/lib/ptt.svelte.ts');
+  const audioMod = await viteServer.ssrLoadModule('/src/lib/audio.svelte.ts');
   parseSwitchChatCommand = voiceCmdMod.parseSwitchChatCommand;
   resolveMatchedSwitchSession = voiceCmdMod.resolveMatchedSwitchSession;
   isBareSessionAddress = voiceCmdMod.isBareSessionAddress;
   VoxLoopStore = storeMod.VoxLoopStore;
   PttController = pttMod.PttController;
+  AudioQueue = audioMod.AudioQueue;
 });
 
 after(async () => {
@@ -1552,6 +1555,409 @@ describe('Bare-session-name chat switching', () => {
       assert.equal(dispatches.length, 1);
       assert.equal(dispatches[0].body.peer, 'agent-alpha');
       assert.equal(dispatches[0].body.text, 'Switch chat Beta.');
+    } finally {
+      store.destroy();
+    }
+  });
+});
+
+describe('Playback-synced chatFollowIncoming', () => {
+  class FakeAudioElement {
+    constructor() {
+      this.listeners = new Map();
+      this.preload = '';
+      this.volume = 1;
+      this.playbackRate = 1;
+      this.defaultPlaybackRate = 1;
+      this.preservesPitch = true;
+      this.src = '';
+      this.currentTime = 0;
+      this.duration = 8;
+      this.paused = true;
+      this.ended = false;
+      this.readyState = 4;
+      FakeAudioElement.last = this;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type) {
+      for (const fn of this.listeners.get(type) ?? []) fn();
+    }
+    play() {
+      this.paused = false;
+      this.ended = false;
+      this.emit('play');
+      return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
+      this.emit('pause');
+    }
+  }
+  FakeAudioElement.last = null;
+
+  function makeActiveSpeakerStore(opts = {}) {
+    const store = new VoxLoopStore();
+    store.sessions = [
+      makeSession('agent-x', { title: 'Agent X' }),
+      makeSession('agent-a', { title: 'Agent A' }),
+      makeSession('agent-b', { title: 'Agent B' }),
+      makeSession('agent-c', { title: 'Agent C' }),
+    ];
+    const isSpeaker = opts.isActiveSpeaker ?? true;
+    const isDnd = opts.dndEnabled ?? false;
+    store.activeSpeakerDeviceId = isSpeaker ? store.deviceId : 'other-speaker-device';
+    store.devices = [
+      {
+        device_id: store.deviceId,
+        label: store.deviceLabel,
+        platform: store.platform,
+        is_active_speaker: isSpeaker,
+        dnd_enabled: isDnd,
+        last_seen_at: '2026-12-20T15:00:00.000Z',
+        online: true,
+      },
+    ];
+    store.updateSettings({ chatFollowIncoming: true });
+    store.openChatView(opts.initialPeer ?? 'agent-x');
+    return store;
+  }
+
+  it('switches immediately on idle arrival, holds while Agent A is playing/pending, and switches on playback transition to Agent B', () => {
+    const store = makeActiveSpeakerStore();
+    try {
+      // Rule A: idle arrival switches immediately to Agent A before TTS starts
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({
+          id: 'msg-a',
+          mode: 'ask',
+          agent_peer: 'agent-a',
+          created_at: '2026-12-20T15:01:00.000Z',
+        }),
+        unread_count: 1,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // Edge case (1-2s Android TTS synthesis window): msg-b arrives before msg-a starts speaking
+      // pendingFollowMessageId must hold on Agent A so msg-b does NOT steal the chat early
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({
+          id: 'msg-b',
+          mode: 'ask',
+          agent_peer: 'agent-b',
+          created_at: '2026-12-20T15:01:01.000Z',
+        }),
+        unread_count: 2,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // Native/Web playback starts for msg-a -> stays on Agent A
+      store.syncPlaybackState('msg-a', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // Rule B: msg-c arrives while msg-a is actively playing -> stays on Agent A
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({
+          id: 'msg-c',
+          mode: 'ask',
+          agent_peer: 'agent-c',
+          created_at: '2026-12-20T15:01:02.000Z',
+        }),
+        unread_count: 3,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // Rule C: playback transitions to msg-b -> switches cleanly to Agent B
+      store.syncPlaybackState('msg-b', true);
+      assert.equal(store.activeThreadPeer, 'agent-b');
+
+      // Rule C: playback transitions to msg-c -> switches cleanly to Agent C
+      store.syncPlaybackState('msg-c', true);
+      assert.equal(store.activeThreadPeer, 'agent-c');
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('holds while paused for barge-in or queued in AudioQueue, and switches cleanly when AudioQueue advances to Agent B', () => {
+    const origAudio = globalThis.Audio;
+    globalThis.Audio = FakeAudioElement;
+    FakeAudioElement.last = null;
+
+    const store = makeActiveSpeakerStore();
+    const audio = new AudioQueue({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getMessage: (id) => store.getMessageById(id),
+      getSelectedMessage: () => store.activeMessage,
+      onAutoFocusMessage: () => {},
+    });
+    const syncFromAudio = () => {
+      const playingId =
+        audio.isOutputActive || audio.currentPhase === 'awaiting_body'
+          ? audio.currentMessageId
+          : null;
+      store.syncPlaybackState(playingId, audio.hasActiveOrQueuedPlayback);
+    };
+
+    try {
+      store.setExternalAudioPlaybackProvider(() => audio.getPendingPlaybackIds());
+      store.setLifecycleListeners({
+        onMessageCreated: (msg) => {
+          audio.enqueueIncoming(msg);
+          syncFromAudio();
+        },
+      });
+
+      // Idle arrival -> switches to Agent A and starts AudioQueue playback
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({
+          id: 'msg-web-a',
+          mode: 'ask',
+          agent_peer: 'agent-a',
+          audio_url: '/api/v1/voice/audio/msg-web-a.opus',
+          created_at: '2026-12-20T15:02:00.000Z',
+        }),
+        unread_count: 1,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+      assert.equal(audio.isPlaying, true);
+      assert.equal(audio.hasActiveOrQueuedPlayback, true);
+
+      // Pause Agent A for user barge-in -> audio is paused but still hasActiveOrQueuedPlayback
+      audio.setUserSpeaking(true);
+      syncFromAudio();
+      assert.equal(audio.isPlaying, false);
+      assert.equal(audio.pausedForUserSpeech, true);
+      assert.equal(audio.hasActiveOrQueuedPlayback, true);
+
+      // Arrival of Agent B while Agent A is paused for barge-in -> stays on Agent A and queues B
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({
+          id: 'msg-web-b',
+          mode: 'ask',
+          agent_peer: 'agent-b',
+          audio_url: '/api/v1/voice/audio/msg-web-b.opus',
+          created_at: '2026-12-20T15:02:02.000Z',
+        }),
+        unread_count: 2,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+      assert.deepEqual(audio.queueIds, ['msg-web-b']);
+
+      // Simulate Agent A resuming and finishing -> AudioQueue advances to Agent B
+      audio.pausedForUserSpeech = false;
+      audio.setUserSpeaking(false);
+      FakeAudioElement.last.ended = true;
+      FakeAudioElement.last.emit('ended');
+      syncFromAudio();
+
+      assert.equal(audio.currentMessageId, 'msg-web-b');
+      assert.equal(store.activeThreadPeer, 'agent-b');
+    } finally {
+      audio.destroy();
+      store.destroy();
+      globalThis.Audio = origAudio;
+    }
+  });
+
+  it('does NOT yank user back to Agent A when same playingMessageId stays active or resumes after user navigates to Agent C', () => {
+    const store = makeActiveSpeakerStore();
+    try {
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-a', mode: 'ask', agent_peer: 'agent-a' }),
+        unread_count: 1,
+      });
+      store.syncPlaybackState('msg-a', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // Queue msg-b while msg-a plays
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-b', mode: 'ask', agent_peer: 'agent-b' }),
+        unread_count: 2,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // User manually switches to Agent C mid-playback
+      store.selectChatSession('agent-c');
+      assert.equal(store.activeThreadPeer, 'agent-c');
+
+      // Repeated playback state updates for the same msg-a (including pause & resume) must NOT yank back
+      store.syncPlaybackState('msg-a', true);
+      assert.equal(store.activeThreadPeer, 'agent-c');
+      store.syncPlaybackState(null, true);
+      store.syncPlaybackState('msg-a', true);
+      assert.equal(store.activeThreadPeer, 'agent-c');
+
+      // Only when playback transitions to a NEW message (msg-b) does it follow to Agent B
+      store.syncPlaybackState('msg-b', true);
+      assert.equal(store.activeThreadPeer, 'agent-b');
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('never switches on arrival OR playback transition while hard-pinned', () => {
+    const store = makeActiveSpeakerStore({ initialPeer: 'agent-a' });
+    try {
+      store.pinSession(makeSession('agent-a', { title: 'Agent A' }));
+
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-b', mode: 'ask', agent_peer: 'agent-b' }),
+        unread_count: 1,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      store.syncPlaybackState('msg-b', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-c', mode: 'ask', agent_peer: 'agent-c' }),
+        unread_count: 2,
+      });
+      store.syncPlaybackState('msg-c', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('switches immediately on arrival on silent (!isActiveSpeaker) and DND devices since audio will not play', () => {
+    // 1. Non-active-speaker device
+    const silentStore = makeActiveSpeakerStore({ isActiveSpeaker: false, dndEnabled: false });
+    try {
+      silentStore.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-s1', mode: 'ask', agent_peer: 'agent-a' }),
+        unread_count: 1,
+      });
+      assert.equal(silentStore.activeThreadPeer, 'agent-a');
+
+      silentStore.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-s2', mode: 'ask', agent_peer: 'agent-b' }),
+        unread_count: 2,
+      });
+      assert.equal(silentStore.activeThreadPeer, 'agent-b');
+    } finally {
+      silentStore.destroy();
+    }
+
+    // 2. Active speaker with DND enabled
+    const dndStore = makeActiveSpeakerStore({ isActiveSpeaker: true, dndEnabled: true });
+    try {
+      dndStore.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-d1', mode: 'ask', agent_peer: 'agent-a' }),
+        unread_count: 1,
+      });
+      assert.equal(dndStore.activeThreadPeer, 'agent-a');
+
+      dndStore.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-d2', mode: 'ask', agent_peer: 'agent-b' }),
+        unread_count: 2,
+      });
+      assert.equal(dndStore.activeThreadPeer, 'agent-b');
+    } finally {
+      dndStore.destroy();
+    }
+  });
+
+  it('follows cleanly when native playingMessageId arrives before message_created, and clears pending follow if Agent A resolves early', () => {
+    const store = makeActiveSpeakerStore();
+    try {
+      // Idle arrival for msg-a -> switches to Agent A and sets pendingFollowMessageId
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-a', mode: 'ask', agent_peer: 'agent-a' }),
+        unread_count: 1,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      // Agent A is dismissed before TTS ever starts -> clears pendingFollowMessageId so playback is idle again
+      store.applyStreamEvent({
+        type: 'message_dismissed',
+        id: 'msg-a',
+        unread_count: 0,
+      });
+
+      // Next arrival msg-b sees idle playback -> switches immediately to Agent B
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-b', mode: 'ask', agent_peer: 'agent-b' }),
+        unread_count: 1,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-b');
+      store.syncPlaybackState('msg-b', true);
+
+      // Out-of-order Android update: native playback flips to msg-c before WebView SSE delivers msg-c
+      store.syncPlaybackState('msg-c', true);
+      assert.equal(store.activeThreadPeer, 'agent-b');
+
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-c', mode: 'ask', agent_peer: 'agent-c' }),
+        unread_count: 2,
+      });
+      assert.equal(store.activeThreadPeer, 'agent-c');
+    } finally {
+      store.destroy();
+    }
+  });
+
+  it('respects view/settings/voice-capture guards on playback transitions', () => {
+    const store = makeActiveSpeakerStore();
+    try {
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-a', mode: 'ask', agent_peer: 'agent-a' }),
+        unread_count: 1,
+      });
+      store.syncPlaybackState('msg-a', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-b', mode: 'ask', agent_peer: 'agent-b' }),
+        unread_count: 2,
+      });
+
+      // Settings open -> playback transition must NOT close settings or switch chat
+      store.settingsOpen = true;
+      store.syncPlaybackState('msg-b', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+      assert.equal(store.settingsOpen, true);
+      store.settingsOpen = false;
+
+      // Voice capture locked -> playback transition must NOT switch chat
+      store.applyStreamEvent({
+        type: 'message_created',
+        message: makeMessage({ id: 'msg-c', mode: 'ask', agent_peer: 'agent-c' }),
+        unread_count: 3,
+      });
+      store.setExternalVoiceCaptureProvider(() => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        hardPinnedSession: null,
+        pinnedDispatchTarget: null,
+        stickyTarget: null,
+        stickySession: null,
+        capturedAt: Date.now(),
+      }));
+      store.syncPlaybackState('msg-c', true);
+      assert.equal(store.activeThreadPeer, 'agent-a');
+      store.setExternalVoiceCaptureProvider(null);
     } finally {
       store.destroy();
     }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import ConversationsView from './components/ConversationsView.svelte';
   import Header from './components/Header.svelte';
   import MessageDeck from './components/MessageDeck.svelte';
@@ -933,6 +933,36 @@
     store.nativeAndroidRuntime && nativeState.isTtsPlaying,
   );
   const isAgentSpeaking = $derived(isWebAudioSpeaking || isNativeAndroidSpeaking);
+  const activePlaybackMessageId = $derived.by((): string | null => {
+    if (isWebAudioSpeaking && audio.currentMessageId) {
+      return audio.currentMessageId;
+    }
+    if (isNativeAndroidSpeaking && nativeState.playingMessageId) {
+      return nativeState.playingMessageId;
+    }
+    return null;
+  });
+
+  function syncStorePlaybackState(): void {
+    const webId =
+      audio.isOutputActive || audio.currentPhase === 'awaiting_body'
+        ? audio.currentMessageId
+        : null;
+    const nativePlaying = store.nativeAndroidRuntime && nativeState.isTtsPlaying;
+    const nativeId = nativePlaying ? (nativeState.playingMessageId ?? null) : null;
+    store.syncPlaybackState(
+      webId ?? nativeId,
+      audio.hasActiveOrQueuedPlayback || nativePlaying,
+    );
+  }
+
+  $effect(() => {
+    const playingId = activePlaybackMessageId;
+    const isBusy = audio.hasActiveOrQueuedPlayback || isNativeAndroidSpeaking;
+    untrack(() => {
+      store.syncPlaybackState(playingId, isBusy);
+    });
+  });
   const speakingAgentLabel = $derived.by((): string | null => {
     if (!isAgentSpeaking) return null;
     const playingId =
@@ -1110,6 +1140,7 @@
           initialNative.pinnedLabel ?? null,
           initialNative.pinnedSource ?? null,
         );
+        syncStorePlaybackState();
       }
     }
 
@@ -1124,6 +1155,7 @@
           parsed.pinnedLabel ?? null,
           parsed.pinnedSource ?? null,
         );
+        syncStorePlaybackState();
         const nativeActive =
           (parsed.vadPhase ?? '').trim().toUpperCase() === 'SPEAKING' || parsed.transcribing;
         if (!nativeActive && (store.liveTargetPeer || store.liveTargetOverrideSession)) {

@@ -76,8 +76,8 @@ export class AudioQueue {
   private wakeCtx: AudioContext | null = null;
   private wakeTimer: number | null = null;
   private wakeResolve: (() => void) | null = null;
-  private isWaking = false;
-  private isStartingPlayback = false;
+  private isWaking = $state(false);
+  private isStartingPlayback = $state(false);
   private recordingHold = $state(false);
   private userSpeaking = $state(false);
   private pendingDeferredPlayback = $state(false);
@@ -258,6 +258,19 @@ export class AudioQueue {
 
   get isOutputActive(): boolean {
     return this.isPlaying || this.isWaking || this.isStartingPlayback;
+  }
+
+  get hasActiveOrQueuedPlayback(): boolean {
+    if (this.queueIds.length > 0) return true;
+    if (!this.currentMessageId) return false;
+    return (
+      this.isPlaying ||
+      this.isWaking ||
+      this.isStartingPlayback ||
+      this.pausedForUserSpeech ||
+      this.currentPhase === 'intro' ||
+      this.currentPhase === 'awaiting_body'
+    );
   }
 
   get deferredCount(): number {

@@ -47,6 +47,8 @@ struct RawAgentBusPeer {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
@@ -224,12 +226,19 @@ pub fn parse_agent_bus_list_json(
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or(now);
+        let resolved_host = peer
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(host)
+            .to_string();
 
         sessions.push(RoutableSession {
             id: format!("agent-bus:{name}"),
             peer: name.to_string(),
             harness,
-            host: host.to_string(),
+            host: resolved_host,
             project,
             title,
             nickname: None,
@@ -281,24 +290,133 @@ pub fn parse_agent_bus_send_json(bytes: &[u8]) -> AgentBusSendResult {
     }
 }
 
-fn trailing_hex4_suffix(peer: &str) -> Option<String> {
-    let trimmed = peer.trim();
-    let (prefix, suffix) = trimmed.rsplit_once('-')?;
-    if !prefix.is_empty()
-        && suffix.len() == 4
-        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        Some(suffix.to_ascii_lowercase())
-    } else {
+const GENERIC_SESSION_TITLES: &[&str] = &[
+    "scratch",
+    "tmp",
+    "home",
+    "workspace",
+    "work",
+    "code",
+    "dev",
+    "projects",
+    "src",
+    "untitled",
+    "session",
+    "new session",
+    "agent",
+    "default",
+    "main",
+    "chat",
+    "claude",
+    "claude code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "agy",
+];
+
+pub(crate) fn normalized_host(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
         None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
     }
 }
 
-fn normalized_title(title: Option<&str>) -> Option<String> {
-    title
+/// Extract a trailing `-[0-9a-f]{4,8}` session suffix while rejecting non-hex words,
+/// all-alpha hex English words (`-cafe`, `-feed`, `-dead`), 5-8 digit numeric IDs/dates
+/// (`-20261224`, `-12345`), and generic 4-digit years/counters (`-2026`, `-0001`).
+pub(crate) fn extract_session_hex_suffix(peer: &str) -> Option<String> {
+    let trimmed = peer.trim();
+    let (prefix, suffix) = trimmed.rsplit_once('-')?;
+    if prefix.is_empty() || !(4..=8).contains(&suffix.len()) {
+        return None;
+    }
+    if !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if !suffix.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if suffix.bytes().all(|b| b.is_ascii_digit()) {
+        if suffix.len() != 4 {
+            return None;
+        }
+        if let Ok(num) = suffix.parse::<u16>()
+            && ((1900..=2099).contains(&num) || num < 100)
+        {
+            return None;
+        }
+    }
+    Some(suffix.to_ascii_lowercase())
+}
+
+fn normalized_non_empty(value: Option<&str>) -> Option<String> {
+    value
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
+}
+
+pub(crate) fn normalized_dedupe_title(title: Option<&str>) -> Option<String> {
+    let raw = title?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let collapsed = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if collapsed.len() < 3 || GENERIC_SESSION_TITLES.contains(&collapsed.as_str()) {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+pub(crate) fn agent_bus_candidate_rank(
+    s: &RoutableSession,
+) -> (
+    bool,
+    DateTime<Utc>,
+    bool,
+    DateTime<Utc>,
+    std::cmp::Reverse<usize>,
+    std::cmp::Reverse<&str>,
+) {
+    let freshest = s
+        .last_interaction_at
+        .map_or(s.last_seen_at, |ts| ts.max(s.last_seen_at));
+    (
+        s.listening,
+        freshest,
+        s.last_interaction_at.is_some(),
+        s.last_seen_at,
+        std::cmp::Reverse(s.peer.len()),
+        std::cmp::Reverse(s.peer.as_str()),
+    )
+}
+
+pub(crate) fn sort_merged_sessions(sessions: &mut [RoutableSession]) {
+    let source_rank = |src: SessionSource| match src {
+        SessionSource::Voxloop => 0u8,
+        SessionSource::AgentBus => 1u8,
+    };
+    sessions.sort_by(|a, b| {
+        b.listening
+            .cmp(&a.listening)
+            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            .then_with(|| source_rank(a.source).cmp(&source_rank(b.source)))
+            .then_with(|| a.peer.cmp(&b.peer))
+    });
+}
+
+fn has_voxloop_identity(session: &RoutableSession) -> bool {
+    normalized_non_empty(session.nickname.as_deref()).is_some()
+        || session.last_voice_id.is_some()
+        || session.last_interaction_at.is_some()
 }
 
 fn is_same_live_session(a: &RoutableSession, b: &RoutableSession) -> bool {
@@ -308,16 +426,22 @@ fn is_same_live_session(a: &RoutableSession, b: &RoutableSession) -> bool {
     if a.harness != b.harness {
         return false;
     }
+    let (Some(ha), Some(hb)) = (normalized_host(&a.host), normalized_host(&b.host)) else {
+        return false;
+    };
+    if ha != hb {
+        return false;
+    }
     if let (Some(ta), Some(tb)) = (
-        normalized_title(a.title.as_deref()),
-        normalized_title(b.title.as_deref()),
+        normalized_dedupe_title(a.title.as_deref()),
+        normalized_dedupe_title(b.title.as_deref()),
     ) && ta == tb
     {
         return true;
     }
     if let (Some(sa), Some(sb)) = (
-        trailing_hex4_suffix(&a.peer),
-        trailing_hex4_suffix(&b.peer),
+        extract_session_hex_suffix(&a.peer),
+        extract_session_hex_suffix(&b.peer),
     ) && sa == sb
     {
         return true;
@@ -325,16 +449,48 @@ fn is_same_live_session(a: &RoutableSession, b: &RoutableSession) -> bool {
     false
 }
 
-fn merge_duplicate_sessions(a: RoutableSession, b: RoutableSession) -> RoutableSession {
-    let a_is_primary = match (a.source, b.source) {
-        (SessionSource::Voxloop, SessionSource::AgentBus) => a.listening || !b.listening,
-        (SessionSource::AgentBus, SessionSource::Voxloop) => a.listening && !b.listening,
-        _ => (a.listening, a.last_seen_at) >= (b.listening, b.last_seen_at),
+fn merge_duplicate_sessions(
+    a: RoutableSession,
+    b: RoutableSession,
+    a_is_native_backed: bool,
+) -> RoutableSession {
+    let same_peer = a.peer == b.peer;
+    let a_is_primary = if same_peer {
+        match (a.source, b.source) {
+            (SessionSource::Voxloop, SessionSource::AgentBus) => a.listening || !b.listening,
+            (SessionSource::AgentBus, SessionSource::Voxloop) => a.listening && !b.listening,
+            _ => agent_bus_candidate_rank(&a) >= agent_bus_candidate_rank(&b),
+        }
+    } else if a_is_native_backed && b.source == SessionSource::AgentBus {
+        // Keep canonical native-backed sessions primary over shadow agent-bus peers.
+        // Only allow a live agent-bus peer to supersede an idle native VoxLoop row with a
+        // different name when the native row has no VoxLoop identity/history and the bus peer
+        // explicitly carries VoxLoop identity/history.
+        !(a.source == SessionSource::Voxloop
+            && !a.listening
+            && b.listening
+            && !has_voxloop_identity(&a)
+            && has_voxloop_identity(&b))
+    } else if !a_is_native_backed
+        && a.source == SessionSource::AgentBus
+        && b.source == SessionSource::Voxloop
+    {
+        !b.listening && a.listening && !has_voxloop_identity(&b) && has_voxloop_identity(&a)
+    } else {
+        agent_bus_candidate_rank(&a) >= agent_bus_candidate_rank(&b)
     };
 
     let (mut primary, secondary) = if a_is_primary { (a, b) } else { (b, a) };
 
-    primary.listening = primary.listening || secondary.listening;
+    if same_peer {
+        primary.listening = primary.listening || secondary.listening;
+    }
+    if primary.harness == HarnessKind::Other && secondary.harness != HarnessKind::Other {
+        primary.harness = secondary.harness;
+    }
+    if normalized_host(&primary.host).is_none() && normalized_host(&secondary.host).is_some() {
+        primary.host = secondary.host;
+    }
     if secondary.last_seen_at > primary.last_seen_at {
         primary.last_seen_at = secondary.last_seen_at;
     }
@@ -353,13 +509,13 @@ fn merge_duplicate_sessions(a: RoutableSession, b: RoutableSession) -> RoutableS
     {
         primary.project = secondary.project;
     }
-    if normalized_title(primary.title.as_deref()).is_none()
-        && normalized_title(secondary.title.as_deref()).is_some()
+    if normalized_non_empty(primary.title.as_deref()).is_none()
+        && normalized_non_empty(secondary.title.as_deref()).is_some()
     {
         primary.title = secondary.title;
     }
-    if normalized_title(primary.nickname.as_deref()).is_none()
-        && normalized_title(secondary.nickname.as_deref()).is_some()
+    if normalized_non_empty(primary.nickname.as_deref()).is_none()
+        && normalized_non_empty(secondary.nickname.as_deref()).is_some()
     {
         primary.nickname = secondary.nickname;
     }
@@ -380,32 +536,63 @@ fn merge_duplicate_sessions(a: RoutableSession, b: RoutableSession) -> RoutableS
 }
 
 /// Merge standalone VoxLoop sessions with optional local `agent-bus` peers.
-/// Deduplicates entries representing the same live session (exact peer, or same harness with
-/// matching normalized non-empty title or trailing 4-hex suffix). Live `voxloop` listeners win
-/// over `agent-bus`, while a live `agent-bus` listener wins over an idle/stale `voxloop` row;
-/// metadata (`title`, `nickname`, `project`, `last_voice_id`, freshest `last_seen_at`, freshest `last_interaction_at`) is preserved.
+/// Pairs exact-peer matches first so a canonical native VoxLoop session always merges with its
+/// own `agent-bus` entry before cross-peer deduplication runs. Cross-peer duplicates on the same
+/// `(harness, normalized_host)` with matching non-generic title or trailing 4-8 hex session suffix
+/// are merged without letting bare shadow `agent-bus` peers hijack canonical native sessions;
+/// metadata (`harness`, `host`, `title`, `nickname`, `project`, `last_voice_id`, freshest
+/// `last_seen_at`, freshest `last_interaction_at`) is preserved.
 pub fn merge_sessions(
     standalone: Vec<RoutableSession>,
     agent_bus: Vec<RoutableSession>,
 ) -> Vec<RoutableSession> {
     let mut merged: Vec<RoutableSession> = Vec::with_capacity(standalone.len() + agent_bus.len());
+    let mut native_backed_peers = std::collections::HashSet::with_capacity(standalone.len());
 
-    for session in standalone.into_iter().chain(agent_bus) {
-        if let Some(pos) = merged.iter().position(|existing| is_same_live_session(existing, &session))
+    // Pass 1: preserve every standalone native VoxLoop session.
+    for session in standalone {
+        native_backed_peers.insert(session.peer.clone());
+        merged.push(session);
+    }
+
+    // Pass 2: merge exact-peer matches first so an idle standalone session pairs with its own
+    // live agent-bus peer before any alphabetically-earlier shadow peer is considered.
+    let mut remaining_bus = Vec::with_capacity(agent_bus.len());
+    for session in agent_bus {
+        if let Some(pos) = merged.iter().position(|existing| existing.peer == session.peer) {
+            let existing = merged.swap_remove(pos);
+            let is_native = native_backed_peers.contains(&existing.peer);
+            let combined = merge_duplicate_sessions(existing, session, is_native);
+            if is_native {
+                native_backed_peers.insert(combined.peer.clone());
+            }
+            merged.push(combined);
+        } else {
+            remaining_bus.push(session);
+        }
+    }
+
+    // Pass 3: merge remaining agent-bus-only peers against same live session (host-scoped
+    // suffix/title match) or collapse duplicate agent-bus-only shadows to the best candidate.
+    for session in remaining_bus {
+        if let Some(pos) = merged
+            .iter()
+            .position(|existing| is_same_live_session(existing, &session))
         {
             let existing = merged.swap_remove(pos);
-            merged.push(merge_duplicate_sessions(existing, session));
+            let is_native = existing.source == SessionSource::Voxloop
+                || native_backed_peers.contains(&existing.peer);
+            let combined = merge_duplicate_sessions(existing, session, is_native);
+            if is_native && combined.source == SessionSource::Voxloop {
+                native_backed_peers.insert(combined.peer.clone());
+            }
+            merged.push(combined);
         } else {
             merged.push(session);
         }
     }
 
-    merged.sort_by(|a, b| {
-        b.listening
-            .cmp(&a.listening)
-            .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
-            .then_with(|| a.peer.cmp(&b.peer))
-    });
+    sort_merged_sessions(&mut merged);
     merged
 }
 
@@ -783,5 +970,185 @@ mod tests {
         let empty = parse_agent_bus_send_json(b"");
         assert!(empty.id.starts_with("disp-"));
         assert!(!empty.recipient_listening);
+    }
+
+    #[test]
+    fn parses_agent_bus_remote_host_when_present() {
+        let json = br#"{
+            "peers": [
+                {
+                    "name": "claude-game-2a58",
+                    "kind": "claude",
+                    "title": "Alpha Project",
+                    "host": "remote-dev",
+                    "status": "listening",
+                    "cwd": "/workspace/game",
+                    "last_seen": "2026-05-01T12:00:00Z"
+                }
+            ]
+        }"#;
+        let sessions = parse_agent_bus_list_json(json, "local-box").unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].host, "remote-dev");
+    }
+
+    #[test]
+    fn merge_sessions_prevents_shadow_agent_bus_peer_from_hijacking_idle_voxloop_session() {
+        let older = Utc::now() - chrono::Duration::minutes(2);
+        let newer = Utc::now();
+
+        let standalone = vec![RoutableSession {
+            id: "voxloop:claude-game-2a58".to_string(),
+            peer: "claude-game-2a58".to_string(),
+            harness: HarnessKind::Claude,
+            host: "devbox".to_string(),
+            project: "game".to_string(),
+            title: Some("Alpha Project".to_string()),
+            nickname: None,
+            source: SessionSource::Voxloop,
+            listening: false,
+            last_seen_at: older,
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        }];
+
+        // Shadow peer sorts alphabetically BEFORE canonical peer and has a newer last_seen_at.
+        let bus = vec![
+            RoutableSession {
+                id: "agent-bus:claude-films-2a58".to_string(),
+                peer: "claude-films-2a58".to_string(),
+                harness: HarnessKind::Claude,
+                host: "devbox".to_string(),
+                project: "films".to_string(),
+                title: Some("Alpha Project".to_string()),
+                nickname: None,
+                source: SessionSource::AgentBus,
+                listening: true,
+                last_seen_at: newer + chrono::Duration::milliseconds(5),
+                last_interaction_at: None,
+                last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
+            },
+            RoutableSession {
+                id: "agent-bus:claude-game-2a58".to_string(),
+                peer: "claude-game-2a58".to_string(),
+                harness: HarnessKind::Claude,
+                host: "devbox".to_string(),
+                project: "game".to_string(),
+                title: Some("Alpha Project".to_string()),
+                nickname: None,
+                source: SessionSource::AgentBus,
+                listening: true,
+                last_seen_at: newer,
+                last_interaction_at: None,
+                last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
+            },
+        ];
+
+        let merged = merge_sessions(standalone.clone(), bus);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].peer, "claude-game-2a58",
+            "exact peer must merge first and never be hijacked by alphabetically earlier shadow"
+        );
+        assert!(merged[0].listening);
+
+        // Even when the canonical peer is NOT on agent-bus at all, a bare shadow peer must not hijack it.
+        let bare_shadow_only = vec![RoutableSession {
+            id: "agent-bus:claude-films-2a58".to_string(),
+            peer: "claude-films-2a58".to_string(),
+            harness: HarnessKind::Claude,
+            host: "devbox".to_string(),
+            project: "films".to_string(),
+            title: Some("Alpha Project".to_string()),
+            nickname: None,
+            source: SessionSource::AgentBus,
+            listening: true,
+            last_seen_at: newer,
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        }];
+        let merged_no_exact = merge_sessions(standalone, bare_shadow_only);
+        assert_eq!(merged_no_exact.len(), 1);
+        assert_eq!(merged_no_exact[0].peer, "claude-game-2a58");
+        assert_eq!(merged_no_exact[0].source, SessionSource::Voxloop);
+        assert!(!merged_no_exact[0].listening);
+    }
+
+    #[test]
+    fn merge_sessions_backfills_unknown_harness_and_host_before_shadow_dedupe() {
+        let now = Utc::now();
+        let standalone = vec![RoutableSession {
+            id: "voxloop:claude-game-2a58".to_string(),
+            peer: "claude-game-2a58".to_string(),
+            harness: HarnessKind::Other,
+            host: "unknown".to_string(),
+            project: "claude-game-2a58".to_string(),
+            title: None,
+            nickname: None,
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now,
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        }];
+        let bus = vec![
+            RoutableSession {
+                id: "agent-bus:claude-films-2a58".to_string(),
+                peer: "claude-films-2a58".to_string(),
+                harness: HarnessKind::Claude,
+                host: "devbox".to_string(),
+                project: "films".to_string(),
+                title: Some("Alpha Project".to_string()),
+                nickname: None,
+                source: SessionSource::AgentBus,
+                listening: true,
+                last_seen_at: now,
+                last_interaction_at: None,
+                last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
+            },
+            RoutableSession {
+                id: "agent-bus:claude-game-2a58".to_string(),
+                peer: "claude-game-2a58".to_string(),
+                harness: HarnessKind::Claude,
+                host: "devbox".to_string(),
+                project: "game".to_string(),
+                title: Some("Alpha Project".to_string()),
+                nickname: None,
+                source: SessionSource::AgentBus,
+                listening: true,
+                last_seen_at: now,
+                last_interaction_at: None,
+                last_voice_id: None,
+                assigned_voice: None,
+                voice_label: None,
+                voice_style_hint: None,
+            },
+        ];
+
+        let merged = merge_sessions(standalone, bus);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].peer, "claude-game-2a58");
+        assert_eq!(merged[0].source, SessionSource::Voxloop);
+        assert_eq!(merged[0].harness, HarnessKind::Claude);
+        assert_eq!(merged[0].host, "devbox");
+        assert_eq!(merged[0].title.as_deref(), Some("Alpha Project"));
     }
 }

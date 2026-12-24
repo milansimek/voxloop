@@ -11665,3 +11665,184 @@ async fn window_action_screenshot_persists_silent_thread_message_and_broadcasts(
     );
     assert_eq!(state.store.count_waiting().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn merged_sessions_dedupe_suppresses_shadow_agent_bus_peers_and_blocks_routing_hijack() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("dedupe-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config).unwrap();
+
+    // Register canonical native VoxLoop session and hold an active waiter so it is listening.
+    state
+        .store
+        .upsert_session(&RegisterSessionRequest {
+            peer: "claude-game-2a58".to_string(),
+            harness: HarnessKind::Claude,
+            host: "devbox".to_string(),
+            project: "game".to_string(),
+            title: Some("Alpha Project".to_string()),
+            nickname: None,
+            listening: true,
+        })
+        .unwrap();
+    let _waiter = state.acquire_session_waiter("claude-game-2a58").unwrap();
+
+    // Seed agent-bus cache with shadow peers sharing suffix/title, an explicitly nicknamed peer,
+    // and a genuinely distinct agent-bus peer.
+    let now = Utc::now();
+    {
+        let mut cache = state.agent_bus_cache.lock().await;
+        *cache = Some((
+            std::time::Instant::now(),
+            vec![
+                RoutableSession {
+                    id: "agent-bus:claude-films-2a58".to_string(),
+                    peer: "claude-films-2a58".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "films".to_string(),
+                    title: Some("Alpha Project".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                RoutableSession {
+                    id: "agent-bus:claude-world-2a58".to_string(),
+                    peer: "claude-world-2a58".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "world".to_string(),
+                    title: Some("Alpha Project".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                RoutableSession {
+                    id: "agent-bus:claude-alias-9419".to_string(),
+                    peer: "claude-alias-9419".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "alias".to_string(),
+                    title: Some("  alpha project  ".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: false,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                RoutableSession {
+                    id: "agent-bus:claude-docs-99ff".to_string(),
+                    peer: "claude-docs-99ff".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "docs".to_string(),
+                    title: Some("Docs Review".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+                RoutableSession {
+                    id: "agent-bus:claude-custom-2a58".to_string(),
+                    peer: "claude-custom-2a58".to_string(),
+                    harness: HarnessKind::Claude,
+                    host: "devbox".to_string(),
+                    project: "custom".to_string(),
+                    title: Some("Alpha Project".to_string()),
+                    nickname: None,
+                    source: SessionSource::AgentBus,
+                    listening: true,
+                    last_seen_at: now,
+                    last_interaction_at: None,
+                    last_voice_id: None,
+                    assigned_voice: None,
+                    voice_label: None,
+                    voice_style_hint: None,
+                },
+            ],
+        ));
+    }
+
+    // Configure an explicit user nickname override for claude-custom-2a58.
+    state
+        .store
+        .set_setting(
+            "session_nicknames",
+            r#"{"claude-custom-2a58":"Director"}"#,
+        )
+        .unwrap();
+
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+
+    let sessions: Vec<RoutableSession> = client
+        .get(format!("{base}/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let peers: Vec<&str> = sessions.iter().map(|s| s.peer.as_str()).collect();
+    assert_eq!(peers.len(), 3, "expected canonical + distinct + nicknamed, got {peers:?}");
+    assert!(peers.contains(&"claude-game-2a58"));
+    assert!(peers.contains(&"claude-docs-99ff"));
+    assert!(peers.contains(&"claude-custom-2a58"));
+    assert!(!peers.contains(&"claude-films-2a58"));
+    assert!(!peers.contains(&"claude-world-2a58"));
+    assert!(!peers.contains(&"claude-alias-9419"));
+
+    // Spoken words matching dropped shadow peer names ("Films...", "World...") must NOT match them.
+    let match_resp: DispatchMatchResponse = client
+        .post(format!("{base}/dispatch/match"))
+        .json(&DispatchMatchRequest {
+            transcript: "Films look great in the scene".to_string(),
+            active_notify_peer: None,
+            active_notify_age_secs: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        match_resp.matched.is_none(),
+        "dropped shadow peer must not hijack spoken transcript, got {:?}",
+        match_resp.matched
+    );
+    assert!(
+        !match_resp
+            .candidates
+            .iter()
+            .any(|c| c.session.peer == "claude-films-2a58" || c.session.peer == "claude-world-2a58")
+    );
+}

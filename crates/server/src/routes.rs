@@ -1,4 +1,7 @@
-use crate::agent_bus::{AgentBusError, merge_sessions, send_via_agent_bus};
+use crate::agent_bus::{
+    AgentBusError, agent_bus_candidate_rank, extract_session_hex_suffix, merge_sessions,
+    normalized_dedupe_title, normalized_host, send_via_agent_bus, sort_merged_sessions,
+};
 use crate::attachments::{
     ATTACHMENT_RETENTION_MS, attachment_file_path, format_dispatch_body_for_agent_bus,
     inspect_attachment, max_attachment_upload_bytes, save_attachment_file,
@@ -3568,6 +3571,119 @@ struct ListSessionsQuery {
     refresh: Option<String>,
 }
 
+fn is_protected_agent_bus_peer(
+    session: &RoutableSession,
+    nickname_overrides: &BTreeMap<String, String>,
+    voice_overrides: &BTreeMap<String, String>,
+) -> bool {
+    let peer = session.peer.trim();
+    nickname_overrides.contains_key(peer)
+        || sanitize_nickname(session.nickname.as_deref()).is_some()
+        || voice_overrides.contains_key(peer)
+        || session.last_voice_id.is_some()
+}
+
+/// Filter shadow `agent-bus`-only duplicate peers out of a merged session list while
+/// keeping every canonical native VoxLoop session, every explicitly configured or
+/// VoxLoop-speaking `agent-bus` peer, every distinct `agent-bus` peer, and the single
+/// best candidate when multiple `agent-bus`-only peers share a `(harness, host, suffix)`.
+pub fn dedupe_shadow_agent_bus_peers(
+    sessions: Vec<RoutableSession>,
+    nickname_overrides: &BTreeMap<String, String>,
+    voice_overrides: &BTreeMap<String, String>,
+) -> Vec<RoutableSession> {
+    let mut canonical_peers: HashSet<String> = HashSet::new();
+    let mut canonical_suffix_keys: HashSet<(&'static str, String, String)> = HashSet::new();
+    let mut canonical_title_keys: HashSet<(&'static str, String, String)> = HashSet::new();
+
+    for session in &sessions {
+        if session.source != SessionSource::Voxloop {
+            continue;
+        }
+        canonical_peers.insert(session.peer.trim().to_string());
+        if let Some(host) = normalized_host(&session.host) {
+            if let Some(suffix) = extract_session_hex_suffix(&session.peer) {
+                canonical_suffix_keys.insert((session.harness.as_str(), host.clone(), suffix));
+            }
+            if let Some(title) = normalized_dedupe_title(session.title.as_deref()) {
+                canonical_title_keys.insert((session.harness.as_str(), host, title));
+            }
+        }
+    }
+
+    let mut kept: Vec<RoutableSession> = Vec::with_capacity(sessions.len());
+    let mut protected_suffix_keys: HashSet<(&'static str, String, String)> = HashSet::new();
+    let mut unprotected_bus: Vec<RoutableSession> = Vec::new();
+
+    for session in sessions {
+        if session.source == SessionSource::Voxloop {
+            kept.push(session);
+            continue;
+        }
+
+        let peer = session.peer.trim();
+        if canonical_peers.contains(peer) {
+            continue;
+        }
+
+        if is_protected_agent_bus_peer(&session, nickname_overrides, voice_overrides) {
+            if let (Some(host), Some(suffix)) = (
+                normalized_host(&session.host),
+                extract_session_hex_suffix(&session.peer),
+            ) {
+                protected_suffix_keys.insert((session.harness.as_str(), host, suffix));
+            }
+            kept.push(session);
+            continue;
+        }
+
+        if let Some(host) = normalized_host(&session.host) {
+            if let Some(suffix) = extract_session_hex_suffix(&session.peer)
+                && canonical_suffix_keys.contains(&(session.harness.as_str(), host.clone(), suffix))
+            {
+                continue;
+            }
+            if let Some(title) = normalized_dedupe_title(session.title.as_deref())
+                && canonical_title_keys.contains(&(session.harness.as_str(), host, title))
+            {
+                continue;
+            }
+        }
+
+        unprotected_bus.push(session);
+    }
+
+    let mut best_bus_by_suffix: HashMap<(&'static str, String, String), RoutableSession> =
+        HashMap::new();
+    for session in unprotected_bus {
+        if let (Some(host), Some(suffix)) = (
+            normalized_host(&session.host),
+            extract_session_hex_suffix(&session.peer),
+        ) {
+            let key = (session.harness.as_str(), host, suffix);
+            if protected_suffix_keys.contains(&key) {
+                continue;
+            }
+            match best_bus_by_suffix.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(session);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if agent_bus_candidate_rank(&session) > agent_bus_candidate_rank(slot.get()) {
+                        slot.insert(session);
+                    }
+                }
+            }
+        } else {
+            kept.push(session);
+        }
+    }
+
+    kept.extend(best_bus_by_suffix.into_values());
+    sort_merged_sessions(&mut kept);
+    kept
+}
+
 async fn load_merged_sessions_with_bus(
     state: &AppState,
     force_refresh: bool,
@@ -3596,8 +3712,20 @@ async fn load_merged_sessions_with_bus(
         }
     }
     let bus_snapshot = bus_sessions.clone();
-    let mut merged = merge_sessions(standalone, bus_sessions);
     let overrides = effective_session_nicknames(state);
+    let voice_overrides = effective_session_voices(state);
+    let standalone_peers: HashSet<String> = standalone
+        .iter()
+        .map(|s| s.peer.trim().to_string())
+        .collect();
+    let (merge_bus, protected_bus): (Vec<_>, Vec<_>) = bus_sessions.into_iter().partition(|s| {
+        let peer = s.peer.trim();
+        standalone_peers.contains(peer)
+            || !is_protected_agent_bus_peer(s, &overrides, &voice_overrides)
+    });
+    let mut merged = merge_sessions(standalone, merge_bus);
+    merged.extend(protected_bus);
+    merged = dedupe_shadow_agent_bus_peers(merged, &overrides, &voice_overrides);
     let friendly_names_enabled = effective_friendly_names_enabled(state);
     resolve_session_nicknames(&mut merged, &overrides, friendly_names_enabled);
     Ok((merged, bus_snapshot))
@@ -4677,4 +4805,352 @@ async fn window_action_result_route(
     }
 
     Ok(Json(OkResponse { ok: true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    fn make_session(
+        peer: &str,
+        harness: HarnessKind,
+        host: &str,
+        title: Option<&str>,
+        source: SessionSource,
+        listening: bool,
+        last_seen_at: DateTime<Utc>,
+    ) -> RoutableSession {
+        let id_prefix = match source {
+            SessionSource::Voxloop => "voxloop",
+            SessionSource::AgentBus => "agent-bus",
+        };
+        RoutableSession {
+            id: format!("{id_prefix}:{peer}"),
+            peer: peer.to_string(),
+            harness,
+            host: host.to_string(),
+            project: peer.to_string(),
+            title: title.map(str::to_string),
+            nickname: None,
+            source,
+            listening,
+            last_seen_at,
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        }
+    }
+
+    #[test]
+    fn dedupe_native_voxloop_suppresses_agent_bus_shadows_by_hex_suffix() {
+        let now = Utc::now();
+        let sessions = vec![
+            make_session(
+                "claude-game-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-world-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Worktree World"),
+                SessionSource::AgentBus,
+                true,
+                now + ChronoDuration::seconds(5),
+            ),
+            make_session(
+                "claude-films-2a58",
+                HarnessKind::Claude,
+                "DevBox ",
+                Some("Worktree Films"),
+                SessionSource::AgentBus,
+                true,
+                now + ChronoDuration::seconds(10),
+            ),
+            // 6-char hex suffix match is also supported.
+            make_session(
+                "claude-core-9f4e2a",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Core Engine"),
+                SessionSource::Voxloop,
+                false,
+                now,
+            ),
+            make_session(
+                "claude-helper-9f4e2a",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Helper Worktree"),
+                SessionSource::AgentBus,
+                true,
+                now + ChronoDuration::seconds(2),
+            ),
+        ];
+
+        let deduped =
+            dedupe_shadow_agent_bus_peers(sessions, &BTreeMap::new(), &BTreeMap::new());
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert_eq!(peers, vec!["claude-game-2a58", "claude-core-9f4e2a"]);
+    }
+
+    #[test]
+    fn dedupe_native_voxloop_suppresses_agent_bus_alias_with_same_title() {
+        let now = Utc::now();
+        let sessions = vec![
+            make_session(
+                "claude-main-ws",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-alias-9419",
+                HarnessKind::Claude,
+                "devbox",
+                Some("  alpha   project  "),
+                SessionSource::AgentBus,
+                false,
+                now + ChronoDuration::seconds(5),
+            ),
+            // Generic titles ("workspace") must NOT trigger cross-peer title suppression.
+            make_session(
+                "claude-primary-a1b2",
+                HarnessKind::Claude,
+                "devbox",
+                Some("workspace"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-other-c3d4",
+                HarnessKind::Claude,
+                "devbox",
+                Some("workspace"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+        ];
+
+        let deduped =
+            dedupe_shadow_agent_bus_peers(sessions, &BTreeMap::new(), &BTreeMap::new());
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert!(peers.contains(&"claude-main-ws"));
+        assert!(!peers.contains(&"claude-alias-9419"));
+        assert!(peers.contains(&"claude-primary-a1b2"));
+        assert!(peers.contains(&"claude-other-c3d4"));
+        assert_eq!(peers.len(), 3);
+    }
+
+    #[test]
+    fn dedupe_preserves_distinct_agent_bus_peers_hosts_harnesses_and_non_session_suffixes() {
+        let now = Utc::now();
+        let sessions = vec![
+            make_session(
+                "claude-game-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            // Distinct suffix and title on same host.
+            make_session(
+                "claude-docs-99ff",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Docs Review"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            // Same suffix and title, but different host.
+            make_session(
+                "claude-films-2a58",
+                HarnessKind::Claude,
+                "other-box",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            // Same suffix and title, but different harness.
+            make_session(
+                "agy-game-2a58",
+                HarnessKind::Agy,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            // Generic year suffix (-2026) and English hex word (-cafe) must never false-match.
+            make_session(
+                "claude-plan-2026",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Roadmap"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-budget-2026",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Budget"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-menu-cafe",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Menu UI"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-shop-cafe",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Shop API"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+        ];
+
+        let expected_len = sessions.len();
+        let deduped =
+            dedupe_shadow_agent_bus_peers(sessions, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(deduped.len(), expected_len);
+    }
+
+    #[test]
+    fn dedupe_collapses_multiple_agent_bus_only_peers_sharing_suffix_to_best() {
+        let now = Utc::now();
+        let mut sessions = vec![
+            // Newer last_seen, but NOT listening -> must lose to listening peer.
+            make_session(
+                "claude-world-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                false,
+                now + ChronoDuration::seconds(30),
+            ),
+            // Listening, longer peer name, same timestamp.
+            make_session(
+                "claude-new-heroes-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            // Listening, shortest peer name, same timestamp -> wins!
+            make_session(
+                "claude-game-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+        ];
+        // Also verify highest last_interaction_at wins when listening ties.
+        let mut interacted_group = vec![
+            make_session(
+                "claude-a-7b31",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Beta Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-longer-7b31",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Beta Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+        ];
+        interacted_group[1].last_interaction_at = Some(now + ChronoDuration::seconds(60));
+        sessions.extend(interacted_group);
+
+        let deduped =
+            dedupe_shadow_agent_bus_peers(sessions, &BTreeMap::new(), &BTreeMap::new());
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.contains(&"claude-game-2a58"));
+        assert!(peers.contains(&"claude-longer-7b31"));
+    }
+
+    #[test]
+    fn dedupe_preserves_agent_bus_peer_with_explicit_user_nickname() {
+        let now = Utc::now();
+        let sessions = vec![
+            make_session(
+                "claude-game-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::Voxloop,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-films-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+            make_session(
+                "claude-world-2a58",
+                HarnessKind::Claude,
+                "devbox",
+                Some("Alpha Project"),
+                SessionSource::AgentBus,
+                true,
+                now,
+            ),
+        ];
+        let mut nickname_overrides = BTreeMap::new();
+        nickname_overrides.insert("claude-films-2a58".to_string(), "Director".to_string());
+
+        let deduped =
+            dedupe_shadow_agent_bus_peers(sessions, &nickname_overrides, &BTreeMap::new());
+        let peers: Vec<&str> = deduped.iter().map(|s| s.peer.as_str()).collect();
+        assert_eq!(peers.len(), 2);
+        assert!(peers.contains(&"claude-game-2a58"));
+        assert!(peers.contains(&"claude-films-2a58"));
+        assert!(!peers.contains(&"claude-world-2a58"));
+    }
 }

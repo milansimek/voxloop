@@ -104,6 +104,21 @@ BROADCAST_HALLUCINATIONS = frozenset(
         "like and subscribe",
         "don't forget to subscribe",
         "시청해 주셔서 감사합니다",
+        "ご視聴ありがとうございました",
+        "ご視聴いただきありがとうございます",
+        "ご視聴ありがとう",
+        "ありがとうございました",
+        "お疲れ様でした",
+        "チャンネル登録お願いします",
+        "チャンネル登録よろしくお願いします",
+        "字幕作成",
+        "시청해주셔서 감사합니다",
+        "구독과 좋아요",
+        "구독과 좋아요 부탁드립니다",
+        "谢谢观看",
+        "感谢观看",
+        "感谢收看",
+        "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
     }
 )
 
@@ -131,7 +146,10 @@ BROADCAST_HALLUCINATION_PREFIXES = (
     "mbc 뉴스 ",
 )
 
-_PUNCT_STRIP_RE = re.compile(r"^[\s.,!?;:\-…\"'()\[\]]+|[\s.,!?;:\-…\"'()\[\]]+$")
+_PUNCT_STRIP_RE = re.compile(
+    r"^[\s.,!?;:\-…\"'()\[\]。、！？，．；：「」『』（）【】〜～・♪]+|"
+    r"[\s.,!?;:\-…\"'()\[\]。、！？，．；：「」『』（）【】〜～・♪]+$"
+)
 
 _model: Optional[WhisperModel] = None
 _gpu_lock = threading.Lock()
@@ -198,6 +216,7 @@ _CHAR_REPEAT_LOOP_RE = re.compile(r"([a-z])\1{3,}")
 _NON_SPEECH_VOCALIZATION_RE = re.compile(
     r"hm+|m{2,}|uh+|um+|er+m+|ah{2,}|a{2,}h+|eh{2,}|e{2,}h+|sh{2,}"
 )
+_SINGLE_KANA_VOCALIZATIONS = frozenset({"ん", "あ", "え", "う", "お", "っ", "ー"})
 
 
 def _is_non_speech_vocalization_token(token: str) -> bool:
@@ -212,8 +231,13 @@ def _is_non_speech_vocalization_token(token: str) -> bool:
 
 
 def _is_non_speech_vocalization_hallucination(tokens: list[str]) -> bool:
-    """Suppress only when every token is a non-speech vocalization or char-repeat loop."""
-    return bool(tokens) and all(_is_non_speech_vocalization_token(tok) for tok in tokens)
+    """Suppress only when every token is a non-speech vocalization or char-repeat loop,
+    or when the entire transcript is a single standalone Japanese kana breath hallucination."""
+    if not tokens:
+        return False
+    if len(tokens) == 1 and tokens[0] in _SINGLE_KANA_VOCALIZATIONS:
+        return True
+    return all(_is_non_speech_vocalization_token(tok) for tok in tokens)
 
 
 def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
@@ -439,7 +463,7 @@ def _long_audio_transcribe(
     language: Optional[str],
     prompt: Optional[str],
 ) -> Tuple[str, str, float]:
-    """Fallback for clips > 29.5 seconds using faster-whisper chunked transcribe."""
+    """Fallback for clips > 29.5 seconds using faster-whisper VAD-chunked transcribe."""
     prompt_arg = None
     if prompt and prompt.strip():
         tokenizer, _ = _get_tokenizer(model, language or "en")
@@ -452,14 +476,38 @@ def _long_audio_transcribe(
         audio,
         language=language,
         beam_size=BEAM_SIZE,
-        without_timestamps=True,
+        without_timestamps=False,
+        condition_on_previous_text=False,
         initial_prompt=prompt_arg,
-        vad_filter=False,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 250},
+        compression_ratio_threshold=2.2,
+        log_prob_threshold=-0.8,
+        no_speech_threshold=0.6,
+        repetition_penalty=1.05,
+        hallucination_silence_threshold=1.5,
     )
-    seg_list = list(segments)
-    text = " ".join(s.text.strip() for s in seg_list if s.text.strip()).strip()
+    kept_segments = []
+    for seg in segments:
+        seg_text = seg.text.strip()
+        if not seg_text:
+            continue
+        if _is_broadcast_caption_hallucination(seg_text) or _is_repetition_loop(
+            seg_text, prompt
+        ):
+            logger.info(
+                "Dropped hallucinated long-audio segment: text=%r no_speech_prob=%.3f",
+                seg_text,
+                float(getattr(seg, "no_speech_prob", 0.0)),
+            )
+            continue
+        kept_segments.append(seg)
+
+    text = " ".join(s.text.strip() for s in kept_segments).strip()
     avg_no_speech = (
-        float(np.mean([s.no_speech_prob for s in seg_list])) if seg_list else 1.0
+        float(sum(s.no_speech_prob for s in kept_segments) / len(kept_segments))
+        if kept_segments
+        else 1.0
     )
     return text, info.language or (language or "en"), avg_no_speech
 

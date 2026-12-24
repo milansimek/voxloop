@@ -216,6 +216,132 @@ class WhisperHallucinationFilterTests(unittest.TestCase):
                     f"expected suppression for {text!r}",
                 )
 
+    def test_suppresses_cjk_youtube_outros_and_single_kana_hallucinations(self) -> None:
+        suppressed = [
+            "ご視聴ありがとうございました",
+            "ご視聴ありがとうございました。",
+            "ご視聴いただきありがとうございます",
+            "ご視聴ありがとう",
+            "ありがとうございました",
+            "お疲れ様でした",
+            "チャンネル登録お願いします",
+            "チャンネル登録よろしくお願いします",
+            "字幕作成",
+            "시청해주셔서 감사합니다",
+            "시청해주셔서 감사합니다.",
+            "구독과 좋아요",
+            "구독과 좋아요 부탁드립니다",
+            "谢谢观看",
+            "谢谢观看。",
+            "感谢观看",
+            "感谢收看",
+            "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+            "ん",
+            "ん。",
+            "あ",
+            "え",
+            "う",
+            "お",
+            "っ",
+            "ー",
+            "ー。",
+        ]
+        for text in suppressed:
+            with self.subTest(text=text):
+                self.assertTrue(
+                    server._is_silence_hallucination(
+                        text, no_speech_prob=0.10, rms=0.08, prompt=self.PROMPT
+                    ),
+                    f"expected CJK/kana suppression for {text!r}",
+                )
+                self.assertTrue(
+                    server._is_silence_hallucination(
+                        text, no_speech_prob=0.10, rms=0.08, prompt=None
+                    ),
+                    f"expected CJK/kana suppression without prompt for {text!r}",
+                )
+
+        preserved = [
+            "Please check the build logs and restart the service.",
+            "Goedemorgen, laten we de instellingen controleren.",
+            "あ、ありがとう",
+            "えーと",
+            "ん テスト",
+        ]
+        for text in preserved:
+            with self.subTest(text=text):
+                self.assertFalse(
+                    server._is_silence_hallucination(
+                        text, no_speech_prob=0.10, rms=0.08, prompt=self.PROMPT
+                    ),
+                    f"must NOT suppress legitimate speech {text!r}",
+                )
+
+    def test_long_audio_transcribe_uses_anti_degeneration_options_and_filters_segments(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        captured: dict[str, object] = {}
+
+        class _FakeSegment:
+            def __init__(self, text: str, no_speech_prob: float):
+                self.text = text
+                self.no_speech_prob = no_speech_prob
+
+        class _FakeInfo:
+            language = "en"
+
+        class _FakeTokenizer:
+            def encode(self, text: str) -> list[str]:
+                return text.split()
+
+            def decode(self, tokens: list[str]) -> str:
+                return " ".join(tokens)
+
+        class _FakeModel:
+            def transcribe(self, audio, **kwargs):
+                captured["audio"] = audio
+                captured["kwargs"] = kwargs
+                segments = [
+                    _FakeSegment(" First clean sentence.", 0.08),
+                    _FakeSegment(" ご視聴ありがとうございました。", 0.92),
+                    _FakeSegment(" KWin. KWin. KWin.", 0.85),
+                    _FakeSegment(" ん。", 0.80),
+                    _FakeSegment(" Second clean sentence.", 0.12),
+                ]
+                return iter(segments), _FakeInfo()
+
+        fake_audio = object()
+        with mock.patch.object(
+            server, "_get_tokenizer", return_value=(_FakeTokenizer(), ())
+        ):
+            text, lang, avg_nsp = server._long_audio_transcribe(
+                _FakeModel(), fake_audio, language=None, prompt=self.PROMPT
+            )
+
+        self.assertIs(captured["audio"], fake_audio)
+        kwargs = captured["kwargs"]
+        self.assertFalse(kwargs["condition_on_previous_text"])
+        self.assertTrue(kwargs["vad_filter"])
+        self.assertEqual(
+            kwargs["vad_parameters"],
+            {"min_silence_duration_ms": 500, "speech_pad_ms": 250},
+        )
+        self.assertFalse(kwargs["without_timestamps"])
+        self.assertEqual(kwargs["repetition_penalty"], 1.05)
+        self.assertEqual(kwargs["compression_ratio_threshold"], 2.2)
+        self.assertEqual(kwargs["log_prob_threshold"], -0.8)
+        self.assertEqual(kwargs["no_speech_threshold"], 0.6)
+        self.assertEqual(kwargs["hallucination_silence_threshold"], 1.5)
+        self.assertEqual(kwargs["beam_size"], server.BEAM_SIZE)
+        self.assertIsNone(kwargs["language"])
+        self.assertEqual(kwargs["initial_prompt"], self.PROMPT)
+
+        self.assertEqual(text, "First clean sentence. Second clean sentence.")
+        self.assertEqual(lang, "en")
+        self.assertAlmostEqual(avg_nsp, 0.10, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

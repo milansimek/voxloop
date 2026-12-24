@@ -416,8 +416,16 @@ fn is_non_speech_vocalization_token(token: &str) -> bool {
     }
 }
 
+const SINGLE_KANA_VOCALIZATIONS: &[&str] = &["ん", "あ", "え", "う", "お", "っ", "ー"];
+
 fn is_non_speech_vocalization_hallucination(tokens: &[String]) -> bool {
-    !tokens.is_empty() && tokens.iter().all(|tok| is_non_speech_vocalization_token(tok))
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.len() == 1 && SINGLE_KANA_VOCALIZATIONS.contains(&tokens[0].as_str()) {
+        return true;
+    }
+    tokens.iter().all(|tok| is_non_speech_vocalization_token(tok))
 }
 
 fn is_broadcast_caption_hallucination(trimmed: &str) -> bool {
@@ -426,7 +434,39 @@ fn is_broadcast_caption_hallucination(trimmed: &str) -> bool {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '.' | ',' | '!' | '?' | ';' | ':' | '-' | '…' | '"' | '\'' | '(' | ')' | '[' | ']'
+                    '.' | ','
+                        | '!'
+                        | '?'
+                        | ';'
+                        | ':'
+                        | '-'
+                        | '…'
+                        | '"'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '。'
+                        | '、'
+                        | '！'
+                        | '？'
+                        | '，'
+                        | '．'
+                        | '；'
+                        | '：'
+                        | '「'
+                        | '」'
+                        | '『'
+                        | '』'
+                        | '（'
+                        | '）'
+                        | '【'
+                        | '】'
+                        | '〜'
+                        | '～'
+                        | '・'
+                        | '♪'
                 )
         })
         .to_lowercase();
@@ -456,6 +496,21 @@ fn is_broadcast_caption_hallucination(trimmed: &str) -> bool {
         "like and subscribe",
         "don't forget to subscribe",
         "시청해 주셔서 감사합니다",
+        "ご視聴ありがとうございました",
+        "ご視聴いただきありがとうございます",
+        "ご視聴ありがとう",
+        "ありがとうございました",
+        "お疲れ様でした",
+        "チャンネル登録お願いします",
+        "チャンネル登録よろしくお願いします",
+        "字幕作成",
+        "시청해주셔서 감사합니다",
+        "구독과 좋아요",
+        "구독과 좋아요 부탁드립니다",
+        "谢谢观看",
+        "感谢观看",
+        "感谢收看",
+        "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
     ];
     if EXACT.contains(&normalized.as_str())
         || matches!(
@@ -1074,6 +1129,66 @@ mod tests {
             "Aaa",
             "10000",
             "0000",
+            "Goedemorgen, laten we de logs nakijken.",
+            "Deploy the updated worker service.",
+            "あ、ありがとう",
+        ] {
+            assert!(
+                !is_stt_hallucination(legitimate, prompt),
+                "must NOT suppress legitimate speech {legitimate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_and_suppresses_cjk_outro_and_single_kana_hallucinations() {
+        let prompt = Some("Glossary: VoxLoop, Tailscale, KWin.");
+
+        for hallucination in [
+            "ご視聴ありがとうございました",
+            "ご視聴ありがとうございました。",
+            "ご視聴いただきありがとうございます",
+            "ご視聴ありがとう",
+            "ありがとうございました",
+            "お疲れ様でした",
+            "チャンネル登録お願いします",
+            "チャンネル登録よろしくお願いします",
+            "字幕作成",
+            "시청해주셔서 감사합니다",
+            "시청해주셔서 감사합니다.",
+            "구독과 좋아요",
+            "구독과 좋아요 부탁드립니다",
+            "谢谢观看",
+            "谢谢观看。",
+            "感谢观看",
+            "感谢收看",
+            "请不吝点赞 订阅 转发 打赏支持明镜与点点栏目",
+            "ん",
+            "ん。",
+            "あ",
+            "え",
+            "う",
+            "お",
+            "っ",
+            "ー",
+            "ー。",
+        ] {
+            assert!(
+                is_stt_hallucination(hallucination, prompt),
+                "expected CJK/kana hallucination suppression for {hallucination:?}"
+            );
+            assert!(
+                is_stt_hallucination(hallucination, None),
+                "expected CJK/kana hallucination suppression without prompt for {hallucination:?}"
+            );
+        }
+
+        for legitimate in [
+            "Let's check the worker logs.",
+            "Goedemorgen, laten we de deployment afronden.",
+            "あ、ありがとう",
+            "えーと",
+            "ん テスト",
         ] {
             assert!(
                 !is_stt_hallucination(legitimate, prompt),

@@ -181,11 +181,12 @@ pub fn build_stt_prompt(dict: &DictionaryConfig, session_terms: &[String]) -> Op
     }
 }
 
-/// Detect classic Whisper decoder hallucinations (punctuation-only noise, consecutive
+/// Detect classic Whisper decoder hallucinations (punctuation-only noise, standalone
+/// non-speech hums / character-repetition loops like `"HMMMMMMM"` or `"Hmm..."`, consecutive
 /// word/phrase repetition loops like `"KWin, kWin, kWin, kWin, kWin, kWin"` or
 /// `"A.java-v4, gps, gps, gps, gps, gps,"`, or verbatim `Glossary:` prompt echoes)
 /// without suppressing legitimate short commands or bare session switches (`"VoxLoop."`,
-/// `"Scotty."`, `"Yes, yes, yes."`).
+/// `"Yes"`, `"OK"`, `"Yes, yes, yes."`).
 pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -227,6 +228,12 @@ pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
         tokens.push(cur);
     }
     if tokens.is_empty() {
+        return true;
+    }
+
+    // 2c. Standalone non-speech stretched vocalizations / character-repetition loops
+    //     (e.g. "HMMMMMMM", "Hmm...", "Hmm. Hmm.", "Uhhhhh", "Mmmmmm", "OOOOOH").
+    if is_non_speech_vocalization_hallucination(&tokens) {
         return true;
     }
 
@@ -348,6 +355,69 @@ pub fn is_stt_hallucination(text: &str, prompt: Option<&str>) -> bool {
     }
 
     false
+}
+
+fn is_non_speech_vocalization_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+
+    // Rule A: character-repetition loop (>= 4 consecutive identical ASCII letters).
+    let mut prev: Option<u8> = None;
+    let mut run = 0usize;
+    for b in token.bytes() {
+        if b.is_ascii_alphabetic() {
+            let lc = b.to_ascii_lowercase();
+            if prev == Some(lc) {
+                run += 1;
+            } else {
+                prev = Some(lc);
+                run = 1;
+            }
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            prev = None;
+            run = 0;
+        }
+    }
+
+    // Rule B: standalone non-speech hesitation / hum whole-token patterns.
+    if !token.is_ascii() {
+        return false;
+    }
+    let mut runs = [(0u8, 0usize); 3];
+    let mut run_len = 0usize;
+    for b in token.bytes() {
+        if !b.is_ascii_alphabetic() {
+            return false;
+        }
+        let lc = b.to_ascii_lowercase();
+        if run_len > 0 && runs[run_len - 1].0 == lc {
+            runs[run_len - 1].1 += 1;
+        } else if run_len < runs.len() {
+            runs[run_len] = (lc, 1);
+            run_len += 1;
+        } else {
+            return false;
+        }
+    }
+
+    match &runs[..run_len] {
+        [(b'm', m)] => *m >= 2,
+        [(b'h', 1), (b'm', _)]
+        | [(b'u', 1), (b'h', _)]
+        | [(b'u', 1), (b'm', _)]
+        | [(b'e', 1), (b'r', _), (b'm', _)] => true,
+        [(b'a', v), (b'h', h)] | [(b'e', v), (b'h', h)] => v + h >= 3,
+        [(b's', 1), (b'h', h)] => *h >= 2,
+        _ => false,
+    }
+}
+
+fn is_non_speech_vocalization_hallucination(tokens: &[String]) -> bool {
+    !tokens.is_empty() && tokens.iter().all(|tok| is_non_speech_vocalization_token(tok))
 }
 
 fn is_broadcast_caption_hallucination(trimmed: &str) -> bool {
@@ -931,6 +1001,79 @@ mod tests {
             "Can you fix the KWin window rules for VoxLoop?",
             "not sure where this closed captioning thing came from.",
             "There was a hallucination and it said closedcaptioning.com.",
+        ] {
+            assert!(
+                !is_stt_hallucination(legitimate, prompt),
+                "must NOT suppress legitimate speech {legitimate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_and_suppresses_non_speech_vocalization_and_char_repeat_hallucinations() {
+        let prompt = Some("Glossary: VoxLoop, Tailscale, KWin.");
+
+        for hallucination in [
+            "HMMMMMMM",
+            "HMMMMMMM.",
+            "Hm",
+            "Hmm",
+            "Hmm...",
+            "Hmm. Hmm.",
+            "Mm",
+            "Mmmm",
+            "Mmmmmm",
+            "Uh",
+            "Uhhh",
+            "Uhhhhh",
+            "Um",
+            "Ummm",
+            "Erm",
+            "Ermm",
+            "Errmm",
+            "Ahh",
+            "Aah",
+            "Ahhhh",
+            "Ehh",
+            "Eeh",
+            "Ehhh",
+            "Shh",
+            "Shhh",
+            "Zzzzz",
+            "OOOOOH",
+            "Hmm, uhh...",
+        ] {
+            assert!(
+                is_stt_hallucination(hallucination, prompt),
+                "expected non-speech hallucination suppression for {hallucination:?}"
+            );
+            assert!(
+                is_stt_hallucination(hallucination, None),
+                "expected non-speech hallucination suppression without prompt for {hallucination:?}"
+            );
+        }
+
+        for legitimate in [
+            "Yes",
+            "No",
+            "OK",
+            "Okay",
+            "Go",
+            "Stop",
+            "Oh",
+            "Ah",
+            "Eh",
+            "Sh",
+            "Er",
+            "Yeah",
+            "Hmm, let's check the logs",
+            "Um, check the status",
+            "That's correct",
+            "Bookkeeper",
+            "Goddessship",
+            "Aaa",
+            "10000",
+            "0000",
         ] {
             assert!(
                 !is_stt_hallucination(legitimate, prompt),

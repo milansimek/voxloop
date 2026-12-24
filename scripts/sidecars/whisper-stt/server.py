@@ -193,11 +193,31 @@ def _decode_audio_bytes(raw_bytes: bytes) -> np.ndarray:
     return decode_audio(io.BytesIO(raw_bytes), sampling_rate=SAMPLE_RATE)
 
 
-_WORD_TOKEN_RE = re.compile(r"[0-9A-Za-z]+")
+_WORD_TOKEN_RE = re.compile(r"[^\W_]+")
+_CHAR_REPEAT_LOOP_RE = re.compile(r"([a-z])\1{3,}")
+_NON_SPEECH_VOCALIZATION_RE = re.compile(
+    r"hm+|m{2,}|uh+|um+|er+m+|ah{2,}|a{2,}h+|eh{2,}|e{2,}h+|sh{2,}"
+)
+
+
+def _is_non_speech_vocalization_token(token: str) -> bool:
+    """Detect a single non-speech hum/hesitation or >=4-char ASCII repetition token."""
+    if not token:
+        return False
+    lower = token.lower()
+    return bool(
+        _CHAR_REPEAT_LOOP_RE.search(lower)
+        or _NON_SPEECH_VOCALIZATION_RE.fullmatch(lower)
+    )
+
+
+def _is_non_speech_vocalization_hallucination(tokens: list[str]) -> bool:
+    """Suppress only when every token is a non-speech vocalization or char-repeat loop."""
+    return bool(tokens) and all(_is_non_speech_vocalization_token(tok) for tok in tokens)
 
 
 def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
-    """Detect Whisper decoder repetition loops and verbatim Glossary prompt echoes."""
+    """Detect Whisper decoder repetition loops, standalone non-speech vocalizations, and verbatim Glossary prompt echoes."""
     trimmed = (text or "").strip()
     if not trimmed:
         return False
@@ -208,6 +228,9 @@ def _is_repetition_loop(text: str, prompt: Optional[str] = None) -> bool:
 
     tokens = [m.group(0).lower() for m in _WORD_TOKEN_RE.finditer(trimmed)]
     if not tokens:
+        return True
+
+    if _is_non_speech_vocalization_hallucination(tokens):
         return True
 
     total = len(tokens)

@@ -343,6 +343,12 @@ class ContinuousVadRecorder(
         vad.sensitivity = sensitivity
     }
 
+    fun setBargeInConfig(active: Boolean, strictSpeaker: Boolean) {
+        vad.setBargeInConfig(active = active, strictSpeaker = strictSpeaker)
+    }
+
+    fun currentPhase(): VadPhase = vad.currentPhase
+
     fun setTtsPlaying(playing: Boolean) {
         ttsPlaying.set(playing)
         vad.setTtsPlaying(playing, SystemClock.elapsedRealtime())

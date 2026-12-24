@@ -1502,5 +1502,18 @@ class MainActivity : AppCompatActivity() {
             prefs.playbackRate = sanitized
             VoxLoopStateBus.setPlaybackRate(sanitized)
         }
+
+        @JavascriptInterface
+        fun getBargeInMode(): String = prefs.bargeInMode
+
+        @JavascriptInterface
+        fun setBargeInMode(mode: String) {
+            val normalized = VoxLoopPrefs.normalizeBargeInMode(mode)
+            prefs.bargeInMode = normalized
+            runOnUiThread {
+                VoxLoopForegroundService.onBargeInModeChanged(this@MainActivity, normalized)
+                notifyWebViewNativeSettingsChanged()
+            }
+        }
     }
 }

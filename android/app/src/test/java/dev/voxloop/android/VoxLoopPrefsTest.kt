@@ -1,6 +1,7 @@
 package dev.voxloop.android
 
 import android.content.SharedPreferences
+import android.media.AudioDeviceInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -328,6 +329,43 @@ class VoxLoopPrefsTest {
         assertEquals("", VoxLoopPrefs(backing).pinnedPeer)
         assertEquals("", VoxLoopPrefs(backing).pinnedLabel)
         assertEquals("", VoxLoopPrefs(backing).pinnedSource)
+    }
+
+    @Test
+    fun bargeInModePersistsAndNormalizesUnknownValuesToHeadphones() {
+        val backing = InMemorySharedPreferences()
+        val prefs = VoxLoopPrefs(backing)
+
+        assertEquals(VoxLoopPrefs.BARGE_IN_MODE_HEADPHONES, prefs.bargeInMode)
+
+        prefs.bargeInMode = "ALWAYS"
+        assertEquals(VoxLoopPrefs.BARGE_IN_MODE_ALWAYS, VoxLoopPrefs(backing).bargeInMode)
+
+        prefs.bargeInMode = "  off "
+        assertEquals(VoxLoopPrefs.BARGE_IN_MODE_OFF, VoxLoopPrefs(backing).bargeInMode)
+
+        prefs.bargeInMode = "unknown-mode"
+        assertEquals(VoxLoopPrefs.BARGE_IN_MODE_HEADPHONES, VoxLoopPrefs(backing).bargeInMode)
+    }
+
+    @Test
+    fun bargeInPolicyResolvesModesAndIsolatedOutputDevices() {
+        assertEquals(BargeInConfig(active = true, strictSpeaker = false), BargeInPolicy.resolve("headphones", isHeadsetConnected = true))
+        assertEquals(BargeInConfig(active = false, strictSpeaker = false), BargeInPolicy.resolve("headphones", isHeadsetConnected = false))
+        assertEquals(BargeInConfig(active = true, strictSpeaker = false), BargeInPolicy.resolve("always", isHeadsetConnected = true))
+        assertEquals(BargeInConfig(active = true, strictSpeaker = true), BargeInPolicy.resolve("always", isHeadsetConnected = false))
+        assertEquals(BargeInConfig(active = false, strictSpeaker = false), BargeInPolicy.resolve("off", isHeadsetConnected = true))
+        assertEquals(BargeInConfig(active = false, strictSpeaker = false), BargeInPolicy.resolve("off", isHeadsetConnected = false))
+        assertEquals(BargeInConfig(active = true, strictSpeaker = false), BargeInPolicy.resolve("bogus", isHeadsetConnected = true))
+
+        assertTrue(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_WIRED_HEADSET))
+        assertTrue(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_WIRED_HEADPHONES))
+        assertTrue(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_USB_HEADSET))
+        assertTrue(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP))
+        assertTrue(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertTrue(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertFalse(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER))
+        assertFalse(BargeInPolicy.isIsolatedOutputType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE))
     }
 
     private class InMemorySharedPreferences : SharedPreferences {

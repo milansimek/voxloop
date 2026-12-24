@@ -8,6 +8,7 @@
     readAndroidNativeSettings,
     requestAndroidPermission,
     writeAndroidNativeSetting,
+    type AndroidBargeInMode,
     type AndroidNativeSettingKey,
     type AndroidNativeSettings,
     type AndroidPermissionKind,
@@ -399,6 +400,12 @@
       label: `${(ms / 1000).toFixed(1)}s`,
     }));
 
+  const androidBargeInOptions: ReadonlyArray<{ value: AndroidBargeInMode; label: string }> = [
+    { value: 'headphones', label: 'Headphones only' },
+    { value: 'always', label: 'Always' },
+    { value: 'off', label: 'Off' },
+  ];
+
   const handsFreeSensitivityOptions: Array<{ value: HandsFreeSensitivity; label: string }> =
     HANDS_FREE_SENSITIVITY_OPTIONS.map((level) => ({
       value: level,
@@ -570,6 +577,7 @@
       androidSettings = null;
     }
     if (store.nativeAndroidRuntime) {
+      store.refreshAndroidBargeInMode();
       const nativePreview = readAndroidNativeLiveTargetPreview();
       androidLiveTargetPreview = nativePreview;
       if (nativePreview !== null && nativePreview !== store.settings.liveTargetPreview) {
@@ -1902,6 +1910,44 @@
                   </button>
                 {/each}
               </div>
+            </div>
+
+            <div class="vi-monitor-section">
+              <div class="vi-monitor-head">
+                <span>Interrupt playback when speaking</span>
+              </div>
+              {#if store.nativeAndroidRuntime}
+                <div class="vi-seg" role="group" aria-label="Interrupt playback when speaking">
+                  {#each androidBargeInOptions as opt}
+                    <button
+                      type="button"
+                      aria-pressed={store.androidBargeInMode === opt.value}
+                      onclick={() => store.setAndroidBargeInMode(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  {/each}
+                </div>
+                <span class="vi-sub-row">Pauses agent audio when you speak and resumes when you finish. Headphones only avoids speaker echo.</span>
+              {:else}
+                <div class="vi-seg" role="group" aria-label="Interrupt playback when speaking">
+                  <button
+                    type="button"
+                    aria-pressed={store.bargeInEnabled}
+                    onclick={() => store.setBargeInEnabled(true)}
+                  >
+                    On
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={!store.bargeInEnabled}
+                    onclick={() => store.setBargeInEnabled(false)}
+                  >
+                    Off
+                  </button>
+                </div>
+                <span class="vi-sub-row">Pauses agent audio when you start speaking and resumes once you finish.</span>
+              {/if}
             </div>
 
             <div class="vi-monitor-section">

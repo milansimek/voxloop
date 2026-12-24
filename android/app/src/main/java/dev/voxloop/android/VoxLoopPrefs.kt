@@ -237,6 +237,12 @@ class VoxLoopPrefs internal constructor(
             prefs.edit().putBoolean(KEY_PAUSE_DURING_MEDIA_PLAYBACK, value).apply()
         }
 
+    var bargeInMode: String
+        get() = normalizeBargeInMode(prefs.getString(KEY_BARGE_IN_MODE, BARGE_IN_MODE_HEADPHONES))
+        set(value) {
+            prefs.edit().putString(KEY_BARGE_IN_MODE, normalizeBargeInMode(value)).apply()
+        }
+
     var keepScreenOn: Boolean
         get() = prefs.getBoolean(KEY_KEEP_SCREEN_ON, false)
         set(value) {
@@ -340,6 +346,7 @@ class VoxLoopPrefs internal constructor(
         private const val KEY_BUBBLE_REPLY_POPOVER_ENABLED = "bubble_reply_popover_enabled"
         private const val KEY_LIVE_TARGET_PREVIEW_ENABLED = "live_target_preview_enabled"
         private const val KEY_PAUSE_DURING_MEDIA_PLAYBACK = "pause_during_media_playback"
+        private const val KEY_BARGE_IN_MODE = "barge_in_mode"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_SCREENSHOT_FOLDER_URI = "screenshot_folder_uri"
         private const val KEY_BUBBLE_X = "bubble_x"
@@ -396,6 +403,19 @@ class VoxLoopPrefs internal constructor(
         const val MIN_PLAYBACK_RATE = 0.5f
         const val MAX_PLAYBACK_RATE = 2.5f
         const val DEFAULT_PLAYBACK_RATE = 1.0f
+
+        const val BARGE_IN_MODE_HEADPHONES = "headphones"
+        const val BARGE_IN_MODE_ALWAYS = "always"
+        const val BARGE_IN_MODE_OFF = "off"
+
+        fun normalizeBargeInMode(raw: String?): String {
+            return when (raw?.trim()?.lowercase(Locale.ROOT)) {
+                BARGE_IN_MODE_ALWAYS -> BARGE_IN_MODE_ALWAYS
+                BARGE_IN_MODE_OFF -> BARGE_IN_MODE_OFF
+                BARGE_IN_MODE_HEADPHONES -> BARGE_IN_MODE_HEADPHONES
+                else -> BARGE_IN_MODE_HEADPHONES
+            }
+        }
 
         fun sanitizePlaybackRate(rate: Float): Float {
             if (!rate.isFinite()) return DEFAULT_PLAYBACK_RATE

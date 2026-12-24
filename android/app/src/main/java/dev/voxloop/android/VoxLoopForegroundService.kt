@@ -13,6 +13,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -88,15 +90,111 @@ object ForegroundPromotionPolicy {
     }
 }
 
+data class BargeInConfig(
+    val active: Boolean,
+    val strictSpeaker: Boolean,
+)
+
+object BargeInPolicy {
+    @Suppress("InlinedApi")
+    fun isIsolatedOutputType(deviceType: Int): Boolean {
+        return when (deviceType) {
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            -> true
+            else -> false
+        }
+    }
+
+    fun resolve(mode: String?, isHeadsetConnected: Boolean): BargeInConfig {
+        return when (VoxLoopPrefs.normalizeBargeInMode(mode)) {
+            VoxLoopPrefs.BARGE_IN_MODE_OFF -> BargeInConfig(active = false, strictSpeaker = false)
+            VoxLoopPrefs.BARGE_IN_MODE_ALWAYS -> BargeInConfig(active = true, strictSpeaker = !isHeadsetConnected)
+            else -> BargeInConfig(active = isHeadsetConnected, strictSpeaker = false)
+        }
+    }
+}
+
+/**
+ * Observes [AudioManager.AudioDeviceCallback] to detect connected headphones/earbuds/headsets
+ * without changing audio routing or touching Bluetooth A2DP quality.
+ */
+class IsolatedOutputDetector(
+    context: Context,
+    private val mainHandler: Handler,
+    private val onHeadsetChanged: (Boolean) -> Unit,
+) {
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val registered = AtomicBoolean(false)
+    @Volatile private var headsetConnected: Boolean = false
+
+    val isHeadsetConnected: Boolean
+        get() = headsetConnected
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refresh()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refresh()
+        }
+    }
+
+    fun start() {
+        if (registered.compareAndSet(false, true)) {
+            runCatching {
+                audioManager.registerAudioDeviceCallback(deviceCallback, mainHandler)
+            }.onFailure { err ->
+                Log.w(TAG, "Failed registering AudioDeviceCallback", err)
+                registered.set(false)
+            }
+        }
+        refresh(forceNotify = true)
+    }
+
+    fun stop() {
+        if (registered.compareAndSet(true, false)) {
+            runCatching {
+                audioManager.unregisterAudioDeviceCallback(deviceCallback)
+            }.onFailure { err ->
+                Log.w(TAG, "Failed unregistering AudioDeviceCallback", err)
+            }
+        }
+    }
+
+    fun refresh(forceNotify: Boolean = false) {
+        val connected = runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .any { BargeInPolicy.isIsolatedOutputType(it.type) }
+        }.getOrDefault(false)
+        val changed = connected != headsetConnected
+        headsetConnected = connected
+        if (changed || forceNotify) {
+            onHeadsetChanged(connected)
+        }
+    }
+
+    companion object {
+        private const val TAG = "IsolatedOutputDetector"
+    }
+}
+
 class VoxLoopForegroundService : Service() {
 
     private lateinit var prefs: VoxLoopPrefs
     private lateinit var apiClient: VoxLoopApiClient
     private lateinit var ttsPlayer: TtsAudioPlayer
     private lateinit var externalMediaDetector: ExternalMediaDetector
+    private lateinit var isolatedOutputDetector: IsolatedOutputDetector
     private lateinit var vadRecorder: ContinuousVadRecorder
     private lateinit var manualRecorder: ManualPttRecorder
     private lateinit var notificationManager: NotificationManager
+    @Volatile private var lastBargeInSignature: String = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val coroutineErrorHandler = CoroutineExceptionHandler { _, err ->
@@ -376,6 +474,15 @@ class VoxLoopForegroundService : Service() {
             },
         )
         externalMediaDetector.start()
+
+        isolatedOutputDetector = IsolatedOutputDetector(
+            context = this,
+            mainHandler = mainHandler,
+            onHeadsetChanged = {
+                syncBargeInConfig()
+            },
+        )
+        isolatedOutputDetector.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -562,6 +669,7 @@ class VoxLoopForegroundService : Service() {
         }
 
         syncVadRecorder(wantVad && micFgReady)
+        syncBargeInConfig()
         syncVadHeartbeat()
         syncExternalMediaGate()
         syncFloatingBubble()
@@ -646,6 +754,9 @@ class VoxLoopForegroundService : Service() {
         audioControlExecutor.shutdownNow()
         closeEventStream()
         clearStickyTarget()
+        if (::isolatedOutputDetector.isInitialized) {
+            isolatedOutputDetector.stop()
+        }
         if (::externalMediaDetector.isInitialized) {
             externalMediaDetector.stop()
         }
@@ -910,7 +1021,7 @@ class VoxLoopForegroundService : Service() {
         clearLiveTargetTracking()
         updateVadSpeaking(false)
         val nextPhase = if (vadRecorder.isRunning()) {
-            if (ourTtsPlaying.get()) VadPhase.ECHO_GATED else VadPhase.LISTENING
+            vadRecorder.currentPhase()
         } else {
             VadPhase.IDLE
         }
@@ -1601,6 +1712,35 @@ class VoxLoopForegroundService : Service() {
                 }
             }
             maybeUpdateNotification(force = true)
+        }
+    }
+
+    private fun syncBargeInConfig(modeOverride: String? = null) {
+        if (serviceDestroyed || !::vadRecorder.isInitialized || !::prefs.isInitialized) return
+        val mode = VoxLoopPrefs.normalizeBargeInMode(modeOverride ?: prefs.bargeInMode)
+        val headsetConnected = if (::isolatedOutputDetector.isInitialized) {
+            isolatedOutputDetector.isHeadsetConnected
+        } else {
+            false
+        }
+        val config = BargeInPolicy.resolve(mode = mode, isHeadsetConnected = headsetConnected)
+        vadRecorder.setBargeInConfig(active = config.active, strictSpeaker = config.strictSpeaker)
+        val sig = "$mode|$headsetConnected|${config.active}|${config.strictSpeaker}"
+        if (sig != lastBargeInSignature) {
+            lastBargeInSignature = sig
+            Log.d(
+                TAG,
+                "Barge-in config updated: mode=$mode headset=$headsetConnected active=${config.active} strictSpeaker=${config.strictSpeaker}",
+            )
+            emitDiagnosticAsync(
+                event = "barge_in_config_updated",
+                fields = mapOf(
+                    "mode" to mode,
+                    "headsetConnected" to headsetConnected,
+                    "bargeInActive" to config.active,
+                    "strictSpeaker" to config.strictSpeaker,
+                ),
+            )
         }
     }
 
@@ -4358,6 +4498,21 @@ class VoxLoopForegroundService : Service() {
 
         fun onLiveTargetPreviewSettingChanged(context: Context, enabled: Boolean) {
             activeInstance?.onLiveTargetPreviewSettingChanged(enabled)
+        }
+
+        fun onBargeInModeChanged(context: Context, mode: String) {
+            val normalized = VoxLoopPrefs.normalizeBargeInMode(mode)
+            val runningInstance = activeInstance
+            if (runningInstance != null) {
+                runningInstance.syncBargeInConfig(modeOverride = normalized)
+                return
+            }
+            if (VoxLoopStateBus.state.value.serviceRunning) {
+                val intent = Intent(context, VoxLoopForegroundService::class.java).apply {
+                    action = ACTION_START
+                }
+                safeStartForegroundService(context, intent, "onBargeInModeChanged($normalized)")
+            }
         }
 
         private fun safeStartForegroundService(context: Context, intent: Intent, reason: String) {

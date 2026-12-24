@@ -3,6 +3,7 @@ package dev.voxloop.android
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -11,9 +12,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure Kotlin serialized FIFO playback queue with two-stage intro + async body
- * audio support, a thread-safe turn-taking gate that defers agent playback while
- * the user is speaking or transcribing, and a separate external-media gate that
- * holds agent audio while another app plays video/audio.
+ * audio support, a thread-safe turn-taking gate that pauses active clips and defers
+ * queued playback while the user is speaking or transcribing, and a separate
+ * external-media gate that holds agent audio while another app plays video/audio.
  */
 class TtsPlaybackQueue(
     private val scope: CoroutineScope,
@@ -23,6 +24,8 @@ class TtsPlaybackQueue(
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val canPlayItem: () -> Boolean = { true },
+    private val onPauseActiveClip: () -> Boolean = { false },
+    private val onResumeActiveClip: () -> Unit = {},
     private val onStopActiveClip: () -> Unit = {},
     private val onBodyUrlAvailable: (messageId: String, bodyAudioUrl: String) -> Unit = { _, _ -> },
     private val onMessageDropped: (messageId: String) -> Unit = {},
@@ -54,6 +57,11 @@ class TtsPlaybackQueue(
     private var externalMediaPlaying: Boolean = false
     private var mediaResumePending: Boolean = false
     private var mediaReleaseAtMs: Long = 0L
+
+    private var activeItem: QueuedItem? = null
+    private var inPlayClip: Boolean = false
+    private var pausedItem: QueuedItem? = null
+    private var resumePausedClipJob: Job? = null
 
     private var gateSignal: CompletableDeferred<Unit> = CompletableDeferred<Unit>().apply {
         complete(Unit)
@@ -93,35 +101,118 @@ class TtsPlaybackQueue(
     /**
      * Thread-safe turn-taking gate control.
      *
-     * While [speaking] is `true`, queued clips remain held and no new clip starts.
-     * On the `true -> false` transition, playback resumes in FIFO order after
-     * [breathDelayMs] unless the user starts speaking again (or external media is active).
+     * On the `false -> true` transition, any actively playing clip is paused via
+     * [onPauseActiveClip] and queued clips remain held. On the `true -> false`
+     * transition, a paused clip resumes via [onResumeActiveClip] (or queued clips
+     * continue in FIFO order) after [breathDelayMs], unless the user starts speaking
+     * again, external media is active, or the paused item was cancelled.
      * Redundant calls with the current state are no-ops.
      */
     fun setUserSpeaking(speaking: Boolean) {
-        val signalToComplete: CompletableDeferred<Unit>? = synchronized(gateLock) {
-            if (speaking) {
+        if (speaking) {
+            val itemToPause: QueuedItem? = synchronized(gateLock) {
                 if (userSpeaking) return
                 userSpeaking = true
                 breathPending = false
+                resumePausedClipJob?.cancel()
+                resumePausedClipJob = null
                 if (gateSignal.isCompleted) {
                     gateSignal = CompletableDeferred()
                 }
-                null
-            } else {
-                if (!userSpeaking) return
-                userSpeaking = false
-                if (breathDelayMs > 0L) {
-                    breathPending = true
-                    releaseAtMs = clockMs() + breathDelayMs
+                val current = activeItem
+                if (inPlayClip && current != null && !current.cancelled && pausedItem !== current) {
+                    current
                 } else {
-                    breathPending = false
+                    null
                 }
-                if (!externalMediaPlaying) gateSignal else null
             }
+            if (itemToPause != null) {
+                val didPause = onPauseActiveClip()
+                if (didPause) {
+                    var cancelledDuringPause = false
+                    synchronized(gateLock) {
+                        if (activeItem === itemToPause && inPlayClip && !itemToPause.cancelled) {
+                            pausedItem = itemToPause
+                            if (!userSpeaking) {
+                                scheduleResumePausedClipLocked(itemToPause)
+                            }
+                        } else if (itemToPause.cancelled) {
+                            cancelledDuringPause = true
+                        }
+                    }
+                    if (cancelledDuringPause) {
+                        onStopActiveClip()
+                    }
+                }
+            }
+            return
+        }
+
+        val signalToComplete: CompletableDeferred<Unit>? = synchronized(gateLock) {
+            if (!userSpeaking) return
+            userSpeaking = false
+            if (breathDelayMs > 0L) {
+                breathPending = true
+                releaseAtMs = clockMs() + breathDelayMs
+            } else {
+                breathPending = false
+            }
+            val itemToResume = pausedItem
+            if (itemToResume != null &&
+                activeItem === itemToResume &&
+                inPlayClip &&
+                !itemToResume.cancelled
+            ) {
+                scheduleResumePausedClipLocked(itemToResume)
+            } else if (itemToResume != null) {
+                pausedItem = null
+                resumePausedClipJob?.cancel()
+                resumePausedClipJob = null
+            }
+            if (!externalMediaPlaying) gateSignal else null
         }
         signalToComplete?.complete(Unit)
     }
+
+    private fun scheduleResumePausedClipLocked(expectedItem: QueuedItem) {
+        resumePausedClipJob?.cancel()
+        resumePausedClipJob = scope.launch {
+            while (true) {
+                awaitGateOpen()
+                val shouldResume = synchronized(gateLock) {
+                    if (pausedItem !== expectedItem ||
+                        activeItem !== expectedItem ||
+                        !inPlayClip ||
+                        expectedItem.cancelled
+                    ) {
+                        if (pausedItem === expectedItem) {
+                            pausedItem = null
+                        }
+                        return@launch
+                    }
+                    if (userSpeaking || externalMediaPlaying) {
+                        false
+                    } else {
+                        val now = clockMs()
+                        val breathStillWaiting = breathPending && now < releaseAtMs
+                        val mediaStillWaiting = mediaResumePending && now < mediaReleaseAtMs
+                        if (breathStillWaiting || mediaStillWaiting) {
+                            false
+                        } else {
+                            pausedItem = null
+                            true
+                        }
+                    }
+                }
+                if (shouldResume) {
+                    onResumeActiveClip()
+                    return@launch
+                }
+            }
+        }
+    }
+
+    fun isActiveClipPaused(): Boolean = synchronized(gateLock) { pausedItem != null }
 
     /**
      * Separate external-media gate control (independent of [setUserSpeaking]).
@@ -258,20 +349,36 @@ class TtsPlaybackQueue(
             item.cancelled = true
             item.bodyReady.complete(null)
         }
+        val shouldStopActive = synchronized(gateLock) {
+            if (pausedItem?.messageId == messageId) {
+                pausedItem = null
+                resumePausedClipJob?.cancel()
+                resumePausedClipJob = null
+            }
+            activeMessageId == messageId || activeItem?.messageId == messageId
+        }
         onMessageDropped(messageId)
-        if (activeMessageId == messageId) {
+        if (shouldStopActive) {
             onStopActiveClip()
         }
     }
 
     fun clearAll() {
-        val ids = itemsById.keys.toList()
-        for (item in itemsById.values) {
+        val snapshot = ArrayList<Pair<String, QueuedItem>>()
+        for (entry in itemsById.entries) {
+            snapshot.add(entry.key to entry.value)
+        }
+        for ((_, item) in snapshot) {
             item.cancelled = true
             item.bodyReady.complete(null)
         }
         itemsById.clear()
-        for (id in ids) {
+        synchronized(gateLock) {
+            pausedItem = null
+            resumePausedClipJob?.cancel()
+            resumePausedClipJob = null
+        }
+        for ((id, _) in snapshot) {
             onMessageDropped(id)
         }
         onStopActiveClip()
@@ -290,11 +397,15 @@ class TtsPlaybackQueue(
         }
 
         activeMessageId = item.messageId
+        synchronized(gateLock) {
+            activeItem = item
+            inPlayClip = false
+        }
         try {
             if (!item.introAudioUrl.isNullOrBlank() && !item.cancelled) {
                 awaitGateOpen()
                 if (!item.cancelled) {
-                    playClip(item.introAudioUrl, { item.cancelled }, ::awaitGateOpen)
+                    runClip(item, item.introAudioUrl)
                 }
             }
 
@@ -307,15 +418,44 @@ class TtsPlaybackQueue(
             if (!bodyUrl.isNullOrBlank() && !item.cancelled) {
                 awaitGateOpen()
                 if (!item.cancelled) {
-                    playClip(bodyUrl, { item.cancelled }, ::awaitGateOpen)
+                    runClip(item, bodyUrl)
                 }
             }
         } finally {
+            synchronized(gateLock) {
+                inPlayClip = false
+                if (activeItem === item) {
+                    activeItem = null
+                }
+                if (pausedItem === item) {
+                    pausedItem = null
+                    resumePausedClipJob?.cancel()
+                    resumePausedClipJob = null
+                }
+            }
             if (activeMessageId == item.messageId) {
                 activeMessageId = null
             }
             itemsById.remove(item.messageId, item)
             onItemFinished(item.messageId, item.cancelled)
+        }
+    }
+
+    private suspend fun runClip(item: QueuedItem, audioUrl: String) {
+        synchronized(gateLock) {
+            inPlayClip = true
+        }
+        try {
+            playClip(audioUrl, { item.cancelled }, ::awaitGateOpen)
+        } finally {
+            synchronized(gateLock) {
+                inPlayClip = false
+                if (pausedItem === item) {
+                    pausedItem = null
+                    resumePausedClipJob?.cancel()
+                    resumePausedClipJob = null
+                }
+            }
         }
     }
 

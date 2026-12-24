@@ -1,11 +1,13 @@
 import webPkg from '../../package.json';
 import {
   clearAndroidNativePinnedTarget,
+  normalizeAndroidBargeInMode,
   readAndroidNativeLiveTargetPreview,
   readAndroidNativeState,
   selectAndroidNativeLiveTargetOverride,
   setAndroidNativePinnedTarget,
   writeAndroidNativeLiveTargetPreview,
+  type AndroidBargeInMode,
 } from './androidBridge';
 import {
   ApiError,
@@ -162,6 +164,7 @@ const STORAGE_LAST_INTRO_VOICE = 'vi_last_intro_voice';
 const STORAGE_VIEW_MODE = 'voxloop.viewMode';
 const STORAGE_SESSION_ORDER = 'voxloop.sessionOrder';
 const STORAGE_KEEP_SCREEN_ON = 'voxloop.keepScreenOn';
+const STORAGE_BARGE_IN_ENABLED = 'voxloop_barge_in_enabled';
 const STORAGE_SELECTED_TV_DEVICE_ID = 'voxloop.selectedTvDeviceId';
 const STORAGE_HARD_PIN_TARGET = 'voxloop_hard_pin_target';
 const DEFAULT_INTRO_VOICE = 'us_warm_female';
@@ -307,6 +310,40 @@ function loadKeepScreenOn(): boolean {
   } catch {
     return false;
   }
+}
+
+function loadBargeInEnabled(): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_BARGE_IN_ENABLED);
+    if (raw === 'false' || raw === '0') return false;
+    if (raw === 'true' || raw === '1') return true;
+  } catch {
+    // Ignore storage read errors
+  }
+  return true;
+}
+
+function saveBargeInEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(STORAGE_BARGE_IN_ENABLED, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function loadAndroidBargeInMode(): AndroidBargeInMode {
+  if (typeof window !== 'undefined') {
+    const bridge = window.VoxLoopAndroid;
+    if (bridge && typeof bridge.getBargeInMode === 'function') {
+      try {
+        const parsed = normalizeAndroidBargeInMode(bridge.getBargeInMode());
+        if (parsed) return parsed;
+      } catch {
+        // Fall through to default
+      }
+    }
+  }
+  return 'headphones';
 }
 
 function loadSelectedTvDeviceId(): string | null {
@@ -765,6 +802,8 @@ export class VoxLoopStore {
   activeThreadPeer = $state<string | null>(null);
   viewMode = $state<ViewMode>('inbox');
   keepScreenOn = $state(false);
+  bargeInEnabled = $state(true);
+  androidBargeInMode = $state<AndroidBargeInMode>('headphones');
   sessionOrder = $state<string[]>([]);
   connectionState = $state<ConnectionState>('connecting');
   serverConfig = $state<ServerConfigInfo | null>(null);
@@ -997,6 +1036,8 @@ export class VoxLoopStore {
     this.viewMode = loadViewMode();
     this.sessionOrder = loadSessionOrder();
     this.keepScreenOn = loadKeepScreenOn();
+    this.bargeInEnabled = loadBargeInEnabled();
+    this.androidBargeInMode = loadAndroidBargeInMode();
     this.preferredTvDeviceId = loadSelectedTvDeviceId();
     const initialNativeState = this.nativeAndroidRuntime ? readAndroidNativeState() : null;
     if (initialNativeState) {
@@ -1426,6 +1467,43 @@ export class VoxLoopStore {
 
   toggleKeepScreenOn(): void {
     this.setKeepScreenOn(!this.keepScreenOn);
+  }
+
+  setBargeInEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.bargeInEnabled = next;
+    saveBargeInEnabled(next);
+  }
+
+  setAndroidBargeInMode(mode: AndroidBargeInMode): void {
+    const normalized = normalizeAndroidBargeInMode(mode) ?? 'headphones';
+    this.androidBargeInMode = normalized;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.VoxLoopAndroid?.setBargeInMode === 'function'
+    ) {
+      try {
+        window.VoxLoopAndroid.setBargeInMode(normalized);
+      } catch {
+        // Ignore bridge errors
+      }
+    }
+  }
+
+  refreshAndroidBargeInMode(): void {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.VoxLoopAndroid?.getBargeInMode === 'function'
+    ) {
+      try {
+        const parsed = normalizeAndroidBargeInMode(window.VoxLoopAndroid.getBargeInMode());
+        if (parsed) {
+          this.androidBargeInMode = parsed;
+        }
+      } catch {
+        // Ignore bridge errors
+      }
+    }
   }
 
   private bindKeepScreenOnVisibility(): void {

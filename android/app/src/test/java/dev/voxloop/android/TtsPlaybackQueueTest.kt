@@ -801,6 +801,271 @@ class TtsPlaybackQueueTest {
         }
     }
 
+    @Test
+    fun userSpeakingPausesActiveClipAndResumesAfterBreathDelayWithoutFinishingPrematurely() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val m1Started = CompletableDeferred<Unit>()
+            val finishM1 = CompletableDeferred<Unit>()
+            val pauseCount = AtomicInteger(0)
+            val resumeCount = AtomicInteger(0)
+            val resumed = CompletableDeferred<Unit>()
+            val breathStarted = CompletableDeferred<Long>()
+            val allowBreathFinish = CompletableDeferred<Unit>()
+            val finished = Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
+            val m1Finished = CompletableDeferred<Unit>()
+            val clock = AtomicLong(2_000L)
+
+            val queue = TtsPlaybackQueue(
+                scope = scope,
+                breathDelayMs = 250L,
+                clockMs = { clock.get() },
+                sleeper = { ms ->
+                    if (!breathStarted.isCompleted) {
+                        breathStarted.complete(ms)
+                    }
+                    allowBreathFinish.await()
+                    clock.addAndGet(ms)
+                },
+                onPauseActiveClip = {
+                    pauseCount.incrementAndGet()
+                    true
+                },
+                onResumeActiveClip = {
+                    resumeCount.incrementAndGet()
+                    if (!resumed.isCompleted) resumed.complete(Unit)
+                },
+                onItemFinished = { id, cancelled ->
+                    finished.add(id to cancelled)
+                    if (id == "m1" && !m1Finished.isCompleted) m1Finished.complete(Unit)
+                },
+                playClip = { _, _, awaitGateOpen ->
+                    awaitGateOpen()
+                    m1Started.complete(Unit)
+                    finishM1.await()
+                },
+            )
+
+            queue.enqueueMessage("m1", introAudioUrl = null, bodyAudioUrl = "/audio/m1.ogg")
+            withTimeout(2_000L) { m1Started.await() }
+
+            // User barges in -> pauses active clip immediately without finishing the message.
+            queue.setUserSpeaking(true)
+            assertEquals(1, pauseCount.get())
+            assertTrue(queue.isActiveClipPaused())
+            assertTrue("Pausing must not call onItemFinished prematurely", finished.isEmpty())
+            assertEquals("m1", queue.currentMessageId())
+
+            // User stops speaking -> waits full 250ms breath delay before resuming.
+            queue.setUserSpeaking(false)
+            assertEquals(250L, withTimeout(2_000L) { breathStarted.await() })
+            assertEquals("Must not resume before breath delay finishes", 0, resumeCount.get())
+
+            allowBreathFinish.complete(Unit)
+            withTimeout(2_000L) { resumed.await() }
+            assertEquals(1, resumeCount.get())
+            assertFalse(queue.isActiveClipPaused())
+            assertTrue("Resuming must still not finish message until clip ends", finished.isEmpty())
+
+            // Clip completes normally -> now onItemFinished(m1, false) fires.
+            finishM1.complete(Unit)
+            withTimeout(2_000L) { m1Finished.await() }
+            assertEquals(listOf("m1" to false), finished)
+            queue.release()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cancellingPausedMessageDoesNotResumeItAndAdvancesToNextQueuedItem() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val m1Started = CompletableDeferred<Unit>()
+            val m2Played = CompletableDeferred<Unit>()
+            val pauseCount = AtomicInteger(0)
+            val resumeCount = AtomicInteger(0)
+            val stopCount = AtomicInteger(0)
+            val startedUrls = Collections.synchronizedList(mutableListOf<String>())
+            val finished = Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
+            val bothFinished = CompletableDeferred<Unit>()
+            val activeStopper = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+
+            val queue = TtsPlaybackQueue(
+                scope = scope,
+                breathDelayMs = 40L,
+                onPauseActiveClip = {
+                    pauseCount.incrementAndGet()
+                    true
+                },
+                onResumeActiveClip = {
+                    resumeCount.incrementAndGet()
+                },
+                onStopActiveClip = {
+                    stopCount.incrementAndGet()
+                    activeStopper.getAndSet(null)?.invoke()
+                },
+                onItemFinished = { id, cancelled ->
+                    finished.add(id to cancelled)
+                    if (finished.size == 2 && !bothFinished.isCompleted) {
+                        bothFinished.complete(Unit)
+                    }
+                },
+                playClip = { url, _, awaitGateOpen ->
+                    awaitGateOpen()
+                    startedUrls.add(url)
+                    if (url == "/audio/m1.ogg") {
+                        kotlinx.coroutines.suspendCancellableCoroutine<Unit> { cont ->
+                            val done = java.util.concurrent.atomic.AtomicBoolean(false)
+                            lateinit var stopper: () -> Unit
+                            stopper = {
+                                if (done.compareAndSet(false, true)) {
+                                    activeStopper.compareAndSet(stopper, null)
+                                    if (cont.isActive) cont.resumeWith(Result.success(Unit))
+                                }
+                            }
+                            activeStopper.set(stopper)
+                            cont.invokeOnCancellation { stopper() }
+                            m1Started.complete(Unit)
+                        }
+                    } else if (url == "/audio/m2.ogg") {
+                        m2Played.complete(Unit)
+                    }
+                },
+            )
+
+            queue.enqueueMessage("m1", introAudioUrl = null, bodyAudioUrl = "/audio/m1.ogg")
+            queue.enqueueMessage("m2", introAudioUrl = null, bodyAudioUrl = "/audio/m2.ogg")
+            withTimeout(2_000L) { m1Started.await() }
+
+            // User barges in -> pauses m1.
+            queue.setUserSpeaking(true)
+            assertEquals(1, pauseCount.get())
+            assertTrue(queue.isActiveClipPaused())
+
+            // User's barge-in utterance answers m1 -> cancelMessage("m1") stops & discards m1 while paused.
+            queue.cancelMessage("m1")
+            assertFalse(queue.isActiveClipPaused())
+            assertEquals(1, stopCount.get())
+
+            // User finishes speaking -> m1 MUST NOT resume; queue moves directly to m2.
+            queue.setUserSpeaking(false)
+            withTimeout(2_000L) { m2Played.await() }
+            withTimeout(2_000L) { bothFinished.await() }
+
+            assertEquals("Cancelled paused clip must never resume", 0, resumeCount.get())
+            assertEquals(listOf("/audio/m1.ogg", "/audio/m2.ogg"), startedUrls)
+            assertEquals(listOf("m1" to true, "m2" to false), finished)
+            queue.release()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun pausedClipDoesNotResumeWhileExternalMediaIsPlayingUntilMediaStops() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val m1Started = CompletableDeferred<Unit>()
+            val finishM1 = CompletableDeferred<Unit>()
+            val resumed = CompletableDeferred<Unit>()
+            val resumeCount = AtomicInteger(0)
+
+            val queue = TtsPlaybackQueue(
+                scope = scope,
+                breathDelayMs = 20L,
+                mediaResumeDelayMs = 20L,
+                onPauseActiveClip = { true },
+                onResumeActiveClip = {
+                    resumeCount.incrementAndGet()
+                    if (!resumed.isCompleted) resumed.complete(Unit)
+                },
+                playClip = { _, _, awaitGateOpen ->
+                    awaitGateOpen()
+                    m1Started.complete(Unit)
+                    finishM1.await()
+                },
+            )
+
+            queue.enqueueMessage("m1", introAudioUrl = null, bodyAudioUrl = "/audio/m1.ogg")
+            withTimeout(2_000L) { m1Started.await() }
+
+            queue.setUserSpeaking(true)
+            queue.setExternalMediaPlaying(true)
+            queue.setUserSpeaking(false)
+
+            delay(80L)
+            assertEquals("Paused clip must stay held while external media is active", 0, resumeCount.get())
+
+            queue.setExternalMediaPlaying(false)
+            withTimeout(2_000L) { resumed.await() }
+            assertEquals(1, resumeCount.get())
+
+            finishM1.complete(Unit)
+            queue.release()
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun pauseableClipTimeoutSuspendsCountdownWhilePausedAndResumesWithRemainingBudget() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val clock = AtomicLong(1_000L)
+            val timedOut = CompletableDeferred<Unit>()
+            val firstSleepStarted = CompletableDeferred<Long>()
+            val secondSleepStarted = CompletableDeferred<Long>()
+            val releaseSecondSleep = CompletableDeferred<Unit>()
+            val sleepIndex = AtomicInteger(0)
+
+            val timer = PauseableClipTimeout(
+                scope = scope,
+                totalBudgetMs = 10_000L,
+                clockMs = { clock.get() },
+                sleeper = { ms ->
+                    when (sleepIndex.incrementAndGet()) {
+                        1 -> {
+                            firstSleepStarted.complete(ms)
+                            // Suspend until cancelled by pause()
+                            CompletableDeferred<Unit>().await()
+                        }
+                        else -> {
+                            secondSleepStarted.complete(ms)
+                            releaseSecondSleep.await()
+                        }
+                    }
+                },
+                onTimeout = {
+                    if (!timedOut.isCompleted) timedOut.complete(Unit)
+                },
+            )
+
+            timer.startOrResume()
+            assertEquals(10_000L, withTimeout(2_000L) { firstSleepStarted.await() })
+
+            // Play actively for 3 seconds, then pause for a 60-second user barge-in.
+            clock.addAndGet(3_000L)
+            timer.pause()
+            assertEquals(7_000L, timer.remainingBudgetMs())
+
+            clock.addAndGet(60_000L)
+            delay(40L)
+            assertFalse("Timeout must NOT fire while paused even after 60s", timedOut.isCompleted)
+            assertEquals(7_000L, timer.remainingBudgetMs())
+
+            // Resume -> re-arms with the exact 7_000ms remaining budget.
+            timer.startOrResume()
+            assertEquals(7_000L, withTimeout(2_000L) { secondSleepStarted.await() })
+
+            releaseSecondSleep.complete(Unit)
+            withTimeout(2_000L) { timedOut.await() }
+            assertEquals(0L, timer.remainingBudgetMs())
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun silenceFrame(): ShortArray = ShortArray(VadStateMachine.FRAME_SAMPLES)
 
     private fun speechFrame(amplitude: Double = 0.25): ShortArray {

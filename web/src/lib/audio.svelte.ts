@@ -63,6 +63,7 @@ export class AudioQueue {
   queueIds = $state<string[]>([]);
   error = $state<string | null>(null);
   autoplayBlocked = $state(false);
+  pausedForUserSpeech = $state(false);
 
   private el: HTMLAudioElement;
   private hooks: AudioQueueHooks;
@@ -70,6 +71,7 @@ export class AudioQueue {
   private preloading = new Set<string>();
   private failedBodyErrors = $state<Record<string, string>>({});
   private currentResolvedUrl: string | null = null;
+  private currentPlayIsAuto = false;
   private lastAudioEndedAt = 0;
   private wakeCtx: AudioContext | null = null;
   private wakeTimer: number | null = null;
@@ -260,8 +262,11 @@ export class AudioQueue {
 
   get deferredCount(): number {
     if (!this.recordingHold && !this.userSpeaking) return 0;
-    const awaiting = this.currentPhase === 'awaiting_body' && this.currentMessageId ? 1 : 0;
-    return awaiting + this.queueIds.length;
+    const pausedOrAwaiting =
+      this.currentMessageId && (this.currentPhase === 'awaiting_body' || this.pausedForUserSpeech)
+        ? 1
+        : 0;
+    return pausedOrAwaiting + this.queueIds.length;
   }
 
   get waitingForUserSpeech(): boolean {
@@ -285,18 +290,7 @@ export class AudioQueue {
     if (active) {
       this.clearHoldReleaseTimer();
       this.recordingHold = true;
-      this.cancelPendingWake();
-      this.isStartingPlayback = false;
-      if (this.currentPhase === 'intro' && this.currentMessageId) {
-        this.currentPhase = 'awaiting_body';
-        this.currentResolvedUrl = null;
-        this.currentTime = 0;
-        this.duration = 0;
-      }
-      if (this.isPlaying || !this.el.paused) {
-        this.el.pause();
-      }
-      this.isPlaying = false;
+      this.pauseActiveForUserSpeech();
       return;
     }
 
@@ -312,13 +306,46 @@ export class AudioQueue {
     if (active) {
       this.clearHoldReleaseTimer();
       this.userSpeaking = true;
+      this.pauseActiveForUserSpeech();
       return;
     }
 
     const wasSpeaking = this.userSpeaking;
     this.userSpeaking = false;
-    if (wasSpeaking || this.pendingDeferredPlayback) {
+    if (wasSpeaking || this.pendingDeferredPlayback || this.pausedForUserSpeech) {
       this.scheduleDeferredDrain();
+    }
+  }
+
+  private pauseActiveForUserSpeech(): void {
+    const shouldPause =
+      this.isOutputActive ||
+      (this.currentPhase === 'body' && !this.el.paused) ||
+      this.currentPhase === 'intro';
+    if (!shouldPause) return;
+
+    this.cancelPendingWake();
+    this.isStartingPlayback = false;
+    this.pausedForUserSpeech = true;
+    this.pendingDeferredPlayback = true;
+
+    if (this.currentPhase === 'intro' && this.currentMessageId) {
+      if (this.isPlaying || !this.el.paused) {
+        this.el.pause();
+      }
+      this.isPlaying = false;
+      this.currentPhase = 'awaiting_body';
+      this.currentResolvedUrl = null;
+      this.currentTime = 0;
+      this.duration = 0;
+      return;
+    }
+
+    if (this.currentPhase === 'body') {
+      if (this.isPlaying || !this.el.paused) {
+        this.el.pause();
+      }
+      this.isPlaying = false;
     }
   }
 
@@ -331,7 +358,7 @@ export class AudioQueue {
       this.pendingDeferredPlayback = true;
       const alreadyPending =
         this.currentMessageId === msg.id &&
-        (this.currentPhase === 'awaiting_body' || this.isPlaying);
+        (this.currentPhase === 'awaiting_body' || this.isPlaying || this.pausedForUserSpeech);
       if (!alreadyPending && !this.queueIds.includes(msg.id)) {
         this.queueIds = [...this.queueIds, msg.id];
       }
@@ -343,6 +370,7 @@ export class AudioQueue {
       !this.isPlaying &&
       !this.isWaking &&
       !this.isStartingPlayback &&
+      !this.pausedForUserSpeech &&
       this.currentPhase !== 'awaiting_body' &&
       this.queueIds.length === 0;
 
@@ -422,12 +450,14 @@ export class AudioQueue {
   }
 
   togglePlay(msg: VoiceMessage): void {
+    this.pausedForUserSpeech = false;
     if (this.currentMessageId === msg.id) {
       if (this.isPlaying || this.isWaking || this.isStartingPlayback) {
         this.pause();
         return;
       }
       if (!msg.audio_url) return;
+      this.currentPlayIsAuto = false;
       if (this.currentPhase === 'body') {
         if (this.duration > 0 && this.currentTime >= this.duration - 0.08) {
           this.el.currentTime = 0;
@@ -439,6 +469,7 @@ export class AudioQueue {
       return;
     }
     if (!msg.audio_url) return;
+    this.currentPlayIsAuto = false;
     this.startBodyPlaybackSync(msg, false);
   }
 
@@ -449,6 +480,8 @@ export class AudioQueue {
       this.hooks.getSelectedMessage();
     if (!target?.audio_url) return;
 
+    this.pausedForUserSpeech = false;
+    this.currentPlayIsAuto = false;
     if (this.currentMessageId === target.id && this.currentPhase === 'body') {
       this.el.currentTime = 0;
       this.currentTime = 0;
@@ -461,6 +494,7 @@ export class AudioQueue {
   pause(): void {
     this.cancelPendingWake();
     this.isStartingPlayback = false;
+    this.pausedForUserSpeech = false;
     if (this.currentPhase === 'awaiting_body' || this.currentPhase === 'intro') {
       this.currentPhase = 'idle';
     }
@@ -475,6 +509,8 @@ export class AudioQueue {
     this.clearHoldReleaseTimer();
     this.isStartingPlayback = false;
     this.pendingDeferredPlayback = false;
+    this.pausedForUserSpeech = false;
+    this.currentPlayIsAuto = false;
     this.queueIds = [];
     this.currentPhase = 'idle';
     this.currentResolvedUrl = null;
@@ -496,6 +532,7 @@ export class AudioQueue {
 
   unlockAndPlay(): void {
     this.autoplayBlocked = false;
+    this.pausedForUserSpeech = false;
     if (this.currentMessageId) {
       const current = this.hooks.getMessage(this.currentMessageId);
       if (this.currentPhase === 'awaiting_body') {
@@ -515,15 +552,18 @@ export class AudioQueue {
     }
     const selected = this.hooks.getSelectedMessage();
     if (selected?.audio_url) {
+      this.currentPlayIsAuto = false;
       this.startBodyPlaybackSync(selected, false);
     }
   }
 
   seek(msg: VoiceMessage, ratio: number): void {
     if (!msg.audio_url) return;
+    this.pausedForUserSpeech = false;
     const clamped = Math.max(0, Math.min(1, ratio));
 
     if (this.currentMessageId !== msg.id || this.currentPhase !== 'body') {
+      this.currentPlayIsAuto = false;
       this.startBodyPlaybackSync(msg, false);
       const applySeek = () => {
         if (Number.isFinite(this.el.duration) && this.el.duration > 0) {
@@ -550,6 +590,7 @@ export class AudioQueue {
   skip(): void {
     this.cancelPendingWake();
     this.isStartingPlayback = false;
+    this.pausedForUserSpeech = false;
     this.currentPhase = 'idle';
     this.currentResolvedUrl = null;
     if (!this.isPlaybackDeferred() && this.queueIds.length > 0) {
@@ -575,9 +616,33 @@ export class AudioQueue {
   cancelIfCurrent(id: string): void {
     if (
       this.currentMessageId === id &&
-      (this.currentPhase === 'awaiting_body' || this.currentPhase === 'intro')
+      (this.currentPhase === 'awaiting_body' ||
+        this.currentPhase === 'intro' ||
+        this.currentPhase === 'body' ||
+        this.pausedForUserSpeech)
     ) {
-      this.skip();
+      this.cancelPendingWake();
+      this.isStartingPlayback = false;
+      this.pausedForUserSpeech = false;
+      this.currentPlayIsAuto = false;
+      this.el.pause();
+      try {
+        this.el.currentTime = 0;
+      } catch {
+        // Ignore if media element has no active timeline
+      }
+      this.isPlaying = false;
+      this.currentTime = 0;
+      this.duration = 0;
+      this.currentMessageId = null;
+      this.currentPhase = 'idle';
+      this.currentResolvedUrl = null;
+      if (!this.isPlaybackDeferred()) {
+        this.advanceQueueSync();
+      } else {
+        this.pendingDeferredPlayback = true;
+        this.setMediaPlaybackState('none');
+      }
     }
   }
 
@@ -592,6 +657,7 @@ export class AudioQueue {
       (this.isPlaying ||
         this.isWaking ||
         this.isStartingPlayback ||
+        this.pausedForUserSpeech ||
         this.currentPhase === 'intro' ||
         this.currentPhase === 'awaiting_body')
     ) {
@@ -641,6 +707,8 @@ export class AudioQueue {
     this.recordingHold = false;
     this.userSpeaking = false;
     this.pendingDeferredPlayback = false;
+    this.pausedForUserSpeech = false;
+    this.currentPlayIsAuto = false;
     this.clearHoldReleaseTimer();
     this.cancelPendingWake();
     this.isStartingPlayback = false;
@@ -662,6 +730,8 @@ export class AudioQueue {
   }
 
   private startIncomingSync(msg: VoiceMessage, focusCard: boolean): void {
+    this.currentPlayIsAuto = true;
+    this.pausedForUserSpeech = false;
     if (this.queueIds.includes(msg.id)) {
       this.queueIds = this.queueIds.filter((id) => id !== msg.id);
     }
@@ -874,6 +944,26 @@ export class AudioQueue {
     }
 
     this.pendingDeferredPlayback = false;
+
+    if (this.pausedForUserSpeech && this.currentMessageId) {
+      this.pausedForUserSpeech = false;
+      const msg = this.hooks.getMessage(this.currentMessageId);
+      const eligible = Boolean(msg && (!this.currentPlayIsAuto || msg.status === 'waiting'));
+      if (!eligible) {
+        this.currentMessageId = null;
+        this.currentPhase = 'idle';
+        this.currentResolvedUrl = null;
+        this.currentTime = 0;
+        this.duration = 0;
+      } else if (this.currentPhase === 'body' && this.el.src) {
+        const nextTime = Math.max(0, (this.el.currentTime || 0) - 0.7);
+        this.el.currentTime = nextTime;
+        this.currentTime = nextTime;
+        this.playElement();
+        return;
+      }
+      // If currentPhase === 'awaiting_body', fall through to the awaiting_body resume path below
+    }
 
     if (this.currentMessageId && this.currentPhase === 'awaiting_body') {
       const msg = this.hooks.getMessage(this.currentMessageId);

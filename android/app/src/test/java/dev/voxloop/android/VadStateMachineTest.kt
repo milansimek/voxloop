@@ -582,4 +582,164 @@ class VadStateMachineTest {
         }
         assertEquals("Early probe must reset cleanly after discardCurrentUtterance", 1, thirdProbeCount)
     }
+
+    @Test
+    fun bargeInDisabledKeepsEchoGateAndPostTtsCooldown() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        vad.setBargeInConfig(active = false, strictSpeaker = false)
+        var now = 1_000L
+        val speech = toneFrame(0.25)
+
+        vad.setTtsPlaying(true, now)
+        repeat(VadStateMachine.BARGE_IN_ONSET_FRAMES + 4) {
+            val res = vad.processFrame(speech, now)
+            assertEquals(VadPhase.ECHO_GATED, res.phase)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // Immediately after TTS ends, 450ms echo cooldown still holds.
+        vad.setTtsPlaying(false, now)
+        val cooldownStart = now
+        while (now < cooldownStart + VadStateMachine.TTS_ECHO_COOLDOWN_MS) {
+            val res = vad.processFrame(speech, now)
+            assertEquals(VadPhase.ECHO_GATED, res.phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // After cooldown elapses, normal 5-frame onset triggers SPEAKING.
+        var entered = false
+        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES) {
+            val res = vad.processFrame(speech, now)
+            if (res.phase == VadPhase.SPEAKING) entered = true
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected normal onset after post-TTS echo cooldown", entered)
+    }
+
+    @Test
+    fun bargeInActiveDetectsSpeechDuringTtsAfterBargeInOnsetFramesAndSkipsPostTtsCooldown() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        vad.setBargeInConfig(active = true, strictSpeaker = false)
+        var now = 1_000L
+
+        // Prime quiet ambient floor and pre-roll.
+        repeat(40) {
+            assertEquals(VadPhase.LISTENING, vad.processFrame(silenceFrame(), now).phase)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        vad.setTtsPlaying(true, now)
+        val speech = toneFrame(0.25)
+
+        // Normal 5-frame burst is NOT enough during TTS barge-in (requires 9 frames).
+        repeat(VadStateMachine.BARGE_IN_ONSET_FRAMES - 1) {
+            val res = vad.processFrame(speech, now)
+            assertEquals("Expected LISTENING (not ECHO_GATED) during barge-in onset", VadPhase.LISTENING, res.phase)
+            assertFalse("Must not confirm SPEAKING before BARGE_IN_ONSET_FRAMES", vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+
+        // 9th frame confirms SPEAKING!
+        val confirmRes = vad.processFrame(speech, now)
+        assertEquals(VadPhase.SPEAKING, confirmRes.phase)
+        assertTrue(vad.isSpeaking())
+        now += VadStateMachine.FRAME_DURATION_MS
+
+        // Simulate TTS pausing immediately on barge-in -> VAD keeps capturing with no echo-gate cooldown.
+        vad.setTtsPlaying(false, now)
+        val continueRes = vad.processFrame(speech, now)
+        assertEquals(VadPhase.SPEAKING, continueRes.phase)
+        now += VadStateMachine.FRAME_DURATION_MS
+
+        // Complete utterance with trailing silence.
+        var emitted: ShortArray? = null
+        repeat(35) {
+            val res = vad.processFrame(silenceFrame(), now)
+            if (res.completedUtterancePcm != null) emitted = res.completedUtterancePcm
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertNotNull("Expected barge-in utterance to complete cleanly", emitted)
+
+        // Also verify post-TTS 450ms cooldown is skipped when bargeInActive=true.
+        vad.setTtsPlaying(true, now)
+        vad.processFrame(silenceFrame(), now)
+        now += VadStateMachine.FRAME_DURATION_MS
+        vad.setTtsPlaying(false, now)
+        assertFalse("Post-TTS echo cooldown must be skipped when bargeInActive=true", vad.isEchoGated(now))
+        var triggeredRightAfterTts = false
+        repeat(VadStateMachine.ONSET_CONFIRM_FRAMES) {
+            val res = vad.processFrame(speech, now)
+            assertTrue("Must not be ECHO_GATED right after TTS", res.phase != VadPhase.ECHO_GATED)
+            if (res.phase == VadPhase.SPEAKING) triggeredRightAfterTts = true
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected immediate normal speech detection right after TTS ends", triggeredRightAfterTts)
+    }
+
+    @Test
+    fun bargeInStrictSpeakerRaisesOnsetThresholdBy1Point5xFreezesNoiseFloorAndShortensPreRoll() {
+        val vad = VadStateMachine(silenceTimeoutMs = 600L, sensitivity = VadSensitivity.MEDIUM)
+        vad.setBargeInConfig(active = true, strictSpeaker = true)
+        var now = 1_000L
+
+        // Adapt down to quiet room floor so base onsetThreshold == MEDIUM.minRms (0.007).
+        repeat(50) {
+            vad.processFrame(silenceFrame(), now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val floorBeforeTts = vad.currentNoiseFloorRms
+        assertEquals(VadSensitivity.MEDIUM.minRms, vad.currentOnsetThreshold, 0.0001f)
+
+        // Start TTS under strictSpeaker=true -> onset threshold becomes 0.007 * 1.5 = 0.0105.
+        vad.setTtsPlaying(true, now)
+
+        // Speaker bleed at ~0.0092 RMS (> 0.007 normal threshold, but < 0.0105 strict threshold)
+        // must NOT trigger barge-in AND must NOT inflate the ambient noise floor.
+        val speakerBleed = toneFrame(0.013) // RMS ~ 0.00919
+        repeat(30) {
+            val res = vad.processFrame(speakerBleed, now)
+            assertEquals("Speaker bleed below 1.5x threshold must stay LISTENING", VadPhase.LISTENING, res.phase)
+            assertFalse(vad.isSpeaking())
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertEquals(
+            "Ambient noise floor must stay frozen during TTS playback",
+            floorBeforeTts,
+            vad.currentNoiseFloorRms,
+            0.00001f,
+        )
+        assertEquals(
+            VadSensitivity.MEDIUM.minRms * VadStateMachine.BARGE_IN_STRICT_SPEAKER_MULTIPLIER,
+            vad.currentOnsetThreshold,
+            0.0002f,
+        )
+
+        // Clear close-mic user speech (~0.05 RMS >> 0.0105) triggers after BARGE_IN_ONSET_FRAMES (9 frames).
+        val userSpeech = toneFrame(0.07)
+        var confirmed = false
+        repeat(VadStateMachine.BARGE_IN_ONSET_FRAMES) {
+            val res = vad.processFrame(userSpeech, now)
+            if (res.phase == VadPhase.SPEAKING) confirmed = true
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        assertTrue("Expected user speech above 1.5x threshold to confirm barge-in", confirmed)
+
+        // Immediately flush (after adding enough frames to pass MIN_UTTERANCE_MS) to verify shorter ~140ms pre-roll.
+        repeat(10) {
+            vad.processFrame(userSpeech, now)
+            now += VadStateMachine.FRAME_DURATION_MS
+        }
+        val flushed = vad.flushPendingUtterance()
+        assertNotNull(flushed)
+        // Strict speaker pre-roll is 7 frames (140ms) + 9 onset frames + 10 extra speech frames = 26 frames.
+        // Normal 400ms pre-roll would have been 20 + 9 + 10 = 39 frames.
+        val expectedFrames = VadStateMachine.BARGE_IN_STRICT_PRE_ROLL_FRAMES +
+            VadStateMachine.BARGE_IN_ONSET_FRAMES + 10
+        assertEquals(
+            "Expected strictSpeaker barge-in to use shorter 140ms pre-roll",
+            expectedFrames * VadStateMachine.FRAME_SAMPLES,
+            flushed!!.size,
+        )
+    }
 }

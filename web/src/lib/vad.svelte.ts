@@ -8,6 +8,9 @@ const NATIVE_ANDROID_MIC_SETTLE_MS = 80;
 const PROCESSOR_BUFFER_SIZE = 1024;
 const PRE_ROLL_MS = 420;
 const ONSET_MIN_MS = 256;
+const BARGE_IN_ONSET_MIN_MS = 320;
+const BARGE_IN_THRESHOLD_MULT = 1.5;
+const BARGE_IN_MAX_START_THRESHOLD = 0.18;
 const ONSET_SUBFRAME_COUNT = 4;
 const ONSET_SUBFRAME_MIN_ACTIVE = 3;
 const ONSET_SUBFRAME_RATIO = 0.55;
@@ -430,6 +433,7 @@ export interface ContinuousVadHooks {
   getSilenceMs: () => HandsFreeSilenceMs;
   getSensitivity: () => HandsFreeSensitivity;
   isAgentSpeaking: () => boolean;
+  isBargeInEnabled?: () => boolean;
   onSpeechStart?: () => void;
   onEarlySpeechSample?: (wavBlob: Blob) => void;
   onSpeechCancel?: () => void;
@@ -525,7 +529,8 @@ export class ContinuousVadEngine {
     }
     this.resetSpeechBuffers();
     this.cancelCooldownUntil = performance.now() + CANCEL_COOLDOWN_MS;
-    this.phase = this.hooks.isAgentSpeaking() ? 'gated' : 'listening';
+    this.phase =
+      this.hooks.isAgentSpeaking() && !this.isBargeInEnabled() ? 'gated' : 'listening';
     this.hooks.onSpeechCancel?.();
     return true;
   }
@@ -633,7 +638,7 @@ export class ContinuousVadEngine {
       this.startGatePoller();
       void this.acquireWakeLock();
 
-      if (this.hooks.isAgentSpeaking()) {
+      if (this.hooks.isAgentSpeaking() && !this.isBargeInEnabled()) {
         this.echoGateUntil = performance.now() + ECHO_COOLDOWN_MS;
         this.phase = 'gated';
       } else {
@@ -653,17 +658,23 @@ export class ContinuousVadEngine {
     }
   }
 
+  private isBargeInEnabled(): boolean {
+    return Boolean(this.hooks.isBargeInEnabled?.());
+  }
+
   private processAudioFrame(input: Float32Array): void {
     const now = performance.now();
     const frameMs = (input.length / this.sampleRate) * 1000;
+    const agentSpeaking = this.hooks.isAgentSpeaking();
+    const bargeIn = this.isBargeInEnabled();
 
-    // Self-playback echo gate + 450 ms cooldown after agent playback ends
-    if (this.hooks.isAgentSpeaking()) {
+    // Self-playback echo gate + 450 ms cooldown only when barge-in is disabled
+    if (agentSpeaking && !bargeIn) {
       this.enterEchoGate(now, frameMs, true);
       return;
     }
 
-    if (now < this.echoGateUntil) {
+    if (!bargeIn && now < this.echoGateUntil) {
       this.enterEchoGate(now, frameMs, false);
       return;
     }
@@ -687,15 +698,20 @@ export class ContinuousVadEngine {
     this.micLevel = meter > this.micLevel ? meter : this.micLevel * 0.72 + meter * 0.28;
 
     const sensitivity = SENSITIVITY_CONFIG[this.hooks.getSensitivity()] ?? SENSITIVITY_CONFIG.medium;
-    const startThreshold = Math.max(sensitivity.absFloor, this.noiseFloor * sensitivity.floorMult);
-    const keepThreshold = startThreshold * sensitivity.continueRatio;
+    const baseStartThreshold = Math.max(sensitivity.absFloor, this.noiseFloor * sensitivity.floorMult);
+    const bargeInGuard = agentSpeaking && bargeIn;
+    const startThreshold = bargeInGuard
+      ? Math.min(BARGE_IN_MAX_START_THRESHOLD, baseStartThreshold * BARGE_IN_THRESHOLD_MULT)
+      : baseStartThreshold;
+    const onsetMinMs = bargeInGuard ? BARGE_IN_ONSET_MIN_MS : ONSET_MIN_MS;
+    const keepThreshold = baseStartThreshold * sensitivity.continueRatio;
 
     if (this.phase === 'listening') {
       if (isSpeechLikeOnsetFrame(frame, rms, startThreshold, this.sampleRate)) {
         this.onsetFrames.push(frame);
         this.onsetMs += frameMs;
 
-        if (this.onsetMs >= ONSET_MIN_MS) {
+        if (this.onsetMs >= onsetMinMs) {
           this.phase = 'speaking';
           this.speechFrames = [...this.preRollFrames, ...this.onsetFrames];
           this.speechDurationMs = this.onsetMs;
@@ -717,8 +733,8 @@ export class ContinuousVadEngine {
           this.onsetMs = 0;
         }
         this.pushPreRollFrame(frame);
-        // Adapt ambient noise floor slowly only on quiet background frames (never inflate on keystroke spikes)
-        if (rms < startThreshold) {
+        // Adapt ambient noise floor slowly only on quiet background frames while agent is quiet
+        if (!agentSpeaking && rms < baseStartThreshold) {
           const clampedRms = Math.min(rms, 0.04);
           this.noiseFloor = Math.max(0.003, Math.min(0.035, this.noiseFloor * 0.97 + clampedRms * 0.03));
         }
@@ -847,10 +863,11 @@ export class ContinuousVadEngine {
     this.gatePollTimer = window.setInterval(() => {
       if (this.disposed || !this.active || this.externalPaused) return;
       const now = performance.now();
-      if (this.hooks.isAgentSpeaking()) {
+      const bargeIn = this.isBargeInEnabled();
+      if (this.hooks.isAgentSpeaking() && !bargeIn) {
         const approxFrameMs = (PROCESSOR_BUFFER_SIZE / this.sampleRate) * 1000;
         this.enterEchoGate(now, approxFrameMs, true);
-      } else if (this.phase === 'gated' && now >= this.echoGateUntil) {
+      } else if (this.phase === 'gated' && (bargeIn || now >= this.echoGateUntil)) {
         this.phase = 'listening';
       }
     }, GATE_POLL_INTERVAL_MS);

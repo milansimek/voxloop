@@ -35,7 +35,7 @@ class VadStateMachine(
 ) {
     private val stateLock = Any()
     private val preRollFrames = ArrayDeque<ShortArray>(PRE_ROLL_FRAME_COUNT + 2)
-    private val onsetFrames = ArrayList<ShortArray>(ONSET_CONFIRM_FRAMES + MAX_ONSET_DIP_FRAMES + 2)
+    private val onsetFrames = ArrayList<ShortArray>(BARGE_IN_ONSET_FRAMES + MAX_ONSET_DIP_FRAMES + 2)
     private val utteranceFrames = ArrayList<ShortArray>(256)
 
     @Volatile private var noiseFloorRms = INITIAL_NOISE_FLOOR
@@ -53,6 +53,8 @@ class VadStateMachine(
     @Volatile private var ttsPlaying = false
     @Volatile private var ttsEndedAtMs = 0L
     @Volatile private var cancelCooldownUntilMs = 0L
+    @Volatile private var bargeInActive = false
+    @Volatile private var bargeInStrictSpeaker = false
 
     val currentNoiseFloorRms: Float
         get() = noiseFloorRms
@@ -73,9 +75,16 @@ class VadStateMachine(
             } else if (ttsPlaying) {
                 // Record cooldown timestamp before clearing ttsPlaying so concurrent readers
                 // never observe an un-gated gap immediately after playback ends.
-                ttsEndedAtMs = nowMs
+                ttsEndedAtMs = if (bargeInActive) 0L else nowMs
                 ttsPlaying = false
             }
+        }
+    }
+
+    fun setBargeInConfig(active: Boolean, strictSpeaker: Boolean) {
+        synchronized(stateLock) {
+            bargeInActive = active
+            bargeInStrictSpeaker = active && strictSpeaker
         }
     }
 
@@ -84,6 +93,7 @@ class VadStateMachine(
     }
 
     private fun isEchoGatedLocked(nowMs: Long): Boolean {
+        if (bargeInActive) return false
         if (ttsPlaying) return true
         return ttsEndedAtMs > 0L && (nowMs - ttsEndedAtMs) < TTS_ECHO_COOLDOWN_MS
     }
@@ -192,10 +202,22 @@ class VadStateMachine(
 
         val rms = computeRms(frame)
         val sens = sensitivity
-        val onsetThreshold = max(sens.minRms, noiseFloorRms * sens.noiseMultiplier)
+        val inBargeInWindow = ttsPlaying && bargeInActive
+        val strictBargeIn = inBargeInWindow && bargeInStrictSpeaker
+        val baseOnsetThreshold = max(sens.minRms, noiseFloorRms * sens.noiseMultiplier)
+        val onsetThreshold = if (strictBargeIn) {
+            baseOnsetThreshold * BARGE_IN_STRICT_SPEAKER_MULTIPLIER
+        } else {
+            baseOnsetThreshold
+        }
+        val requiredOnsetFrames = if (inBargeInWindow) {
+            BARGE_IN_ONSET_FRAMES
+        } else {
+            ONSET_CONFIRM_FRAMES
+        }
         lastFrameRms = rms
         lastOnsetThreshold = onsetThreshold
-        val sustainThreshold = onsetThreshold * SUSTAIN_HYSTERESIS_RATIO
+        val sustainThreshold = baseOnsetThreshold * SUSTAIN_HYSTERESIS_RATIO
         val normalizedLevel = normalizeMicLevel(rms, onsetThreshold)
         val frameCopy = frame.copyOf()
 
@@ -205,15 +227,21 @@ class VadStateMachine(
                 onsetActiveFrames += 1
                 onsetFrames.add(frameCopy)
 
-                if (onsetActiveFrames >= ONSET_CONFIRM_FRAMES) {
+                if (onsetActiveFrames >= requiredOnsetFrames) {
                     // Speech confirmed: stitch pre-roll + onset frames into active utterance.
                     speaking = true
                     earlyProbeEmitted = false
                     trailingSilenceMs = 0L
                     speechDurationMs = onsetActiveFrames * FRAME_DURATION_MS
                     utteranceFrames.clear()
-                    for (pre in preRollFrames) {
-                        utteranceFrames.add(pre)
+                    val preRollKeepCount = if (strictBargeIn) {
+                        min(preRollFrames.size, BARGE_IN_STRICT_PRE_ROLL_FRAMES)
+                    } else {
+                        preRollFrames.size
+                    }
+                    val preRollStartIdx = preRollFrames.size - preRollKeepCount
+                    for (idx in preRollStartIdx until preRollFrames.size) {
+                        utteranceFrames.add(preRollFrames[idx])
                     }
                     preRollFrames.clear()
                     utteranceFrames.addAll(onsetFrames)
@@ -239,7 +267,11 @@ class VadStateMachine(
                     onsetDipFrames = 0
                 }
                 pushPreRollLocked(frameCopy)
-                updateNoiseFloorLocked(rms)
+                // Freeze ambient noise floor during TTS playback so loudspeaker/headset bleed
+                // cannot inflate the threshold and deafen barge-in or subsequent speech.
+                if (!inBargeInWindow) {
+                    updateNoiseFloorLocked(rms)
+                }
             }
             lastPhase = VadPhase.LISTENING
             return@synchronized VadFrameResult(phase = VadPhase.LISTENING, micLevel = normalizedLevel)
@@ -347,6 +379,10 @@ class VadStateMachine(
         const val PRE_ROLL_FRAME_COUNT = (PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 20 frames
         const val SPEECH_ONSET_MS = 100L
         const val ONSET_CONFIRM_FRAMES = (SPEECH_ONSET_MS / FRAME_DURATION_MS).toInt() // 5 frames
+        const val BARGE_IN_ONSET_FRAMES = 9 // ~180 ms confirmation during TTS playback
+        const val BARGE_IN_STRICT_SPEAKER_MULTIPLIER = 1.5f
+        const val BARGE_IN_STRICT_PRE_ROLL_MS = 140L
+        const val BARGE_IN_STRICT_PRE_ROLL_FRAMES = (BARGE_IN_STRICT_PRE_ROLL_MS / FRAME_DURATION_MS).toInt() // 7 frames
         const val MIN_UTTERANCE_MS = 320L
         const val EARLY_PROBE_SPEECH_MS = 1_600L
         const val MAX_UTTERANCE_MS = 180_000L

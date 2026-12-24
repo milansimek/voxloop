@@ -9,7 +9,7 @@ use crate::dictionary::{
 use crate::dispatch::{
     DispatchLlmConfig, apply_unaddressed_fallback, match_dispatch_at, match_dispatch_via_llm,
 };
-use crate::speaker::{MIN_EMBED_SAMPLES, score_against_profile};
+use crate::speaker::{MIN_EMBED_SAMPLES, effective_speaker_threshold, score_against_profile};
 use crate::state::AppState;
 use crate::store::{StoreError, StoredAttachment, StoredPushSubscription};
 use crate::stt::filler::strip_filler_words;
@@ -2256,13 +2256,13 @@ async fn enroll_speaker_sample(
         ));
     }
 
-    let embedding = state
+    let emb_result = state
         .speaker
         .embed_pcm16k(Arc::new(pcm))
         .await
         .map_err(map_speaker_error)?;
 
-    let profile = state.store.add_speaker_sample(embedding)?;
+    let profile = state.store.add_speaker_sample(emb_result.embedding)?;
     Ok(Json(SpeakerEnrollResponse {
         status: profile.to_status(state.speaker.is_model_present()),
         sample_duration_ms,
@@ -2299,17 +2299,18 @@ async fn verify_speaker_sample(
         ));
     }
 
-    let embedding = state
+    let emb_result = state
         .speaker
         .embed_pcm16k(Arc::new(pcm))
         .await
         .map_err(map_speaker_error)?;
-    let score = score_against_profile(&embedding, centroid, &profile.samples);
+    let score = score_against_profile(&emb_result.embedding, centroid, &profile.samples);
+    let effective_threshold = effective_speaker_threshold(profile.threshold, emb_result.speech_ms);
 
     Ok(Json(SpeakerVerifyResponse {
-        verified: score >= profile.threshold,
+        verified: score >= effective_threshold,
         score,
-        threshold: profile.threshold,
+        threshold: effective_threshold,
         enrolled: true,
         duration_ms,
     }))
@@ -2682,16 +2683,18 @@ async fn transcribe_audio(
                 .stt
                 .transcribe_pcm16k(Arc::clone(&pcm), duration_ms, stt_prompt.as_deref()),
         );
-        let emb = emb_res.map_err(map_speaker_error)?;
+        let emb_result = emb_res.map_err(map_speaker_error)?;
+        let speech_ms = emb_result.speech_ms;
         let centroid = profile
             .centroid
             .as_deref()
             .expect("speaker centroid checked is_some");
-        let score = score_against_profile(&emb, centroid, &profile.samples);
-        if score < profile.threshold {
+        let score = score_against_profile(&emb_result.embedding, centroid, &profile.samples);
+        let effective_threshold = effective_speaker_threshold(profile.threshold, speech_ms);
+        if score < effective_threshold {
             let allow_short_clip_grace = if duration_ms <= SHORT_CLIP_SPEAKER_GRACE_MAX_DURATION_MS
                 && score
-                    >= (profile.threshold - SHORT_CLIP_SPEAKER_GRACE_MARGIN)
+                    >= (effective_threshold - SHORT_CLIP_SPEAKER_GRACE_MARGIN)
                         .max(SHORT_CLIP_SPEAKER_GRACE_FLOOR)
             {
                 if let Ok(ref stt_out) = stt_res {
@@ -2708,7 +2711,7 @@ async fn transcribe_audio(
                         should_allow_short_clip_chat_switch_grace(
                             duration_ms,
                             score,
-                            profile.threshold,
+                            effective_threshold,
                             &preview,
                             &sessions,
                             Utc::now(),
@@ -2724,16 +2727,20 @@ async fn transcribe_audio(
             if allow_short_clip_grace {
                 tracing::info!(
                     duration_ms,
+                    speech_ms,
                     score,
-                    threshold = profile.threshold,
+                    effective_threshold,
+                    base_threshold = profile.threshold,
                     "allowing short-clip chat-switch under speaker grace margin"
                 );
             } else {
                 tracing::info!(
                     duration_ms,
+                    speech_ms,
                     rms,
                     score,
-                    threshold = profile.threshold,
+                    effective_threshold,
+                    base_threshold = profile.threshold,
                     "transcribe rejected by speaker verification"
                 );
                 return Ok(Json(TranscribeResponse {
@@ -2747,6 +2754,15 @@ async fn transcribe_audio(
                     speaker_rejected: Some(true),
                 }));
             }
+        } else if score < profile.threshold {
+            tracing::info!(
+                duration_ms,
+                speech_ms,
+                score,
+                effective_threshold,
+                base_threshold = profile.threshold,
+                "transcribe accepted under short-speech speaker threshold"
+            );
         }
         let mut stt_out = stt_res.map_err(map_stt_error)?;
         stt_out.speaker_verified = Some(true);

@@ -19,9 +19,13 @@ pub const HIGH_FREQ: f64 = 8_000.0;
 pub const PREEMPH_COEFF: f32 = 0.97;
 pub const MIN_EMBED_SAMPLES: usize = 4_800; // 300 ms at 16 kHz
 pub const SPEECH_WINDOW_SAMPLES: usize = 320; // 20 ms at 16 kHz
-pub const SPEECH_HANGOVER_WINDOWS: usize = 6; // 120 ms hangover pad on each side
+pub const SPEECH_HANGOVER_WINDOWS: usize = 3; // 60 ms hangover pad on each side
 pub const MIN_EXTRACTED_SPEECH_SAMPLES: usize = 6_400; // 400 ms at 16 kHz
 pub const EMBEDDING_DIM: usize = 512;
+pub const SHORT_SPEECH_FULL_MS: u64 = 2_000;
+pub const SHORT_SPEECH_MIN_MS: u64 = 600;
+pub const SHORT_SPEECH_MAX_RELAX: f32 = 0.14;
+pub const SHORT_SPEECH_FLOOR: f32 = 0.36;
 
 static POVEY_WINDOW: OnceLock<[f32; FRAME_LEN]> = OnceLock::new();
 static MEL_FILTERBANK: OnceLock<Vec<Vec<(usize, f32)>>> = OnceLock::new();
@@ -130,7 +134,7 @@ pub fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
 }
 
 /// Strips leading/trailing and long interior silence from 16 kHz mono PCM using
-/// adaptive per-window RMS energy thresholding with a 120 ms hangover pad on
+/// adaptive per-window RMS energy thresholding with a 60 ms hangover pad on
 /// each side. Falls back to the original PCM if the clip is near-silent or if
 /// fewer than 400 ms of active speech frames are retained.
 pub fn extract_speech_frames(pcm: &[f32]) -> Vec<f32> {
@@ -307,6 +311,29 @@ pub fn score_against_profile(probe: &[f32], centroid: &[f32], samples: &[Vec<f32
     centroid_score.max(best_sample_score)
 }
 
+/// Computes the duration-adaptive cosine-similarity threshold for CAM++ speaker verification.
+///
+/// Active speech clips at or above `SHORT_SPEECH_FULL_MS` (2.0 s) receive zero relaxation.
+/// Shorter clips linearly relax by up to `SHORT_SPEECH_MAX_RELAX` (0.14) down to
+/// `SHORT_SPEECH_MIN_MS` (0.6 s), clamped at `SHORT_SPEECH_FLOOR` (0.36) without ever
+/// raising above a user-configured lower `base_threshold`.
+pub fn effective_speaker_threshold(base_threshold: f32, speech_ms: u64) -> f32 {
+    if speech_ms >= SHORT_SPEECH_FULL_MS {
+        return base_threshold;
+    }
+    let clamped_ms = speech_ms.max(SHORT_SPEECH_MIN_MS);
+    let span = (SHORT_SPEECH_FULL_MS - SHORT_SPEECH_MIN_MS) as f32;
+    let fraction = ((SHORT_SPEECH_FULL_MS - clamped_ms) as f32) / span;
+    let relax = SHORT_SPEECH_MAX_RELAX * fraction;
+    (base_threshold - relax).max(SHORT_SPEECH_FLOOR.min(base_threshold))
+}
+
+#[derive(Debug, Clone)]
+pub struct SpeakerEmbedding {
+    pub embedding: Vec<f32>,
+    pub speech_ms: u64,
+}
+
 pub fn average_embeddings(samples: &[Vec<f32>]) -> Vec<f32> {
     let Some(first) = samples.first() else {
         return Vec::new();
@@ -358,7 +385,7 @@ impl SpeakerVerifier {
         std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
     }
 
-    pub async fn embed_pcm16k(&self, pcm: Arc<Vec<f32>>) -> Result<Vec<f32>, String> {
+    pub async fn embed_pcm16k(&self, pcm: Arc<Vec<f32>>) -> Result<SpeakerEmbedding, String> {
         if pcm.len() < MIN_EMBED_SAMPLES {
             return Err(format!(
                 "audio too short for speaker verification: {} samples (minimum {} / 300 ms)",
@@ -376,8 +403,9 @@ impl SpeakerVerifier {
 
         let session_mutex = Arc::clone(&self.session);
 
-        tokio::task::spawn_blocking(move || -> Result<Vec<f32>, String> {
+        tokio::task::spawn_blocking(move || -> Result<SpeakerEmbedding, String> {
             let speech_pcm = extract_speech_frames(&pcm);
+            let speech_ms = ((speech_pcm.len() as u64) * 1_000) / 16_000;
             let (fbank, num_frames) = compute_kaldi_fbank(&speech_pcm)?;
 
             let mut guard = session_mutex.blocking_lock();
@@ -409,7 +437,10 @@ impl SpeakerVerifier {
                 return Err("speaker model returned non-finite embedding values".to_string());
             }
 
-            Ok(l2_normalize(emb_data))
+            Ok(SpeakerEmbedding {
+                embedding: l2_normalize(emb_data),
+                speech_ms,
+            })
         })
         .await
         .map_err(|e| format!("speaker verification worker panicked: {e}"))?
@@ -556,7 +587,7 @@ mod tests {
         }
 
         let trimmed = extract_speech_frames(&padded);
-        // Active speech (16,000) + 120 ms hangover on both sides (3,840) = ~19,840 samples
+        // Active speech (16,000) + 60 ms hangover on both sides (1,920) = ~17,920 samples
         assert!(
             trimmed.len() >= speech_samples,
             "expected active speech preserved (>= {speech_samples}), got {}",
@@ -612,5 +643,37 @@ mod tests {
         // Empty sample list falls back cleanly to centroid score
         let empty = score_against_profile(&centroid, &centroid, &[]);
         assert!((empty - 1.0).abs() < 1e-6, "expected 1.0, got {empty}");
+    }
+
+    #[test]
+    fn effective_speaker_threshold_adapts_short_speech_and_clamps_floor() {
+        let assert_close = |actual: f32, expected: f32, label: &str| {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "{label}: expected {expected:.4}, got {actual:.4}"
+            );
+        };
+
+        // Full-length active speech (>= 2000 ms) gets zero relaxation
+        assert_close(effective_speaker_threshold(0.52, 2_000), 0.52, "2000ms @ 0.52");
+        assert_close(effective_speaker_threshold(0.52, 3_500), 0.52, "3500ms @ 0.52");
+
+        // Mid-short clips linearly ramp between 2000 ms and 600 ms
+        assert_close(effective_speaker_threshold(0.52, 1_300), 0.45, "1300ms @ 0.52");
+        assert_close(effective_speaker_threshold(0.52, 1_000), 0.42, "1000ms @ 0.52");
+
+        // Very short clips (<= 600 ms) cap at max relaxation (0.14)
+        assert_close(effective_speaker_threshold(0.52, 600), 0.38, "600ms @ 0.52");
+        assert_close(effective_speaker_threshold(0.52, 400), 0.38, "400ms @ 0.52");
+        assert_close(effective_speaker_threshold(0.52, 0), 0.38, "0ms @ 0.52");
+
+        // Floor clamps at 0.36 when base_threshold - relax would dip below 0.36
+        assert_close(effective_speaker_threshold(0.45, 600), 0.36, "600ms @ 0.45 floor");
+        assert_close(effective_speaker_threshold(0.40, 800), 0.36, "800ms @ 0.40 floor");
+
+        // User-configured threshold already below floor is never raised
+        assert_close(effective_speaker_threshold(0.30, 2_000), 0.30, "2000ms @ 0.30");
+        assert_close(effective_speaker_threshold(0.30, 1_000), 0.30, "1000ms @ 0.30");
+        assert_close(effective_speaker_threshold(0.30, 600), 0.30, "600ms @ 0.30");
     }
 }

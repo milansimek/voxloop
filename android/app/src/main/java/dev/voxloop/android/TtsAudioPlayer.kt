@@ -12,18 +12,109 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
+import kotlin.math.max
+
+/**
+ * Tracks active playback time for a single TTS clip so pausing for user barge-in
+ * suspends the timeout clock instead of killing a paused [MediaPlayer].
+ */
+internal class PauseableClipTimeout(
+    private val scope: CoroutineScope,
+    totalBudgetMs: Long,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val sleeper: suspend (Long) -> Unit = { delay(it) },
+    private val onTimeout: () -> Unit,
+) {
+    private val lock = Any()
+    private var remainingMs: Long = totalBudgetMs.coerceAtLeast(1L)
+    private var running: Boolean = false
+    private var stopped: Boolean = false
+    private var startedAtMs: Long = 0L
+    private var generation: Long = 0L
+    private var job: Job? = null
+
+    fun startOrResume() {
+        var fireImmediately = false
+        synchronized(lock) {
+            if (stopped || running) return
+            if (remainingMs <= 0L) {
+                stopped = true
+                fireImmediately = true
+            } else {
+                running = true
+                startedAtMs = clockMs()
+                generation += 1L
+                val myGen = generation
+                val waitMs = remainingMs
+                job?.cancel()
+                job = scope.launch {
+                    sleeper(waitMs)
+                    val shouldFire = synchronized(lock) {
+                        if (stopped || !running || generation != myGen) {
+                            false
+                        } else {
+                            stopped = true
+                            running = false
+                            remainingMs = 0L
+                            true
+                        }
+                    }
+                    if (shouldFire) {
+                        onTimeout()
+                    }
+                }
+            }
+        }
+        if (fireImmediately) {
+            onTimeout()
+        }
+    }
+
+    fun pause() {
+        synchronized(lock) {
+            if (stopped || !running) return
+            val elapsed = (clockMs() - startedAtMs).coerceAtLeast(0L)
+            remainingMs = (remainingMs - elapsed).coerceAtLeast(0L)
+            running = false
+            generation += 1L
+            job?.cancel()
+            job = null
+        }
+    }
+
+    fun cancel() {
+        synchronized(lock) {
+            stopped = true
+            running = false
+            generation += 1L
+            job?.cancel()
+            job = null
+        }
+    }
+
+    fun remainingBudgetMs(): Long = synchronized(lock) {
+        if (!running) {
+            remainingMs
+        } else {
+            val elapsed = (clockMs() - startedAtMs).coerceAtLeast(0L)
+            (remainingMs - elapsed).coerceAtLeast(0L)
+        }
+    }
+}
 
 /**
  * Serialized background TTS audio queue backed by [MediaPlayer] with speech
@@ -53,6 +144,11 @@ class TtsAudioPlayer(
     private val activeClipStopper = AtomicReference<(() -> Unit)?>(null)
     private val activePlayerLock = Any()
     private var activePlayer: MediaPlayer? = null
+    private var activeClipMessageId: String? = null
+    private var activeClipPreparing: Boolean = false
+    private var pausedByUser: Boolean = false
+    private var playingEmitted: Boolean = false
+    private var activeClipTimeout: PauseableClipTimeout? = null
     @Volatile private var playbackRate: Float = VoxLoopPrefs.sanitizePlaybackRate(initialPlaybackRate)
     private val prefetchedByMessage = ConcurrentHashMap<String, PrefetchEntry>()
 
@@ -75,6 +171,8 @@ class TtsAudioPlayer(
         mediaResumeDelayMs = TtsPlaybackQueue.DEFAULT_MEDIA_RESUME_DELAY_MS,
         bodyReadyTimeoutMs = BODY_READY_TIMEOUT_MS,
         canPlayItem = { UrlValidator.isSafeHttpUrl(getServerUrl()) },
+        onPauseActiveClip = { pauseActiveMediaPlayer() },
+        onResumeActiveClip = { resumeActiveMediaPlayer() },
         onStopActiveClip = { stopActiveMediaPlayer() },
         onBodyUrlAvailable = { messageId, bodyAudioUrl ->
             prefetchBodyAudio(messageId, bodyAudioUrl)
@@ -130,7 +228,9 @@ class TtsAudioPlayer(
         }
         synchronized(activePlayerLock) {
             val player = activePlayer ?: return
-            applyPlaybackRateIfPlayingLocked(player, sanitized)
+            if (!pausedByUser) {
+                applyPlaybackRateIfPlayingLocked(player, sanitized)
+            }
         }
     }
 
@@ -312,18 +412,29 @@ class TtsAudioPlayer(
                 "Playing TTS clip url=$audioUrl bytes=${playFile.length()} rate=${playbackRate}x",
             )
             requestAudioFocus()
+            synchronized(activePlayerLock) {
+                activeClipMessageId = messageId
+                activeClipPreparing = true
+                pausedByUser = false
+                playingEmitted = true
+            }
             onPlayingChanged(true, messageId)
             try {
-                val completed = withTimeoutOrNull(clipTimeoutMs) {
-                    playFileBlocking(playFile)
-                    true
-                }
-                if (completed == null) {
-                    Log.w(TAG, "TTS clip playback timed out after ${clipTimeoutMs}ms: $audioUrl")
-                    activeClipStopper.getAndSet(null)?.invoke()
-                }
+                playFileBlocking(playFile, audioUrl, clipTimeoutMs, isCancelled)
             } finally {
-                onPlayingChanged(false, messageId)
+                val shouldEmitStopped = synchronized(activePlayerLock) {
+                    activeClipMessageId = null
+                    activeClipPreparing = false
+                    pausedByUser = false
+                    activeClipTimeout?.cancel()
+                    activeClipTimeout = null
+                    val wasEmitted = playingEmitted
+                    playingEmitted = false
+                    wasEmitted
+                }
+                if (shouldEmitStopped) {
+                    onPlayingChanged(false, messageId)
+                }
             }
         } catch (err: CancellationException) {
             throw err
@@ -334,21 +445,42 @@ class TtsAudioPlayer(
         }
     }
 
-    private suspend fun playFileBlocking(file: File) = suspendCancellableCoroutine<Unit> { cont ->
+    private suspend fun playFileBlocking(
+        file: File,
+        audioUrl: String,
+        clipTimeoutMs: Long,
+        isCancelled: () -> Boolean,
+    ) = suspendCancellableCoroutine<Unit> { cont ->
         val player = MediaPlayer()
         val finished = AtomicBoolean(false)
         lateinit var stopper: () -> Unit
 
+        val timeout = PauseableClipTimeout(
+            scope = scope,
+            totalBudgetMs = clipTimeoutMs,
+            onTimeout = {
+                Log.w(TAG, "TTS clip playback timed out after ${clipTimeoutMs}ms: $audioUrl")
+                stopper.invoke()
+            },
+        )
+
         fun finish(stopFirst: Boolean) {
             if (!finished.compareAndSet(false, true)) return
             activeClipStopper.compareAndSet(stopper, null)
+            timeout.cancel()
             synchronized(activePlayerLock) {
+                if (activeClipTimeout === timeout) {
+                    activeClipTimeout = null
+                }
+                activeClipPreparing = false
+                val wasPaused = pausedByUser
+                pausedByUser = false
                 if (activePlayer === player) {
                     activePlayer = null
                 }
                 if (stopFirst) {
                     runCatching {
-                        if (player.isPlaying) player.stop()
+                        if (player.isPlaying || wasPaused) player.stop()
                     }
                 }
                 runCatching { player.release() }
@@ -360,6 +492,18 @@ class TtsAudioPlayer(
 
         stopper = { finish(stopFirst = true) }
         activeClipStopper.set(stopper)
+
+        val shouldStartTimer = synchronized(activePlayerLock) {
+            activeClipTimeout = timeout
+            !pausedByUser
+        }
+        if (isCancelled()) {
+            finish(stopFirst = false)
+            return@suspendCancellableCoroutine
+        }
+        if (shouldStartTimer) {
+            timeout.startOrResume()
+        }
 
         try {
             player.setAudioAttributes(speechAttributes)
@@ -375,9 +519,14 @@ class TtsAudioPlayer(
                     finish(stopFirst = false)
                     return@setOnPreparedListener
                 }
-                val started = synchronized(activePlayerLock) {
+                val preparedOk = synchronized(activePlayerLock) {
+                    activeClipPreparing = false
                     if (finished.get() || !cont.isActive) {
                         false
+                    } else if (pausedByUser) {
+                        // User began speaking during prepareAsync; stay paused until resume.
+                        activePlayer = mp
+                        true
                     } else {
                         try {
                             mp.start()
@@ -393,7 +542,7 @@ class TtsAudioPlayer(
                         }
                     }
                 }
-                if (!started) {
+                if (!preparedOk) {
                     finish(stopFirst = false)
                 }
             }
@@ -404,6 +553,133 @@ class TtsAudioPlayer(
         } catch (err: Exception) {
             Log.w(TAG, "MediaPlayer setup failed", err)
             finish(stopFirst = false)
+        }
+    }
+
+    private fun pauseActiveMediaPlayer(): Boolean {
+        var didPause = false
+        var shouldEmitStopped = false
+        var messageIdToEmit: String? = null
+
+        synchronized(activePlayerLock) {
+            val player = activePlayer
+            if (player != null) {
+                if (pausedByUser) {
+                    return true
+                }
+                val isPlaying = runCatching { player.isPlaying }.getOrDefault(false)
+                if (!isPlaying) {
+                    return false
+                }
+                val paused = runCatching {
+                    player.pause()
+                    true
+                }.onFailure { err ->
+                    Log.w(TAG, "MediaPlayer pause failed", err)
+                }.getOrDefault(false)
+                if (!paused) {
+                    return false
+                }
+                pausedByUser = true
+                activeClipTimeout?.pause()
+                shouldEmitStopped = playingEmitted
+                playingEmitted = false
+                messageIdToEmit = activeClipMessageId
+                didPause = true
+            } else if (activeClipPreparing) {
+                if (pausedByUser) {
+                    return true
+                }
+                pausedByUser = true
+                activeClipTimeout?.pause()
+                shouldEmitStopped = playingEmitted
+                playingEmitted = false
+                messageIdToEmit = activeClipMessageId
+                didPause = true
+            }
+        }
+
+        if (didPause) {
+            Log.d(TAG, "Paused active MediaPlayer for user barge-in (messageId=$messageIdToEmit)")
+            abandonAudioFocus()
+            if (shouldEmitStopped) {
+                onPlayingChanged(false, messageIdToEmit)
+            }
+        }
+        return didPause
+    }
+
+    private fun resumeActiveMediaPlayer() {
+        val hasPausedTarget = synchronized(activePlayerLock) {
+            pausedByUser && (activePlayer != null || activeClipPreparing)
+        }
+        if (!hasPausedTarget) return
+
+        requestAudioFocus()
+
+        var shouldEmitPlaying = false
+        var messageIdToEmit: String? = null
+        var shouldAbandonFocus = false
+        var startFailed = false
+
+        synchronized(activePlayerLock) {
+            if (!pausedByUser) {
+                shouldAbandonFocus = !playingEmitted
+            } else {
+                val player = activePlayer
+                if (player == null) {
+                    if (activeClipPreparing) {
+                        pausedByUser = false
+                        playingEmitted = true
+                        activeClipTimeout?.startOrResume()
+                        shouldEmitPlaying = true
+                        messageIdToEmit = activeClipMessageId
+                    } else {
+                        pausedByUser = false
+                        shouldAbandonFocus = true
+                    }
+                } else {
+                    try {
+                        val curPos = runCatching { player.currentPosition }.getOrDefault(0)
+                        if (curPos > 0) {
+                            val seekTarget = max(0, curPos - RESUME_REWIND_MS)
+                            runCatching { player.seekTo(seekTarget) }
+                                .onFailure { err ->
+                                    Log.w(TAG, "MediaPlayer seekTo($seekTarget) failed on resume", err)
+                                }
+                        }
+                        player.start()
+                        val rate = playbackRate
+                        val currentSpeed = runCatching { player.playbackParams.speed }
+                            .getOrDefault(VoxLoopPrefs.DEFAULT_PLAYBACK_RATE)
+                        if (rate != VoxLoopPrefs.DEFAULT_PLAYBACK_RATE || currentSpeed != rate) {
+                            applyPlaybackRateLocked(player, rate)
+                        }
+                        pausedByUser = false
+                        playingEmitted = true
+                        activeClipTimeout?.startOrResume()
+                        shouldEmitPlaying = true
+                        messageIdToEmit = activeClipMessageId
+                    } catch (err: Exception) {
+                        Log.w(TAG, "MediaPlayer resume failed; stopping clip", err)
+                        pausedByUser = false
+                        shouldAbandonFocus = true
+                        startFailed = true
+                    }
+                }
+            }
+        }
+
+        if (shouldAbandonFocus) {
+            abandonAudioFocus()
+        }
+        if (startFailed) {
+            stopActiveMediaPlayer()
+            return
+        }
+        if (shouldEmitPlaying) {
+            Log.d(TAG, "Resumed MediaPlayer after user barge-in (messageId=$messageIdToEmit)")
+            onPlayingChanged(true, messageIdToEmit)
         }
     }
 
@@ -464,6 +740,7 @@ class TtsAudioPlayer(
         private const val TAG = "TtsAudioPlayer"
         private const val BODY_READY_TIMEOUT_MS = 20_000L
         internal const val MAX_CLIP_PLAY_MS = 180_000L
+        internal const val RESUME_REWIND_MS = 700
 
         internal fun effectiveMaxClipPlayMs(rate: Float): Long {
             val sanitized = VoxLoopPrefs.sanitizePlaybackRate(rate)

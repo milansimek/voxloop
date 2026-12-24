@@ -74,6 +74,18 @@
   const store = new VoxLoopStore();
   let nativeState = $state<NativeAndroidLiveState>(EMPTY_NATIVE_STATE);
 
+  function isUserVoiceBusy(): boolean {
+    return (
+      vad.phase === 'speaking' ||
+      store.handsFreePhase === 'transcribing' ||
+      store.handsFreePhase === 'sending' ||
+      ptt.isRecording ||
+      ptt.phase === 'transcribing' ||
+      ptt.phase === 'matching' ||
+      ptt.phase === 'preview'
+    );
+  }
+
   const audio: AudioQueue = new AudioQueue({
     getBaseUrl: () => store.baseUrl,
     getMessage: (id) => store.getMessageById(id),
@@ -81,11 +93,7 @@
     getPlaybackRate: () => store.settings.playbackRate,
     getVolume: () => store.settings.volume,
     getBluetoothWakeMs: () => store.settings.bluetoothWakeMs,
-    isUserSpeaking: (): boolean =>
-      vad.phase === 'speaking' ||
-      store.handsFreePhase === 'transcribing' ||
-      store.handsFreePhase === 'sending' ||
-      ptt.isRecording,
+    isUserSpeaking: (): boolean => isUserVoiceBusy(),
     onAutoFocusMessage: (id) => {
       if (!store.settingsOpen && !store.isVoiceCaptureLocked() && !store.activeThreadPeer) {
         store.selectedDispatchId = null;
@@ -398,8 +406,10 @@
     getSilenceMs: () => store.settings.handsFreeSilenceMs,
     getSensitivity: () => store.settings.handsFreeSensitivity,
     isAgentSpeaking: (): boolean => audio.isOutputActive,
+    isBargeInEnabled: () => store.bargeInEnabled,
     onSpeechStart: () => {
       if (store.nativeAndroidRuntime) return;
+      audio.setUserSpeaking(true);
       store.beginHandsFreeSpeech();
     },
     onEarlySpeechSample: (wavBlob) => {
@@ -486,12 +496,7 @@
   });
 
   $effect(() => {
-    audio.setUserSpeaking(
-      vad.phase === 'speaking' ||
-        store.handsFreePhase === 'transcribing' ||
-        store.handsFreePhase === 'sending' ||
-        ptt.isRecording,
-    );
+    audio.setUserSpeaking(isUserVoiceBusy());
   });
 
   $effect(() => {

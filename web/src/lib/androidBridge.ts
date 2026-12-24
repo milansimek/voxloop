@@ -52,6 +52,17 @@ export interface NativeAndroidLiveState {
   pinnedSource?: string | null;
 }
 
+export type AndroidBargeInMode = 'headphones' | 'always' | 'off';
+
+export function normalizeAndroidBargeInMode(raw: unknown): AndroidBargeInMode | null {
+  if (typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase();
+  if (norm === 'headphones' || norm === 'always' || norm === 'off') {
+    return norm;
+  }
+  return null;
+}
+
 export interface VoxLoopAndroidBridgeApi {
   getDeviceId?: () => string;
   getToken?: () => string;
@@ -67,6 +78,8 @@ export interface VoxLoopAndroidBridgeApi {
   setKeepScreenOn?: (enabled: boolean) => void;
   getPlaybackRate?: () => number;
   setPlaybackRate?: (rate: number) => void;
+  getBargeInMode?: () => string;
+  setBargeInMode?: (mode: string) => void;
   stopSpeaking?: () => boolean;
   cancelHandsFreeUtterance?: () => boolean;
   getNativeState?: () => string;

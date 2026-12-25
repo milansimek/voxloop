@@ -7,13 +7,18 @@ description: Ask the user short spoken questions and send concise voice notifica
 
 Use `voxloop` to reach the user by voice on their desktop tray or phone PWA and receive a fast spoken, quick-choice, or text reply.
 
-> **Always stay listening (mandatory for top-level sessions):** Once a top-level interactive session uses VoxLoop, **keep `voxloop listen --timeout 12h --json` armed continuously in the background for the entire lifetime of the session.** Never drop your listener after finishing a task, replying to a card, or going idle. Whenever `voxloop listen` exits — whether on an incoming dispatch (`exit 0`), a 12-hour timeout (`exit 4`), or a transient network error — **re-arm it immediately in the background** so user voice commands and follow-up replies to `voxloop notify` cards never sit queued unread. Skip `voxloop listen` only in subagents.
+> **Always stay listening (mandatory for top-level sessions):** Once a top-level interactive session uses VoxLoop, keep it continuously reachable for the entire lifetime of the session so user voice commands and follow-up replies to `voxloop notify` cards never sit queued unread:
+> - **Antigravity & one-shot harnesses:** Keep `voxloop listen --timeout 12h --json` armed in the background, or reply and re-arm in **one command** with `voxloop notify --listen "..."` (default `--listen-timeout 12h`). Whenever a one-shot listener exits (`exit 0` on dispatch, `exit 4` on timeout, or transient error), re-arm immediately.
+> - **Claude Code / OpenCode with streaming plugin monitor (`voxloop listen --stream`):** When the persistent plugin monitor is active (`voxloop` plugin in Claude Code or `~/.config/opencode/native/voxloop` in OpenCode v2), it streams dispatches continuously without re-arming. **Never run a manual `voxloop listen` or `voxloop notify --listen` alongside an active streaming plugin monitor for the same peer** — the two listeners will race for dispatches. Just reply with plain `voxloop notify "..."` or `voxloop ask --wait "..."`.
+> - Skip listening only in subagents.
 
 ## When to Use What
 
-- **`voxloop ask --wait`**: Quick binary or multiple-choice decisions, deploy approvals, or blockers where a short spoken question unblocks your work (e.g. "Staging tests passed. Should I deploy to production now or hold?").
-- **`voxloop notify`**: Fire-and-forget milestone updates or finished long-running jobs that need no reply (e.g. "Nightly migration finished cleanly with zero errors.").
-- **`voxloop listen --timeout 12h --json`**: Stand by for **human-initiated voice instructions** spoken from the desktop tray or phone PWA (works standalone across any host reachable from the VoxLoop server, with zero local bus dependency).
+- **`voxloop ask --wait`**: Quick binary or multiple-choice decisions, deploy approvals, or blockers where a short spoken question unblocks your work (e.g. "Staging tests passed. Should I deploy to production now or hold?"). Supports `--choices`, `--link`, and repeatable `--attach <PATH>` (up to 4 local images/files).
+- **`voxloop notify`**: Fire-and-forget milestone updates or finished long-running jobs (e.g. "Nightly migration finished cleanly with zero errors."). Supports `--link` and repeatable `--attach <PATH>` (up to 4 local images/files rendered inline with click-to-lightbox in Milan's thread).
+- **`voxloop notify --listen "..."`**: Send a spoken reply/update and immediately transition into a 12-hour one-shot JSON dispatch listener in a **single command** — recommended for Antigravity and other one-shot harnesses so replying and re-arming take one tool call (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 43200`).
+- **`voxloop listen --timeout 12h --json`**: Standalone one-shot listener for **human-initiated voice instructions** spoken from the desktop tray or phone PWA (works across any host reachable from the VoxLoop server, with zero local bus dependency).
+- **`voxloop listen --stream`**: Persistent NDJSON line-by-line listener (auto-reconnects, never exits until SIGINT/EOF) used by the Claude Code plugin monitor (`integrations/claude-plugin`), Claude Code's `Monitor` tool, and the OpenCode v2 native plugin (`integrations/opencode-plugin`).
 - **Chat or artifacts (not `voxloop`)**: Long reports, diffs, code snippets, multi-question reviews, or anything the user needs to read visually.
 
 ## Write for the Ear (Natural Speech Formatting)
@@ -25,7 +30,7 @@ Everything passed to `voxloop ask` or `voxloop notify` is synthesized aloud by T
 3. **Use contractions.** Write `"we've"`, `"it's"`, `"don't"`, `"that's"`, `"I'm"`, `"we're"` — contractions eliminate stiff cadence on both Google Chirp 3: HD and local Qwen3-TTS.
 4. **Use ellipses (`...`) for natural beats & emphasis pauses.** Examples: `"Staging passed... ready to ship?"` or `"Quick heads-up... migrations are green, and RAM stayed low."` Ellipses produce natural breathing pauses natively on both Google Chirp 3: HD and local Qwen3-TTS without audio stitching.
 5. **Natural conversational lead-ins & rhythm.** Keep it to **1–2 short sentences (`<= 320` chars)**, lead with the impact or outcome, end with a clear choice, and use occasional warm transitions (`"Good news..."`, `"Quick check..."`, `"Well, one small catch..."`).
-6. **Plain spoken words only — never read URLs, paths, or markdown aloud.** Never put backticks, code fences, file paths, CLI flags, URLs, or stack traces in spoken text. Spell out awkward symbols or acronyms naturally (say `"the billing tests failed on checkout"` instead of `` `cargo test -p billing` failed at `src/checkout.rs:142` ``). Add `--choices` (2–4 short tap labels) for decisions, and attach clickable URLs with repeatable `--link "Label=https://..."` (or bare `--link "https://..."`, up to 8 per message).
+6. **Plain spoken words only — never read URLs, paths, or markdown aloud.** Never put backticks, code fences, file paths, CLI flags, URLs, or stack traces in spoken text. Spell out awkward symbols or acronyms naturally (say `"the billing tests failed on checkout"` instead of `` `cargo test -p billing` failed at `src/checkout.rs:142` ``). Add `--choices` (2–4 short tap labels) for decisions, attach clickable URLs with repeatable `--link "Label=https://..."` (or bare `--link "https://..."`, up to 8 per message), and attach local images/files with repeatable `--attach <PATH>` (up to 4 per message).
 7. **Follow voice persona hints when shown.** If `voxloop` prints a `voxloop hint: voice persona (<name>) — <instructions>` line, adopt that voice's writing style, tone, and verbal fillers in your spoken text while keeping the real technical update concise and accurate.
 
 **Before (robotic) vs After (natural):**
@@ -64,31 +69,67 @@ When asking a question while remaining responsive in chat:
 
 ## Receiving Human-Initiated Voice Instructions (`voxloop listen`)
 
-Any agent session on any host can receive outbound voice commands dispatched by the user (for example, the user speaks *"VoxLoop, add a retry button"* or *"Send this to the billing session: check webhook retries"*), as well as follow-up voice replies sent on any `voxloop notify` card. **Replies to `voxloop notify` cards and direct voice dispatches are only delivered while `voxloop listen` is armed — leaving it unarmed causes replies to sit queued for hours.**
+Any agent session on any host can receive outbound voice commands dispatched by the user (for example, the user speaks *"VoxLoop, add a retry button"* or *"Send this to the billing session: check webhook retries"*), as well as follow-up voice replies sent on any `voxloop notify` card. **Replies to `voxloop notify` cards and direct voice dispatches are only delivered while a listener is armed — leaving your session unarmed causes replies to sit queued unread.**
 
-1. **Arm on session start and keep armed continuously (top-level interactive sessions):** Launch a standalone listener as a **background task** (never poll in a loop; skip in subagents):
+### Option A: Single-command reply + re-arm (`voxloop notify --listen`, recommended for Antigravity & one-shot harnesses)
+
+Instead of firing two separate background commands (`voxloop notify` + `voxloop listen`), reply and re-arm in **one tool call**:
+
+```bash
+voxloop notify --listen "Got it... looking into that now."
+```
+
+- Sends the spoken notification first (printing a short status line to **stderr**), then immediately transitions into one-shot JSON dispatch listening (`--listen-timeout 12h` default; pure JSON on **stdout** when the next dispatch arrives).
+- **Antigravity:** run in background with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 43200`.
+- **Exit `0`:** stdout contains pure JSON `{ "peer", "dispatches": [{ "id", "peer", "text", "from_device", "created_at", "attachments" }], "timed_out": false }`.
+- **Exit `4`:** `--listen-timeout` elapsed with no dispatches — re-arm immediately with `voxloop listen --timeout 12h --json`.
+- Supports all standard `voxloop notify` flags (`--link`, `--attach`, `--voice`, `--speed`, `--name`, `--peer`, `--project`, `--listen-timeout`).
+
+### Option B: Persistent streaming (`voxloop listen --stream`, for Claude Code & OpenCode plugins)
+
+For harnesses that support long-lived streaming monitors, run a single persistent stream instead of re-arming one-shot listeners:
+
+```bash
+voxloop listen --stream
+```
+
+- Emits one compact **NDJSON** object per line on stdout as each dispatch arrives, auto-reconnects on transient network or server restarts, and **never exits** until `SIGINT` / `SIGTERM` / EOF (`--timeout` is ignored).
+- **Claude Code plugin monitor (`integrations/claude-plugin`):** declares a `"when": "always"` monitor (`voxloop-stream`) that runs `voxloop listen --stream` automatically for the lifetime of every session. You can also run `voxloop listen --stream` directly via Claude Code's `Monitor` tool in a session without the plugin.
+- **OpenCode v2 native plugin (`integrations/opencode-plugin`, `~/.config/opencode/native/voxloop`):** automatically spawns `voxloop listen --stream` per top-level session and injects each dispatch into the live session via `ctx.session.synthetic`.
+- **CRITICAL — never double-listen:** Do **NOT** run a manual `voxloop listen` or `voxloop notify --listen` when a streaming plugin monitor (`voxloop-stream` / OpenCode native plugin / `Monitor` tool) is already active for the same peer. Two concurrent listeners on the same peer will race for dispatches. When a streaming monitor is active, reply with plain `voxloop notify "..."` (or `voxloop ask --wait "..."`).
+
+### Option C: Standalone one-shot listener (`voxloop listen --timeout 12h --json`)
+
+1. **Arm on session start (when no streaming plugin monitor is active):** Launch a standalone listener as a **background task** (never poll in a loop; skip in subagents):
    ```bash
    voxloop listen --timeout 12h --json
    ```
    - **Antigravity:** run in background with `WaitMsBeforeAsync: 500` and `NotificationTimeoutSeconds: 43200`.
-   - **Claude Code:** run via `Bash` with `run_in_background: true`.
+   - **Claude Code (without plugin/`Monitor`):** run via `Bash` with `run_in_background: true`.
    - `voxloop listen` registers your auto-detected identity (`peer`, `harness`, `host`, `project`, `session_title`) with the VoxLoop server and long-polls until a voice dispatch arrives or the timeout elapses.
-   - **Exit `0`:** stdout contains JSON `{ "peer", "dispatches": [{ "id", "peer", "text", "from_device", "created_at" }], "timed_out": false }` (or plain text lines without `--json`). **Re-arm immediately** before doing anything else.
+   - **Exit `0`:** stdout contains JSON `{ "peer", "dispatches": [{ "id", "peer", "text", "from_device", "created_at" }], "timed_out": false }` (or plain text lines without `--json`). **Re-arm immediately** (or reply + re-arm with `voxloop notify --listen`).
    - **Exit `4`:** 12-hour timeout elapsed with no dispatches — **re-arm immediately** so the session stays reachable.
    - **Non-zero error:** inspect briefly (e.g., server restart or transient disconnect) and **re-arm** once the server is reachable.
 2. **Immediately re-arm AND speak first on every wake:** Whenever a dispatch arrives:
-   - **Fire `voxloop notify` and re-arm `voxloop listen --timeout 12h --json` as your very first tool calls** — before writing any detailed chat text or starting multi-step work — so TTS synthesis begins immediately and follow-up voice messages are never missed. Keep the confirmation brief and natural (e.g., *"Got it, looking into that now."*, *"On it, updating the config."*, or *"Sounds good, starting the build."*).
-   - **Never end a turn without a live `voxloop listen` task** if your previous listener exited. Do not assume `voxloop ask --wait` replaces `voxloop listen` — keep `voxloop listen` armed alongside normal work.
-   - **Update by voice first on completion or blockers:** Fire a concise `voxloop notify` (or `voxloop ask --wait`) first, then write the detailed findings in chat.
+   - **One-shot harnesses (Antigravity, etc.):** Fire `voxloop notify --listen "<short spoken ack>"` in the background as your very first tool call — before writing detailed chat text or starting multi-step work — so TTS synthesis begins immediately and follow-up voice messages are never missed. Keep the confirmation brief and natural (e.g., *"Got it, looking into that now."*, *"On it, updating the config."*, or *"Sounds good, starting the build."*).
+   - **Streaming plugin/monitor harnesses (Claude Code / OpenCode):** Fire plain `voxloop notify "<short spoken ack>"` first; do not re-arm manually because the streaming monitor stays open.
+   - **Never end a turn unarmed** in a one-shot harness if your previous listener exited. Do not assume `voxloop ask --wait` replaces `voxloop listen` — keep a listener armed alongside normal work.
+   - **Update by voice first on completion or blockers:** Fire a concise `voxloop notify` (or `voxloop notify --listen` / `voxloop ask --wait`) first, then write the detailed findings in chat.
 3. Inspect all currently routable sessions (standalone `voxloop` listeners plus any optional local `agent-bus` peers on the server host):
    ```bash
    voxloop sessions
    voxloop sessions --json
    ```
 
-### Screenshot Attachments
+### Image & File Attachments (Outbound & Inbound)
 
-- Dispatches and prompt replies may include screenshots in `attachments[].local_path` (downloaded automatically into the local cache by `voxloop listen`).
+- **Sending attachments (`--attach <PATH>`):** Pass repeatable `--attach <PATH>` on `voxloop notify` or `voxloop ask` (up to **4** local images/files per message). Images render inline with click-to-lightbox directly inside Milan's VoxLoop thread.
+  ```bash
+  voxloop notify "Here's the updated dashboard preview." \
+    --attach /path/to/desktop-view.png \
+    --attach /path/to/mobile-view.png
+  ```
+- **Receiving attachments:** Dispatches and prompt replies may include screenshots in `attachments[].local_path` (downloaded automatically into the local cache by `voxloop listen`).
 - When a message arrives via `agent-bus` with a `[Screenshot attachment: ...]` line, inspect the listed local path directly if it exists on your host, or fetch it remotely with `voxloop attachment <id>` (prints the downloaded absolute file path).
 - Inspect attached images directly with your file/image reading tool before replying.
 - Keep your spoken reply concise — summarize what you see rather than reciting raw file paths.
@@ -198,22 +239,27 @@ voxloop window screenshot '{12345678-1234-5678-9abc-def012345678}' # by stable w
 ## Common Commands
 
 ```bash
-# Ask and wait (prints reply to stdout on exit 0; exit 4 on timeout)
+# Ask and wait with quick choices, link, and attached screenshot (prints reply to stdout on exit 0; exit 4 on timeout)
 voxloop ask "Two migration tests failed on staging. Should I roll back or inspect first?" \
   --choices "Roll back,Inspect first" \
   --link "Migration report=https://artifacts.example.com/artifacts/migration-report/" \
+  --attach /path/to/failure-diff.png \
   --wait --timeout 12h
 
-# Fire-and-forget voice notification with clickable links (repeatable --link; exits 0 immediately)
+# Fire-and-forget voice notification with clickable links and inline image attachments (repeatable --link / --attach; exits 0 immediately)
 voxloop notify "Production build finished and passed smoke checks." \
   --link "Build log=https://example.com/builds/42" \
-  --link "https://artifacts.example.com/artifacts/release-notes/"
+  --attach /path/to/smoke-test.png
+
+# Reply by voice AND immediately re-arm 12h one-shot JSON listener in ONE command (Antigravity / one-shot harnesses)
+voxloop notify --listen "Got it... kicking off the build now."
 
 # Close an open prompt after the user answered in chat
 voxloop done msg-01J...
 
-# Listen for human-initiated voice instructions (standalone across any host)
+# Listen for human-initiated voice instructions (one-shot JSON vs persistent NDJSON stream)
 voxloop listen --timeout 12h --json
+voxloop listen --stream
 voxloop sessions
 
 # List available voice presets and override a session's voice, speed, or friendly callsign

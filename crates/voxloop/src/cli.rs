@@ -1,4 +1,4 @@
-use crate::client::VoiceClient;
+use crate::client::{DispatchStreamConnect, MAX_WAIT_SLICE, VoiceClient};
 use crate::config::{
     default_attachments_dir, default_config_path, load_file_config, mask_token,
     normalize_server_url, resolve_config, save_file_config,
@@ -7,8 +7,9 @@ use crate::detect::{ContextOverrides, detect_context};
 use crate::lint::check_spoken_text;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use voxloop_core::{
     AttachmentRef, BROWSER_ACTION_MAX_AMOUNT, BROWSER_ACTION_MAX_ZOOM_PERCENT,
     BROWSER_ACTION_MIN_AMOUNT, BROWSER_ACTION_MIN_ZOOM_PERCENT, BrowserActionRequest,
@@ -180,6 +181,14 @@ pub struct NotifyArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
+    /// Immediately transition into one-shot JSON dispatch listening after sending
+    #[arg(long)]
+    pub listen: bool,
+
+    /// Listen timeout when --listen is set (e.g. 30s, 5m, 12h)
+    #[arg(long = "listen-timeout", default_value = "12h", value_name = "DURATION")]
+    pub listen_timeout: String,
+
     /// Output JSON to stdout
     #[arg(long)]
     pub json: bool,
@@ -237,9 +246,13 @@ pub struct ListenArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Total listen timeout (e.g. 30s, 5m, 12h)
+    /// Total listen timeout (e.g. 30s, 5m, 12h); ignored when --stream is set
     #[arg(long, default_value = "12h")]
     pub timeout: String,
+
+    /// Stream dispatches continuously as single-line NDJSON on stdout
+    #[arg(long)]
+    pub stream: bool,
 
     /// Output JSON to stdout
     #[arg(long)]
@@ -817,6 +830,11 @@ async fn handle_notify(
     let links = parse_links(&args.links)?;
     let prepared_attachments = prepare_attachments(&args.attach)?;
     let speed = validate_speed(args.speed)?;
+    let listen_timeout = if args.listen {
+        Some(parse_duration(&args.listen_timeout).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
     for warning in check_spoken_text(&spoken_text) {
         eprintln!("{warning}");
     }
@@ -832,15 +850,16 @@ async fn handle_notify(
         project: args.project.as_deref(),
         voice: args.voice.as_deref(),
     });
+    let nickname = normalize_name_flag(args.name);
 
     let req = CreateMessageRequest {
         mode: MessageMode::Notify,
-        agent_peer: ctx.agent_peer,
+        agent_peer: ctx.agent_peer.clone(),
         harness: ctx.harness,
-        host: ctx.host,
-        project: ctx.project,
-        session_title: ctx.session_title,
-        nickname: normalize_name_flag(args.name),
+        host: ctx.host.clone(),
+        project: ctx.project.clone(),
+        session_title: ctx.session_title.clone(),
+        nickname: nickname.clone(),
         spoken_text,
         lang: args.lang,
         voice_id: args.voice,
@@ -867,6 +886,23 @@ async fn handle_notify(
         created.voice_style_hint.as_deref(),
     ) {
         eprintln!("{persona_hint}");
+    }
+
+    if let Some(timeout) = listen_timeout {
+        eprintln!(
+            "voxloop: sent {}; listening as {} ...",
+            created.message.id, ctx.agent_peer
+        );
+        let register_req = RegisterSessionRequest {
+            peer: ctx.agent_peer,
+            harness: ctx.harness,
+            host: ctx.host,
+            project: ctx.project,
+            title: ctx.session_title,
+            nickname,
+            listening: true,
+        };
+        return run_oneshot_listen(&client, &register_req, timeout, true, false).await;
     }
 
     if args.json {
@@ -979,37 +1015,99 @@ async fn handle_list(
     Ok(EXIT_OK)
 }
 
-async fn handle_listen(
-    args: ListenArgs,
-    flag_server: Option<&str>,
-    flag_token: Option<&str>,
-) -> Result<i32, String> {
-    let total_timeout = parse_duration(&args.timeout).map_err(|e| e.to_string())?;
-    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
-    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
-        .map_err(|e| e.to_string())?;
+const STREAM_BACKOFF_SECS: &[u64] = &[1, 2, 5, 10];
 
-    let ctx = detect_context(ContextOverrides {
-        peer: args.peer.as_deref(),
-        project: args.project.as_deref(),
-        voice: None,
-    });
+#[derive(serde::Serialize)]
+struct StreamDispatchLine<'a, Ts: serde::Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    peer: &'a str,
+    id: &'a str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from_device: Option<&'a str>,
+    created_at: &'a Ts,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: &'a Vec<AttachmentRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assigned_voice: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice_label: Option<&'a str>,
+}
 
-    let register_req = RegisterSessionRequest {
-        peer: ctx.agent_peer.clone(),
-        harness: ctx.harness,
-        host: ctx.host.clone(),
-        project: ctx.project.clone(),
-        title: ctx.session_title.clone(),
-        nickname: normalize_name_flag(args.name),
-        listening: true,
+fn write_ndjson_line<T: serde::Serialize>(value: &T) -> Result<bool, String> {
+    let line = serde_json::to_string(value)
+        .map_err(|e| format!("failed to serialize dispatch NDJSON: {e}"))?;
+    let mut stdout = io::stdout().lock();
+    if let Err(err) = writeln!(stdout, "{line}").and_then(|_| stdout.flush()) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return Ok(false);
+        }
+        return Err(format!("failed writing dispatch to stdout: {err}"));
+    }
+    Ok(true)
+}
+
+async fn emit_stream_dispatch_batch(
+    client: &VoiceClient,
+    batch: &mut voxloop_core::DispatchWaitResponse,
+    fallback_voice: Option<&str>,
+    fallback_voice_label: Option<&str>,
+) -> Result<bool, String> {
+    let assigned_voice = batch.assigned_voice.as_deref().or(fallback_voice);
+    let voice_label = batch.voice_label.as_deref().or(fallback_voice_label);
+
+    for item in &mut batch.dispatches {
+        if !item.attachments.is_empty() {
+            materialize_attachments(client, &mut item.attachments).await;
+        }
+        let peer = if item.peer.trim().is_empty() {
+            batch.peer.as_str()
+        } else {
+            item.peer.as_str()
+        };
+        let line = StreamDispatchLine {
+            kind: "dispatch",
+            peer,
+            id: item.id.as_str(),
+            text: item.text.as_str(),
+            from_device: item.from_device.as_deref(),
+            created_at: &item.created_at,
+            attachments: &item.attachments,
+            assigned_voice,
+            voice_label,
+        };
+        if !write_ndjson_line(&line)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
     };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
 
-    let registered = client
-        .register_session(&register_req)
-        .await
-        .map_err(|e| e.to_string())?;
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
 
+fn print_listening_startup_banner(registered: &voxloop_core::RoutableSession) {
     if let Some(voice) = registered
         .assigned_voice
         .as_deref()
@@ -1035,6 +1133,23 @@ async fn handle_listen(
     ) {
         eprintln!("{persona_hint}");
     }
+}
+
+async fn run_oneshot_listen(
+    client: &VoiceClient,
+    register_req: &RegisterSessionRequest,
+    total_timeout: Duration,
+    json: bool,
+    print_banner: bool,
+) -> Result<i32, String> {
+    let registered = client
+        .register_session(register_req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if print_banner {
+        print_listening_startup_banner(&registered);
+    }
 
     let mut waited = client
         .wait_for_dispatch(&registered.peer, total_timeout)
@@ -1042,7 +1157,7 @@ async fn handle_listen(
         .map_err(|e| e.to_string())?;
 
     if waited.timed_out || waited.dispatches.is_empty() {
-        if args.json {
+        if json {
             print_json(&waited)?;
         } else {
             eprintln!("Timed out waiting for voice dispatch on {}", registered.peer);
@@ -1052,11 +1167,11 @@ async fn handle_listen(
 
     for item in &mut waited.dispatches {
         if !item.attachments.is_empty() {
-            materialize_attachments(&client, &mut item.attachments).await;
+            materialize_attachments(client, &mut item.attachments).await;
         }
     }
 
-    if args.json {
+    if json {
         print_json(&waited)?;
     } else {
         for item in &waited.dispatches {
@@ -1081,6 +1196,183 @@ async fn handle_listen(
         eprintln!("{persona_hint}");
     }
     Ok(EXIT_OK)
+}
+
+async fn run_listen_stream_loop(
+    client: &VoiceClient,
+    register_req: &RegisterSessionRequest,
+    mut registered: voxloop_core::RoutableSession,
+) -> Result<i32, String> {
+    let mut backoff_idx: usize = 0;
+    let mut use_poll_fallback = false;
+    let mut needs_reregister = false;
+
+    loop {
+        if needs_reregister {
+            match client.register_session(register_req).await {
+                Ok(sess) => {
+                    registered = sess;
+                    needs_reregister = false;
+                }
+                Err(err) if err.is_fatal_auth_or_client_error() => {
+                    return Err(err.to_string());
+                }
+                Err(err) => {
+                    let wait_secs = STREAM_BACKOFF_SECS[backoff_idx];
+                    eprintln!(
+                        "voxloop: session re-register failed ({err}); retrying in {wait_secs}s"
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+                    backoff_idx = (backoff_idx + 1).min(STREAM_BACKOFF_SECS.len() - 1);
+                    continue;
+                }
+            }
+        }
+
+        if !use_poll_fallback {
+            match client.open_dispatch_stream(&registered.peer).await {
+                Ok(DispatchStreamConnect::Unsupported) => {
+                    // Older deployed VoxLoop servers without /sessions/{peer}/stream.
+                    eprintln!(
+                        "voxloop: server does not support session SSE stream; falling back to long-poll"
+                    );
+                    use_poll_fallback = true;
+                    backoff_idx = 0;
+                    continue;
+                }
+                Ok(DispatchStreamConnect::Connected(mut stream)) => {
+                    let connected_at = Instant::now();
+                    loop {
+                        match stream.next_dispatch().await {
+                            Ok(Some(mut batch)) => {
+                                backoff_idx = 0;
+                                let keep_going = emit_stream_dispatch_batch(
+                                    client,
+                                    &mut batch,
+                                    registered.assigned_voice.as_deref(),
+                                    registered.voice_label.as_deref(),
+                                )
+                                .await?;
+                                if !keep_going {
+                                    return Ok(EXIT_OK);
+                                }
+                            }
+                            Ok(None) => {
+                                if connected_at.elapsed() >= Duration::from_secs(5) {
+                                    backoff_idx = 0;
+                                }
+                                needs_reregister = true;
+                                break;
+                            }
+                            Err(err) => {
+                                if connected_at.elapsed() >= Duration::from_secs(5) {
+                                    backoff_idx = 0;
+                                }
+                                eprintln!("voxloop: stream interrupted ({err}); reconnecting");
+                                needs_reregister = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.is_fatal_auth_or_client_error() => {
+                    return Err(err.to_string());
+                }
+                Err(err) => {
+                    eprintln!("voxloop: stream connect failed ({err}); reconnecting");
+                    needs_reregister = true;
+                }
+            }
+        } else {
+            // Long-poll fallback for older deployed VoxLoop servers without /sessions/{peer}/stream.
+            match client
+                .wait_for_dispatch(&registered.peer, MAX_WAIT_SLICE)
+                .await
+            {
+                Ok(mut batch) => {
+                    backoff_idx = 0;
+                    if !batch.dispatches.is_empty() {
+                        let keep_going = emit_stream_dispatch_batch(
+                            client,
+                            &mut batch,
+                            registered.assigned_voice.as_deref(),
+                            registered.voice_label.as_deref(),
+                        )
+                        .await?;
+                        if !keep_going {
+                            return Ok(EXIT_OK);
+                        }
+                    }
+                    continue;
+                }
+                Err(err) if err.is_fatal_auth_or_client_error() => {
+                    return Err(err.to_string());
+                }
+                Err(err) => {
+                    eprintln!("voxloop: dispatch poll failed ({err}); retrying");
+                    needs_reregister = true;
+                }
+            }
+        }
+
+        let wait_secs = STREAM_BACKOFF_SECS[backoff_idx];
+        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
+        backoff_idx = (backoff_idx + 1).min(STREAM_BACKOFF_SECS.len() - 1);
+    }
+}
+
+async fn handle_listen(
+    args: ListenArgs,
+    flag_server: Option<&str>,
+    flag_token: Option<&str>,
+) -> Result<i32, String> {
+    let total_timeout = if args.stream {
+        None
+    } else {
+        Some(parse_duration(&args.timeout).map_err(|e| e.to_string())?)
+    };
+    let cfg = resolve_config(flag_server, flag_token).map_err(|e| e.to_string())?;
+    let client = VoiceClient::new(&cfg.server_url, cfg.token.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let ctx = detect_context(ContextOverrides {
+        peer: args.peer.as_deref(),
+        project: args.project.as_deref(),
+        voice: None,
+    });
+
+    let register_req = RegisterSessionRequest {
+        peer: ctx.agent_peer,
+        harness: ctx.harness,
+        host: ctx.host,
+        project: ctx.project,
+        title: ctx.session_title,
+        nickname: normalize_name_flag(args.name),
+        listening: true,
+    };
+
+    if args.stream {
+        let registered = client
+            .register_session(&register_req)
+            .await
+            .map_err(|e| e.to_string())?;
+        print_listening_startup_banner(&registered);
+
+        return tokio::select! {
+            biased;
+            _ = shutdown_signal() => Ok(EXIT_OK),
+            res = run_listen_stream_loop(&client, &register_req, registered) => res,
+        };
+    }
+
+    run_oneshot_listen(
+        &client,
+        &register_req,
+        total_timeout.expect("non-stream timeout parsed"),
+        args.json,
+        true,
+    )
+    .await
 }
 
 async fn handle_sessions(
@@ -2345,7 +2637,45 @@ mod tests {
             Command::Listen(l) => {
                 assert_eq!(l.peer.as_deref(), Some("agy-app-1234"));
                 assert_eq!(l.timeout, "12h");
+                assert!(!l.stream);
                 assert!(l.json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let listen_stream_cli = Cli::try_parse_from([
+            "voxloop",
+            "listen",
+            "--stream",
+            "--peer",
+            "agy-app-1234",
+            "--project",
+            "app",
+        ])
+        .expect("parsed listen --stream");
+        match listen_stream_cli.command {
+            Command::Listen(l) => {
+                assert_eq!(l.peer.as_deref(), Some("agy-app-1234"));
+                assert_eq!(l.project.as_deref(), Some("app"));
+                assert!(l.stream);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let notify_listen_cli = Cli::try_parse_from([
+            "voxloop",
+            "notify",
+            "--listen",
+            "--listen-timeout",
+            "30m",
+            "Done!",
+        ])
+        .expect("parsed notify --listen");
+        match notify_listen_cli.command {
+            Command::Notify(n) => {
+                assert_eq!(n.message, vec!["Done!"]);
+                assert!(n.listen);
+                assert_eq!(n.listen_timeout, "30m");
             }
             other => panic!("unexpected command: {other:?}"),
         }

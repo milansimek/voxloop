@@ -7748,7 +7748,8 @@ html[data-overlay='true'] #app {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 9px 10px 9px 12px;
   border-bottom: 1px solid var(--vi-border);
   background: var(--vi-well);
@@ -7758,7 +7759,8 @@ html[data-overlay='true'] #app {
 .vi-conv-sidebar-title {
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 5px 6px;
   min-width: 0;
 }
 
@@ -7784,6 +7786,23 @@ html[data-overlay='true'] #app {
   display: inline-grid;
   place-items: center;
   flex-shrink: 0;
+}
+
+.vi-conv-sort-seg {
+  flex-wrap: nowrap;
+  padding: 2px;
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.vi-conv-sort-seg button {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 3px 7.5px;
+  font-size: 11px;
+  font-weight: 580;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
 .vi-conv-refresh-btn {
@@ -7948,6 +7967,10 @@ html[data-overlay='true'] #app {
   cursor: pointer;
 }
 
+.vi-conv-row[data-reorderable='false'] .vi-conv-row-btn {
+  padding-left: 12px;
+}
+
 .vi-conv-row-btn:focus-visible {
   outline: 2px solid var(--vi-accent);
   outline-offset: -2px;
@@ -8069,8 +8092,8 @@ html[data-overlay='true'] #app {
   display: flex;
 }
 
-.vi-conv-row:hover .vi-conv-row-btn,
-.vi-conv-row:focus-within .vi-conv-row-btn {
+.vi-conv-row[data-reorderable='true']:hover .vi-conv-row-btn,
+.vi-conv-row[data-reorderable='true']:focus-within .vi-conv-row-btn {
   padding-right: 4px;
 }
 
@@ -8079,7 +8102,7 @@ html[data-overlay='true'] #app {
     display: none;
   }
 
-  .vi-conv-row:hover .vi-conv-row-btn {
+  .vi-conv-row[data-reorderable='true']:hover .vi-conv-row-btn {
     padding-right: 10px;
   }
 
@@ -8087,7 +8110,7 @@ html[data-overlay='true'] #app {
     display: flex;
   }
 
-  .vi-conv-row:focus-within .vi-conv-row-btn {
+  .vi-conv-row[data-reorderable='true']:focus-within .vi-conv-row-btn {
     padding-right: 4px;
   }
 }
@@ -8380,11 +8403,16 @@ html[data-overlay='true'] #app {
 @media (min-width: 580px) {
   .vi-conv[data-split='true'] {
     display: grid;
-    grid-template-columns: 224px minmax(0, 1fr);
+    grid-template-columns: 240px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr) auto;
     grid-template-areas:
       'sidebar pane'
       'sidebar composer';
+  }
+
+  .vi-conv-sort-seg button {
+    padding: 2.5px 6px;
+    font-size: 10.5px;
   }
 
   .vi-conv[data-split='true'] .vi-conv-sidebar {

@@ -43,8 +43,8 @@ import {
 } from './api';
 import {
   buildSessionHistoryOptions,
-  orderSessionOptions,
   sanitizeSessionOrder,
+  sortChatSessionOptions,
 } from './conversation';
 import {
   detectDesktopScreenshotCommand,
@@ -111,6 +111,7 @@ import {
   type AppSettings,
   type AttachmentRef,
   type BluetoothWakeMs,
+  type ChatSessionSortMode,
   type ComposerMode,
   type ConnectionState,
   type DeviceInfo,
@@ -163,6 +164,7 @@ const STORAGE_SETTINGS = 'voxloop.settings';
 const STORAGE_LAST_INTRO_VOICE = 'vi_last_intro_voice';
 const STORAGE_VIEW_MODE = 'voxloop.viewMode';
 const STORAGE_SESSION_ORDER = 'voxloop.sessionOrder';
+export const STORAGE_CHAT_SESSION_SORT_MODE = 'voxloop.chatSessionSortMode';
 const STORAGE_KEEP_SCREEN_ON = 'voxloop.keepScreenOn';
 const STORAGE_BARGE_IN_ENABLED = 'voxloop_barge_in_enabled';
 const STORAGE_SELECTED_TV_DEVICE_ID = 'voxloop.selectedTvDeviceId';
@@ -280,6 +282,37 @@ function loadSessionOrder(): string[] {
 function saveSessionOrder(order: readonly string[]): void {
   try {
     localStorage.setItem(STORAGE_SESSION_ORDER, JSON.stringify(order));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function parseChatSessionSortMode(raw: unknown): ChatSessionSortMode | null {
+  if (raw === 'recent' || raw === 'custom') return raw;
+  return null;
+}
+
+function loadChatSessionSortMode(savedSessionOrder: readonly string[]): {
+  mode: ChatSessionSortMode;
+  hasSavedPreference: boolean;
+} {
+  try {
+    const parsed = parseChatSessionSortMode(localStorage.getItem(STORAGE_CHAT_SESSION_SORT_MODE));
+    if (parsed !== null) {
+      return { mode: parsed, hasSavedPreference: true };
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return {
+    mode: savedSessionOrder.length > 0 ? 'custom' : 'recent',
+    hasSavedPreference: false,
+  };
+}
+
+function saveChatSessionSortMode(mode: ChatSessionSortMode): void {
+  try {
+    localStorage.setItem(STORAGE_CHAT_SESSION_SORT_MODE, mode);
   } catch {
     // Ignore storage write errors
   }
@@ -803,6 +836,7 @@ export class VoxLoopStore {
   bargeInEnabled = $state(true);
   androidBargeInMode = $state<AndroidBargeInMode>('headphones');
   sessionOrder = $state<string[]>([]);
+  chatSessionSortMode = $state<ChatSessionSortMode>('recent');
   connectionState = $state<ConnectionState>('connecting');
   serverConfig = $state<ServerConfigInfo | null>(null);
   configError = $state<string | null>(null);
@@ -919,6 +953,7 @@ export class VoxLoopStore {
   private sharedAttachmentBound = false;
   private threadAutoPinnedPeer: string | null = null;
   private sessionOrderMutationSeq = 0;
+  private hasSavedChatSessionSortMode = false;
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private wakeLockRequestSeq = 0;
   private wakeLockRequesting = false;
@@ -1038,6 +1073,9 @@ export class VoxLoopStore {
     this.lastIntroVoice = loadLastIntroVoice();
     this.viewMode = loadViewMode();
     this.sessionOrder = loadSessionOrder();
+    const initialChatSort = loadChatSessionSortMode(this.sessionOrder);
+    this.chatSessionSortMode = initialChatSort.mode;
+    this.hasSavedChatSessionSortMode = initialChatSort.hasSavedPreference;
     this.keepScreenOn = loadKeepScreenOn();
     this.bargeInEnabled = loadBargeInEnabled();
     this.androidBargeInMode = loadAndroidBargeInMode();
@@ -1729,13 +1767,14 @@ export class VoxLoopStore {
       window.innerWidth >= SPLIT_VIEW_MIN_WIDTH;
 
     if (isSplitViewport) {
-      const ordered = orderSessionOptions(
+      const ordered = sortChatSessionOptions(
         buildSessionHistoryOptions(
           this.sessions,
           this.messages,
           this.dispatches,
           this.sessionNicknames,
         ),
+        this.chatSessionSortMode,
         this.sessionOrder,
       );
       const fallbackPeer =
@@ -1789,6 +1828,14 @@ export class VoxLoopStore {
     if (cleanPeer !== this.activeThreadPeer) {
       this.selectChatSession(cleanPeer);
     }
+  }
+
+  setChatSessionSortMode(mode: ChatSessionSortMode): void {
+    const normalized = parseChatSessionSortMode(mode);
+    if (!normalized) return;
+    this.hasSavedChatSessionSortMode = true;
+    this.chatSessionSortMode = normalized;
+    saveChatSessionSortMode(normalized);
   }
 
   async setSessionOrder(order: string[]): Promise<void> {
@@ -4395,6 +4442,9 @@ export class VoxLoopStore {
       const sanitized = sanitizeSessionOrder(cfg.session_order);
       this.sessionOrder = sanitized;
       saveSessionOrder(sanitized);
+      if (!this.hasSavedChatSessionSortMode && sanitized.length > 0) {
+        this.chatSessionSortMode = 'custom';
+      }
     }
   }
 

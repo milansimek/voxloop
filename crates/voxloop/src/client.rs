@@ -13,6 +13,7 @@ use voxloop_core::{
 
 pub const MAX_WAIT_SLICE: Duration = Duration::from_secs(60);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const ATTACHMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_HTTP_GRACE: Duration = Duration::from_secs(15);
@@ -48,6 +49,108 @@ pub enum ClientError {
         #[source]
         source: reqwest::Error,
     },
+    #[error("SSE stream to {url} timed out waiting for data")]
+    StreamTimeout { url: String },
+    #[error("failed to parse SSE dispatch JSON from {url}: {message}")]
+    StreamDecode { url: String, message: String },
+}
+
+impl ClientError {
+    pub fn is_fatal_auth_or_client_error(&self) -> bool {
+        matches!(
+            self,
+            ClientError::Http { status, .. }
+                if status.is_client_error()
+                    && *status != StatusCode::TOO_MANY_REQUESTS
+                    && *status != StatusCode::REQUEST_TIMEOUT
+        )
+    }
+}
+
+pub enum DispatchStreamConnect {
+    Connected(DispatchEventStream),
+    Unsupported,
+}
+
+pub struct DispatchEventStream {
+    url: String,
+    resp: reqwest::Response,
+    buf: Vec<u8>,
+    current_event: String,
+    data_lines: Vec<String>,
+    finished: bool,
+}
+
+impl DispatchEventStream {
+    pub async fn next_dispatch(&mut self) -> Result<Option<DispatchWaitResponse>, ClientError> {
+        loop {
+            while let Some(newline_pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let mut line_bytes: Vec<u8> = self.buf.drain(..=newline_pos).collect();
+                line_bytes.pop(); // remove '\n'
+                if line_bytes.last() == Some(&b'\r') {
+                    line_bytes.pop();
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+
+                if line.is_empty() {
+                    let event_name = std::mem::take(&mut self.current_event);
+                    if !self.data_lines.is_empty() {
+                        let payload = std::mem::take(&mut self.data_lines).join("\n");
+                        if event_name.is_empty() || event_name == "dispatch" {
+                            let parsed = serde_json::from_str::<DispatchWaitResponse>(&payload)
+                                .map_err(|err| ClientError::StreamDecode {
+                                    url: self.url.clone(),
+                                    message: err.to_string(),
+                                })?;
+                            if !parsed.dispatches.is_empty() {
+                                return Ok(Some(parsed));
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if line.starts_with(':') {
+                    continue;
+                }
+
+                if let Some(rest) = line.strip_prefix("event:") {
+                    self.current_event = rest.strip_prefix(' ').unwrap_or(rest).to_string();
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    self.data_lines
+                        .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                }
+            }
+
+            if self.finished {
+                return Ok(None);
+            }
+
+            let chunk = tokio::time::timeout(STREAM_IDLE_TIMEOUT, self.resp.chunk())
+                .await
+                .map_err(|_| ClientError::StreamTimeout {
+                    url: self.url.clone(),
+                })?
+                .map_err(|source| ClientError::Network {
+                    url: self.url.clone(),
+                    source,
+                })?;
+
+            match chunk {
+                Some(bytes) => self.buf.extend_from_slice(&bytes),
+                None => {
+                    self.finished = true;
+                    if !self.buf.is_empty() {
+                        self.buf.extend_from_slice(b"\n\n");
+                    } else if !self.data_lines.is_empty() {
+                        self.buf.push(b'\n');
+                    } else {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +457,44 @@ impl VoiceClient {
     ) -> Result<DispatchWaitResponse, ClientError> {
         self.wait_for_dispatch_with_slice(peer, total_timeout, MAX_WAIT_SLICE)
             .await
+    }
+
+    pub async fn open_dispatch_stream(
+        &self,
+        peer: &str,
+    ) -> Result<DispatchStreamConnect, ClientError> {
+        let url = self.endpoint(&format!("/sessions/{peer}/stream"));
+        let resp = tokio::time::timeout(
+            DEFAULT_REQUEST_TIMEOUT,
+            self.http
+                .get(&url)
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .send(),
+        )
+        .await
+        .map_err(|_| ClientError::StreamTimeout { url: url.clone() })?
+        .map_err(|source| ClientError::Network {
+            url: url.clone(),
+            source,
+        })?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND || status == StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(DispatchStreamConnect::Unsupported);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ClientError::Http { url, status, body });
+        }
+
+        Ok(DispatchStreamConnect::Connected(DispatchEventStream {
+            url,
+            resp,
+            buf: Vec::new(),
+            current_event: String::new(),
+            data_lines: Vec::new(),
+            finished: false,
+        }))
     }
 
     pub async fn wait_for_dispatch_with_slice(

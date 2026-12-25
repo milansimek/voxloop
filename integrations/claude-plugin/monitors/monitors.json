@@ -1,0 +1,8 @@
+[
+  {
+    "name": "voxloop-stream",
+    "command": "BIN=\"$(command -v voxloop 2>/dev/null || true)\"; [ -n \"$BIN\" ] || [ ! -x \"$HOME/.local/bin/voxloop\" ] || BIN=\"$HOME/.local/bin/voxloop\"; [ -n \"$BIN\" ] || [ ! -x \"$HOME/.cargo/bin/voxloop\" ] || BIN=\"$HOME/.cargo/bin/voxloop\"; if [ -z \"$BIN\" ]; then echo \"voxloop not found in PATH, ~/.local/bin, or ~/.cargo/bin\" >&2; exit 1; fi; exec \"$BIN\" listen --stream",
+    "description": "VoxLoop inbound voice dispatch stream (reply via voxloop notify)",
+    "when": "always"
+  }
+]

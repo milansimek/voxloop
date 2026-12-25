@@ -1,0 +1,21 @@
+{
+  "name": "voxloop",
+  "displayName": "VoxLoop",
+  "version": "0.1.0",
+  "description": "Persistent hands-free voice dispatch stream for VoxLoop — delivers spoken instructions directly into your active Claude Code session without re-arming.",
+  "license": "MIT",
+  "author": {
+    "name": "VoxLoop",
+    "url": "https://voxloop.sh"
+  },
+  "homepage": "https://voxloop.sh",
+  "repository": "https://github.com/milansimek/voxloop",
+  "keywords": [
+    "voxloop",
+    "voice",
+    "tts",
+    "stt",
+    "hands-free",
+    "monitor"
+  ]
+}

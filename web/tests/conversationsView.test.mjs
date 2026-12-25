@@ -29,8 +29,11 @@ let viteServer;
 let buildSessionHistoryOptions;
 let sanitizeSessionOrder;
 let orderSessionOptions;
+let sortSessionOptionsByRecent;
+let sortChatSessionOptions;
 let reorderSessionList;
 let VoxLoopStore;
+let STORAGE_CHAT_SESSION_SORT_MODE;
 let clampDragDeltaY;
 let computeLandingDeltaY;
 let computeTargetIndexWithHysteresis;
@@ -83,6 +86,7 @@ function makeSession(overrides = {}) {
     source: overrides.source ?? 'voxloop',
     listening: overrides.listening ?? true,
     last_seen_at: overrides.last_seen_at ?? '2026-12-20T00:10:00.000Z',
+    last_interaction_at: overrides.last_interaction_at ?? null,
   };
 }
 
@@ -106,10 +110,13 @@ describe('Conversations (Chat) View ordering, previews, and store sync', () => {
     buildSessionHistoryOptions = convMod.buildSessionHistoryOptions;
     sanitizeSessionOrder = convMod.sanitizeSessionOrder;
     orderSessionOptions = convMod.orderSessionOptions;
+    sortSessionOptionsByRecent = convMod.sortSessionOptionsByRecent;
+    sortChatSessionOptions = convMod.sortChatSessionOptions;
     reorderSessionList = convMod.reorderSessionList;
 
     const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
     VoxLoopStore = storeMod.VoxLoopStore;
+    STORAGE_CHAT_SESSION_SORT_MODE = storeMod.STORAGE_CHAT_SESSION_SORT_MODE;
 
     const viewMod = await viteServer.ssrLoadModule('/src/components/ConversationsView.svelte');
     clampDragDeltaY = viewMod.clampDragDeltaY;
@@ -495,5 +502,233 @@ describe('Conversations (Chat) View ordering, previews, and store sync', () => {
 
     // Short list preserves a calm middle zone
     assert.equal(computeEdgeScrollVelocity(145, 100, 190), 0);
+  });
+
+  it('sorts by latest activity timestamp across messages, dispatches, and session.last_interaction_at in Recent mode regardless of saved custom order, and restores saved manual order in Custom mode', () => {
+    const sessions = [
+      makeSession({
+        peer: 'custom-first-stale',
+        title: 'Custom First',
+        listening: true,
+        last_seen_at: '2026-12-20T12:00:00.000Z',
+        last_interaction_at: '2026-12-20T09:00:00.000Z',
+      }),
+      makeSession({
+        peer: 'interaction-newest',
+        title: 'Server History Newest',
+        listening: true,
+        last_seen_at: '2026-12-20T10:00:00.000Z',
+        last_interaction_at: '2026-12-20T12:10:00.000Z',
+      }),
+      makeSession({
+        peer: 'dispatch-recent',
+        title: 'Dispatched Recently',
+        listening: false,
+        last_seen_at: '2026-12-20T11:00:00.000Z',
+        last_interaction_at: '2026-12-20T11:00:00.000Z',
+      }),
+      makeSession({
+        peer: 'replied-recent',
+        title: 'Replied Recently',
+        listening: true,
+        last_seen_at: '2026-12-20T11:20:00.000Z',
+      }),
+      makeSession({
+        peer: 'quiet-newer-seen',
+        title: 'Zeta Quiet',
+        listening: true,
+        last_seen_at: '2026-12-20T12:05:00.000Z',
+      }),
+      makeSession({
+        peer: 'quiet-older-seen',
+        title: 'Alpha Quiet',
+        listening: true,
+        last_seen_at: '2026-12-20T11:50:00.000Z',
+      }),
+    ];
+
+    const messages = [
+      makeMessage({
+        id: 'm-stale-waiting',
+        agent_peer: 'custom-first-stale',
+        status: 'waiting',
+        created_at: '2026-12-20T09:05:00.000Z',
+      }),
+      makeMessage({
+        id: 'm-replied',
+        agent_peer: 'replied-recent',
+        status: 'replied',
+        created_at: '2026-12-20T11:00:00.000Z',
+        replied_at: '2026-12-20T12:04:00.000Z',
+      }),
+    ];
+
+    const dispatches = [
+      {
+        id: 'd-recent',
+        peer: 'dispatch-recent',
+        source: 'voxloop',
+        text: 'Ship the hotfix now.',
+        delivered: true,
+        created_at: '2026-12-20T12:07:00.000Z',
+      },
+    ];
+
+    const savedOrder = [
+      'custom-first-stale',
+      'quiet-older-seen',
+      'replied-recent',
+      'dispatch-recent',
+      'interaction-newest',
+      'quiet-newer-seen',
+    ];
+
+    const base = buildSessionHistoryOptions(sessions, messages, dispatches);
+
+    // Recent mode ignores saved custom order and sorts strictly by newest activity timestamp descending,
+    // then listening, waitingCount, last_seen_at, label
+    const recentOrder = sortChatSessionOptions(base, 'recent', savedOrder);
+    assert.deepEqual(
+      recentOrder.map((o) => o.peer),
+      [
+        'interaction-newest', // 12:10 via session.last_interaction_at
+        'dispatch-recent', // 12:07 via outgoing dispatch (even while idle)
+        'replied-recent', // 12:04 via message replied_at
+        'custom-first-stale', // 09:05 via waiting message (older than 12:04)
+        'quiet-newer-seen', // no activity, listening, last_seen_at 12:05
+        'quiet-older-seen', // no activity, listening, last_seen_at 11:50
+      ],
+    );
+
+    // Custom mode restores the exact saved manual order
+    const customOrder = sortChatSessionOptions(base, 'custom', savedOrder);
+    assert.deepEqual(
+      customOrder.map((o) => o.peer),
+      savedOrder,
+    );
+
+    // Tie-breakers in sortSessionOptionsByRecent when timestamps match:
+    // listening -> waitingCount -> lastSeenAt -> label
+    const tied = sortSessionOptionsByRecent([
+      makeOption({
+        peer: 'idle-waiting',
+        label: 'Idle Waiting',
+        listening: false,
+        waitingCount: 3,
+        lastActivityAt: '2026-12-20T12:00:00.000Z',
+        lastSeenAt: '2026-12-20T12:05:00.000Z',
+      }),
+      makeOption({
+        peer: 'listen-b',
+        label: 'Bravo',
+        listening: true,
+        waitingCount: 0,
+        lastActivityAt: '2026-12-20T12:00:00.000Z',
+        lastSeenAt: '2026-12-20T12:00:00.000Z',
+      }),
+      makeOption({
+        peer: 'listen-a',
+        label: 'Alpha',
+        listening: true,
+        waitingCount: 0,
+        lastActivityAt: '2026-12-20T12:00:00.000Z',
+        lastSeenAt: '2026-12-20T12:00:00.000Z',
+      }),
+      makeOption({
+        peer: 'listen-waiting',
+        label: 'Zulu Waiting',
+        listening: true,
+        waitingCount: 2,
+        lastActivityAt: '2026-12-20T12:00:00.000Z',
+        lastSeenAt: '2026-12-20T11:00:00.000Z',
+      }),
+    ]);
+    assert.deepEqual(
+      tied.map((o) => o.peer),
+      ['listen-waiting', 'listen-a', 'listen-b', 'idle-waiting'],
+    );
+  });
+
+  it('uses smart default for chatSessionSortMode and toggles Recent <-> Custom persistently without erasing sessionOrder', async () => {
+    // 1. Brand-new install (no saved sort mode, no saved sessionOrder) defaults to 'recent'
+    const freshStore = new VoxLoopStore();
+    assert.equal(freshStore.chatSessionSortMode, 'recent');
+    assert.equal(globalThis.localStorage.getItem(STORAGE_CHAT_SESSION_SORT_MODE), null);
+
+    // 2. Existing user with saved non-empty sessionOrder and no saved sort mode defaults to 'custom'
+    globalThis.localStorage.setItem(
+      'voxloop.sessionOrder',
+      JSON.stringify(['beta-agent', 'alpha-agent']),
+    );
+    const existingLayoutStore = new VoxLoopStore();
+    assert.equal(existingLayoutStore.chatSessionSortMode, 'custom');
+    assert.deepEqual(existingLayoutStore.sessionOrder, ['beta-agent', 'alpha-agent']);
+
+    // 3. Toggling to 'recent' persists preference and NEVER erases sessionOrder
+    existingLayoutStore.setChatSessionSortMode('recent');
+    assert.equal(existingLayoutStore.chatSessionSortMode, 'recent');
+    assert.equal(globalThis.localStorage.getItem(STORAGE_CHAT_SESSION_SORT_MODE), 'recent');
+    assert.deepEqual(existingLayoutStore.sessionOrder, ['beta-agent', 'alpha-agent']);
+    assert.deepEqual(
+      JSON.parse(globalThis.localStorage.getItem('voxloop.sessionOrder')),
+      ['beta-agent', 'alpha-agent'],
+    );
+
+    // 4. Reloading restores persisted 'recent' even though non-empty sessionOrder exists
+    const reloadedRecentStore = new VoxLoopStore();
+    assert.equal(reloadedRecentStore.chatSessionSortMode, 'recent');
+    assert.deepEqual(reloadedRecentStore.sessionOrder, ['beta-agent', 'alpha-agent']);
+
+    // 5. Server dispatch/config refresh does NOT override explicit 'recent' preference
+    globalThis.fetch = async (url, init = {}) => {
+      const urlStr = String(url);
+      const method = (init.method ?? 'GET').toUpperCase();
+      if (urlStr.endsWith('/api/v1/voice/sessions') && method === 'GET') {
+        return jsonResponse([
+          makeSession({
+            peer: 'alpha-agent',
+            title: 'Alpha',
+            last_interaction_at: '2026-12-20T09:00:00.000Z',
+          }),
+          makeSession({
+            peer: 'beta-agent',
+            title: 'Beta',
+            last_interaction_at: '2026-12-20T09:30:00.000Z',
+          }),
+          makeSession({
+            peer: 'zulu-agent',
+            title: 'Zulu',
+            last_interaction_at: '2026-12-20T12:30:00.000Z',
+          }),
+        ]);
+      }
+      if (urlStr.endsWith('/api/v1/voice/dispatch/config') && method === 'GET') {
+        return jsonResponse({
+          default_target: null,
+          friendly_names_enabled: false,
+          session_nicknames: {},
+          session_order: ['beta-agent', 'alpha-agent'],
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    await reloadedRecentStore.refreshSessions();
+    assert.equal(reloadedRecentStore.chatSessionSortMode, 'recent');
+    assert.deepEqual(reloadedRecentStore.sessionOrder, ['beta-agent', 'alpha-agent']);
+
+    // openChatView in Recent mode auto-selects the most recently active session (zulu-agent)
+    reloadedRecentStore.openChatView();
+    assert.equal(reloadedRecentStore.activeThreadPeer, 'zulu-agent');
+
+    // 6. Toggling back to 'custom' persists and restores exact saved manual order
+    reloadedRecentStore.setChatSessionSortMode('custom');
+    assert.equal(reloadedRecentStore.chatSessionSortMode, 'custom');
+    assert.equal(globalThis.localStorage.getItem(STORAGE_CHAT_SESSION_SORT_MODE), 'custom');
+    assert.deepEqual(reloadedRecentStore.sessionOrder, ['beta-agent', 'alpha-agent']);
+
+    reloadedRecentStore.selectChatSession(null);
+    reloadedRecentStore.openChatView();
+    assert.equal(reloadedRecentStore.activeThreadPeer, 'beta-agent');
   });
 });

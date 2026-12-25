@@ -12224,3 +12224,200 @@ async fn create_message_attachments_persist_broadcast_and_validate() {
         .unwrap();
     assert_eq!(too_many_resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn session_dispatch_stream_delivers_queued_and_live_and_tracks_listening() {
+    let tmp = TempDir::new().unwrap();
+    let config = test_config(&tmp, Some("stream-secret"), TtsProviderKind::None);
+    let state = AppState::from_config(config)
+        .unwrap()
+        .with_agent_bus_enabled(false);
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}{API_PREFIX}");
+    let auth = "Bearer stream-secret";
+    let peer = "agent-stream-01";
+
+    // 1. Register the session
+    let reg_resp = client
+        .post(format!("{base}/sessions/register"))
+        .header(header::AUTHORIZATION, auth)
+        .json(&RegisterSessionRequest {
+            peer: peer.to_string(),
+            harness: HarnessKind::Claude,
+            host: "dev-box".to_string(),
+            project: "demo-repo".to_string(),
+            title: Some("Stream test".to_string()),
+            nickname: None,
+            listening: true,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::OK);
+
+    // 2. Auth enforcement matches /sessions/{peer}/wait
+    let unauth = client
+        .get(format!("{base}/sessions/{peer}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Pre-queue a dispatch before the SSE client connects
+    let queued_send: DispatchSendResponse = client
+        .post(format!("{base}/dispatch/send"))
+        .json(&DispatchSendRequest {
+            peer: peer.to_string(),
+            source: SessionSource::Voxloop,
+            text: "first queued command".to_string(),
+            device_id: Some("phone-1".to_string()),
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!queued_send.recipient_listening);
+
+    // 4. Connect persistent SSE dispatch stream
+    let mut sse_resp = client
+        .get(format!("{base}/sessions/{peer}/stream"))
+        .header(header::AUTHORIZATION, auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let ct = sse_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/event-stream"), "unexpected content-type: {ct}");
+
+    let mut sse_buf = String::new();
+    async fn next_dispatch_frame(
+        resp: &mut reqwest::Response,
+        buf: &mut String,
+    ) -> (Option<String>, DispatchWaitResponse) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Some(pos) = buf.find("\n\n") {
+                let block = buf[..pos].to_string();
+                buf.drain(..pos + 2);
+                let mut event_name: Option<String> = None;
+                let mut data_lines = Vec::new();
+                for line in block.lines() {
+                    let line = line.trim_end_matches('\r');
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        event_name = Some(rest.trim().to_string());
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.trim_start());
+                    }
+                }
+                if !data_lines.is_empty() {
+                    let payload = data_lines.join("\n");
+                    let parsed: DispatchWaitResponse = serde_json::from_str(&payload)
+                        .unwrap_or_else(|e| panic!("invalid dispatch SSE JSON ({e}): {payload}"));
+                    return (event_name, parsed);
+                }
+                continue;
+            }
+            let chunk = tokio::time::timeout_at(deadline, resp.chunk())
+                .await
+                .expect("timed out waiting for dispatch SSE event")
+                .expect("SSE chunk error")
+                .expect("unexpected EOF on dispatch SSE stream");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    // 5. Pre-queued dispatch drains immediately as `event: dispatch`
+    let (ev1, batch1) = next_dispatch_frame(&mut sse_resp, &mut sse_buf).await;
+    assert_eq!(ev1.as_deref(), Some("dispatch"));
+    assert_eq!(batch1.peer, peer);
+    assert!(!batch1.timed_out);
+    assert_eq!(batch1.dispatches.len(), 1);
+    assert_eq!(batch1.dispatches[0].text, "first queued command");
+
+    // 6. Session `listening` stays stably `true` while SSE stream stays open
+    let sessions_active: Vec<RoutableSession> = client
+        .get(format!("{base}/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_active = sessions_active
+        .iter()
+        .find(|s| s.peer == peer)
+        .expect("registered session present");
+    assert!(
+        sess_active.listening,
+        "expected listening=true while SSE stream is open"
+    );
+
+    // 7. Subsequent live POST /dispatch/send streams immediately over the same open SSE connection
+    let live_send: DispatchSendResponse = client
+        .post(format!("{base}/dispatch/send"))
+        .json(&DispatchSendRequest {
+            peer: peer.to_string(),
+            source: SessionSource::Voxloop,
+            text: "second live command".to_string(),
+            device_id: Some("phone-1".to_string()),
+            attachment_ids: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        live_send.recipient_listening,
+        "expected recipient_listening=true for live SSE stream"
+    );
+
+    let (ev2, batch2) = next_dispatch_frame(&mut sse_resp, &mut sse_buf).await;
+    assert_eq!(ev2.as_deref(), Some("dispatch"));
+    assert_eq!(batch2.dispatches.len(), 1);
+    assert_eq!(batch2.dispatches[0].text, "second live command");
+
+    // 8. Dropping the SSE client cleanly drops the SessionWaiterGuard -> listening becomes false
+    drop(sse_resp);
+
+    let mut dropped = false;
+    for _ in 0..100 {
+        let sessions_after: Vec<RoutableSession> = client
+            .get(format!("{base}/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if sessions_after
+            .iter()
+            .find(|s| s.peer == peer)
+            .is_some_and(|s| !s.listening)
+        {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped,
+        "expected listening to drop to false after SSE client disconnects"
+    );
+}

@@ -144,8 +144,8 @@
   import type { AudioQueue } from '../lib/audio.svelte';
   import {
     buildSessionHistoryOptions,
-    orderSessionOptions,
     reorderSessionList,
+    sortChatSessionOptions,
   } from '../lib/conversation';
   import type { VoxLoopStore } from '../lib/store.svelte';
   import SessionThread from './SessionThread.svelte';
@@ -239,7 +239,21 @@
     ),
   );
 
-  const orderedOptions = $derived(orderSessionOptions(baseOptions, store.sessionOrder));
+  const isCustomSort = $derived(store.chatSessionSortMode === 'custom');
+
+  const orderedOptions = $derived(
+    sortChatSessionOptions(baseOptions, store.chatSessionSortMode, store.sessionOrder),
+  );
+
+  const canReorder = $derived(isCustomSort && orderedOptions.length > 1);
+
+  // Abort any in-progress drag or long-press if user switches out of Custom sort mode
+  $effect(() => {
+    if (!isCustomSort) {
+      clearPendingLongPress();
+      abortDragImmediately();
+    }
+  });
 
   // If the underlying list changes mid-drag (e.g. session arrives/leaves via SSE), abort cleanly
   $effect(() => {
@@ -363,6 +377,7 @@
 
   function commitReorder(fromIndex: number, toIndex: number): void {
     if (
+      !isCustomSort ||
       fromIndex === toIndex ||
       fromIndex < 0 ||
       fromIndex >= orderedOptions.length ||
@@ -656,7 +671,7 @@
 
   function handleGripPointerDown(ev: PointerEvent, peer: string): void {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-    if (orderedOptions.length <= 1 || !listEl || dragState) return;
+    if (!canReorder || !listEl || dragState) return;
     clearPendingLongPress();
     ev.preventDefault();
     ev.stopPropagation();
@@ -687,7 +702,7 @@
 
   function handleRowPointerDown(ev: PointerEvent, peer: string): void {
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-    if (orderedOptions.length <= 1 || !listEl || dragState) return;
+    if (!canReorder || !listEl || dragState) return;
 
     const targetEl = ev.target as HTMLElement | null;
     if (targetEl?.closest('.vi-conv-grip, .vi-conv-move-btn')) {
@@ -760,7 +775,7 @@
   }
 
   function handleRowKeydown(ev: KeyboardEvent, peer: string): void {
-    if (!ev.altKey) return;
+    if (!canReorder || !ev.altKey) return;
     const idx = orderedOptions.findIndex((o) => o.peer === peer);
     if (idx < 0) return;
 
@@ -791,6 +806,24 @@
           <span class="vi-conv-count" aria-label={`${orderedOptions.length} sessions`}>
             {orderedOptions.length}
           </span>
+          <div class="vi-seg vi-conv-sort-seg" role="group" aria-label="Sort sessions">
+            <button
+              type="button"
+              aria-pressed={store.chatSessionSortMode === 'recent'}
+              title="Newest conversation activity first"
+              onclick={() => store.setChatSessionSortMode('recent')}
+            >
+              Recent
+            </button>
+            <button
+              type="button"
+              aria-pressed={store.chatSessionSortMode === 'custom'}
+              title="Your saved drag-and-drop order"
+              onclick={() => store.setChatSessionSortMode('custom')}
+            >
+              Custom
+            </button>
+          </div>
         </div>
         <button
           type="button"
@@ -822,7 +855,7 @@
         class="vi-conv-list"
         bind:this={listEl}
         role="list"
-        aria-label="Fixed-order agent sessions"
+        aria-label={isCustomSort ? 'Custom-order agent sessions' : 'Recent agent sessions'}
         oncontextmenu={handleListContextMenu}
       >
         {#if orderedOptions.length === 0}
@@ -851,30 +884,33 @@
               class="vi-conv-row"
               role="listitem"
               data-conv-row
+              data-reorderable={isCustomSort ? 'true' : 'false'}
               data-selected={isSelected ? 'true' : 'false'}
               data-dragging={isActivelyDragging ? 'true' : 'false'}
               data-settling={isSettling ? 'true' : 'false'}
               style={getRowStyle(idx)}
-              onpointerdown={(ev) => handleRowPointerDown(ev, opt.peer)}
+              onpointerdown={canReorder ? (ev) => handleRowPointerDown(ev, opt.peer) : undefined}
             >
-              <button
-                type="button"
-                class="vi-conv-grip"
-                disabled={orderedOptions.length <= 1}
-                aria-label={`Drag to reorder ${opt.label}`}
-                title="Drag to reorder (or hold row / Alt+↑↓)"
-                onpointerdown={(ev) => handleGripPointerDown(ev, opt.peer)}
-                onkeydown={(ev) => handleRowKeydown(ev, opt.peer)}
-              >
-                <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
-                  <circle cx="3" cy="2.5" r="1.2" />
-                  <circle cx="7" cy="2.5" r="1.2" />
-                  <circle cx="3" cy="7" r="1.2" />
-                  <circle cx="7" cy="7" r="1.2" />
-                  <circle cx="3" cy="11.5" r="1.2" />
-                  <circle cx="7" cy="11.5" r="1.2" />
-                </svg>
-              </button>
+              {#if isCustomSort}
+                <button
+                  type="button"
+                  class="vi-conv-grip"
+                  disabled={orderedOptions.length <= 1}
+                  aria-label={`Drag to reorder ${opt.label}`}
+                  title="Drag to reorder (or hold row / Alt+↑↓)"
+                  onpointerdown={(ev) => handleGripPointerDown(ev, opt.peer)}
+                  onkeydown={(ev) => handleRowKeydown(ev, opt.peer)}
+                >
+                  <svg width="10" height="14" viewBox="0 0 10 14" fill="currentColor" aria-hidden="true">
+                    <circle cx="3" cy="2.5" r="1.2" />
+                    <circle cx="7" cy="2.5" r="1.2" />
+                    <circle cx="3" cy="7" r="1.2" />
+                    <circle cx="7" cy="7" r="1.2" />
+                    <circle cx="3" cy="11.5" r="1.2" />
+                    <circle cx="7" cy="11.5" r="1.2" />
+                  </svg>
+                </button>
+              {/if}
 
               <button
                 type="button"
@@ -944,7 +980,7 @@
                 </span>
               </button>
 
-              {#if orderedOptions.length > 1 && !dragState}
+              {#if canReorder && !dragState}
                 <div class="vi-conv-row-move">
                   <button
                     type="button"

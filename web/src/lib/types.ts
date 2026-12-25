@@ -778,6 +778,8 @@ export type StreamEvent =
   | WindowActionEvent;
 
 export type ViewMode = 'inbox' | 'chat';
+export const CHAT_SESSION_SORT_MODES = ['recent', 'custom'] as const;
+export type ChatSessionSortMode = (typeof CHAT_SESSION_SORT_MODES)[number];
 
 export type PreviewSecs = 0 | 2 | 5 | 10 | -1;
 export type ThemeMode = 'system' | 'light' | 'dark';

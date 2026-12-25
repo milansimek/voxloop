@@ -3612,3 +3612,349 @@ async fn notify_and_ask_attach_uploads_multipart_and_errors_on_missing_file() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn listen_stream_emits_flushed_ndjson_lines_for_sse_dispatches() {
+    use std::io::{BufRead, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Expect POST /sessions/register followed by GET /sessions/agy-stream-1/stream
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert!(
+                req.headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer stream-tok"),
+                "expected bearer auth header, got: {}",
+                req.headers
+            );
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/api/v1/voice/sessions/register") => {
+                    let parsed: RegisterSessionRequest = serde_json::from_str(&req.body).unwrap();
+                    assert_eq!(parsed.peer, "agy-stream-1");
+                    assert!(parsed.listening);
+                    let resp = RoutableSession {
+                        id: format!("voxloop:{}", parsed.peer),
+                        peer: parsed.peer,
+                        harness: parsed.harness,
+                        host: parsed.host,
+                        project: parsed.project,
+                        title: parsed.title,
+                        nickname: parsed.nickname,
+                        source: SessionSource::Voxloop,
+                        listening: true,
+                        last_seen_at: Utc::now(),
+                        last_interaction_at: None,
+                        last_voice_id: None,
+                        assigned_voice: Some("af_heart".to_string()),
+                        voice_label: Some("Heart".to_string()),
+                        voice_style_hint: None,
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                ("GET", "/api/v1/voice/sessions/agy-stream-1/stream") => {
+                    let batch1 = DispatchWaitResponse {
+                        peer: "agy-stream-1".to_string(),
+                        dispatches: vec![InboundDispatch {
+                            id: "disp-01STREAM1".to_string(),
+                            peer: "agy-stream-1".to_string(),
+                            text: "check the build logs".to_string(),
+                            from_device: Some("phone-1".to_string()),
+                            created_at: Utc::now(),
+                            attachments: Vec::new(),
+                        }],
+                        timed_out: false,
+                        assigned_voice: Some("af_heart".to_string()),
+                        voice_label: Some("Heart".to_string()),
+                        voice_style_hint: None,
+                    };
+                    let batch2 = DispatchWaitResponse {
+                        peer: "agy-stream-1".to_string(),
+                        dispatches: vec![InboundDispatch {
+                            id: "disp-01STREAM2".to_string(),
+                            peer: "agy-stream-1".to_string(),
+                            text: "ship the release".to_string(),
+                            from_device: Some("desktop-1".to_string()),
+                            created_at: Utc::now(),
+                            attachments: Vec::new(),
+                        }],
+                        timed_out: false,
+                        assigned_voice: Some("af_heart".to_string()),
+                        voice_label: Some("Heart".to_string()),
+                        voice_style_hint: None,
+                    };
+
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: connected\n\n";
+                    stream.write_all(headers.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+
+                    let frame1 = format!(
+                        "event: dispatch\ndata: {}\n\n",
+                        serde_json::to_string(&batch1).unwrap()
+                    );
+                    stream.write_all(frame1.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+                    let frame2 = format!(
+                        "event: dispatch\ndata: {}\n\n",
+                        serde_json::to_string(&batch2).unwrap()
+                    );
+                    stream.write_all(frame2.as_bytes()).await.unwrap();
+                    stream.flush().await.unwrap();
+
+                    // Hold the SSE connection open until the test drops the client
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let (line1, line2, exit_code) = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(voxloop_bin())
+            .args([
+                "listen",
+                "--stream",
+                "--peer",
+                "agy-stream-1",
+                "--server",
+                &server_url,
+                "--token",
+                "stream-tok",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line1 = String::new();
+        let mut line2 = String::new();
+        reader.read_line(&mut line1).unwrap();
+        reader.read_line(&mut line2).unwrap();
+
+        // Terminate cleanly via SIGTERM on Unix (or kill fallback)
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child.kill();
+        }
+
+        let status = child.wait().unwrap();
+        (line1, line2, status.code())
+    })
+    .await
+    .unwrap();
+
+    server.abort();
+
+    #[cfg(unix)]
+    assert_eq!(exit_code, Some(0), "expected clean exit 0 on SIGTERM");
+
+    // Verify each line is compact single-line NDJSON with exact fields and zero extra noise
+    assert!(line1.ends_with('\n'));
+    assert!(line2.ends_with('\n'));
+    let v1: Value = serde_json::from_str(line1.trim()).expect("line 1 valid JSON");
+    let v2: Value = serde_json::from_str(line2.trim()).expect("line 2 valid JSON");
+
+    assert_eq!(v1["type"], "dispatch");
+    assert_eq!(v1["peer"], "agy-stream-1");
+    assert_eq!(v1["id"], "disp-01STREAM1");
+    assert_eq!(v1["text"], "check the build logs");
+    assert_eq!(v1["from_device"], "phone-1");
+    assert!(v1["created_at"].is_string());
+    assert!(v1.get("attachments").is_none(), "empty attachments should be omitted");
+    assert_eq!(v1["assigned_voice"], "af_heart");
+    assert_eq!(v1["voice_label"], "Heart");
+
+    assert_eq!(v2["type"], "dispatch");
+    assert_eq!(v2["peer"], "agy-stream-1");
+    assert_eq!(v2["id"], "disp-01STREAM2");
+    assert_eq!(v2["text"], "ship the release");
+    assert_eq!(v2["from_device"], "desktop-1");
+    assert!(v2["created_at"].is_string());
+    assert!(v2.get("attachments").is_none(), "empty attachments should be omitted");
+    assert_eq!(v2["assigned_voice"], "af_heart");
+    assert_eq!(v2["voice_label"], "Heart");
+}
+
+#[tokio::test]
+async fn notify_listen_sends_message_then_waits_and_prints_pure_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let sequence = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sequence_srv = Arc::clone(&sequence);
+
+    let server = tokio::spawn(async move {
+        // Expect: 1) POST /messages, 2) POST /sessions/register, 3) GET /sessions/{peer}/wait
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await.unwrap();
+            assert!(
+                req.headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer nl-tok"),
+                "expected bearer auth header, got: {}",
+                req.headers
+            );
+            sequence_srv
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method, req.target));
+
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/api/v1/voice/messages") => {
+                    let parsed: CreateMessageRequest = serde_json::from_str(&req.body).unwrap();
+                    assert_eq!(parsed.mode, MessageMode::Notify);
+                    assert_eq!(parsed.spoken_text, "Done!");
+                    assert_eq!(parsed.agent_peer, "agy-nl-1");
+                    let resp = CreateMessageResponse {
+                        message: sample_message(
+                            "msg-01NOTIFYLISTEN",
+                            MessageMode::Notify,
+                            MessageStatus::Waiting,
+                            &parsed.spoken_text,
+                        ),
+                        tts_warning: None,
+                        assigned_voice: Some("af_heart".to_string()),
+                        voice_label: Some("Heart".to_string()),
+                        voice_style_hint: None,
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "201 Created",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                ("POST", "/api/v1/voice/sessions/register") => {
+                    let parsed: RegisterSessionRequest = serde_json::from_str(&req.body).unwrap();
+                    assert_eq!(parsed.peer, "agy-nl-1");
+                    assert!(parsed.listening);
+                    let resp = RoutableSession {
+                        id: format!("voxloop:{}", parsed.peer),
+                        peer: parsed.peer,
+                        harness: parsed.harness,
+                        host: parsed.host,
+                        project: parsed.project,
+                        title: parsed.title,
+                        nickname: parsed.nickname,
+                        source: SessionSource::Voxloop,
+                        listening: true,
+                        last_seen_at: Utc::now(),
+                        last_interaction_at: None,
+                        last_voice_id: None,
+                        assigned_voice: Some("af_heart".to_string()),
+                        voice_label: Some("Heart".to_string()),
+                        voice_style_hint: None,
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                ("GET", target)
+                    if target.starts_with("/api/v1/voice/sessions/agy-nl-1/wait?timeout=") =>
+                {
+                    let resp = DispatchWaitResponse {
+                        peer: "agy-nl-1".to_string(),
+                        dispatches: vec![InboundDispatch {
+                            id: "disp-01NL1".to_string(),
+                            peer: "agy-nl-1".to_string(),
+                            text: "now deploy to staging".to_string(),
+                            from_device: Some("phone-1".to_string()),
+                            created_at: Utc::now(),
+                            attachments: Vec::new(),
+                        }],
+                        timed_out: false,
+                        assigned_voice: Some("af_heart".to_string()),
+                        voice_label: Some("Heart".to_string()),
+                        voice_style_hint: None,
+                    };
+                    send_json_response(
+                        &mut stream,
+                        "200 OK",
+                        &serde_json::to_string(&resp).unwrap(),
+                    )
+                    .await;
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+    });
+
+    let server_url = format!("http://{addr}");
+    let output = tokio::task::spawn_blocking(move || {
+        Command::new(voxloop_bin())
+            .args([
+                "notify",
+                "--listen",
+                "--listen-timeout",
+                "5s",
+                "--peer",
+                "agy-nl-1",
+                "--server",
+                &server_url,
+                "--token",
+                "nl-tok",
+                "Done!",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    server.await.unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let seq = sequence.lock().unwrap();
+    assert_eq!(seq.len(), 3);
+    assert_eq!(seq[0], "POST /api/v1/voice/messages");
+    assert_eq!(seq[1], "POST /api/v1/voice/sessions/register");
+    assert!(seq[2].starts_with("GET /api/v1/voice/sessions/agy-nl-1/wait?timeout="));
+
+    // Stdout must be 100% pure DispatchWaitResponse JSON (no msg-id line before it)
+    let parsed: DispatchWaitResponse = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout was not pure DispatchWaitResponse JSON ({e}): {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(parsed.peer, "agy-nl-1");
+    assert!(!parsed.timed_out);
+    assert_eq!(parsed.dispatches.len(), 1);
+    assert_eq!(parsed.dispatches[0].text, "now deploy to staging");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("voxloop: sent msg-01NOTIFYLISTEN; listening as agy-nl-1"),
+        "expected status line on stderr, got: {stderr}"
+    );
+}

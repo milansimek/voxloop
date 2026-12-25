@@ -1,6 +1,7 @@
 import {
   isImageAttachment,
   type AttachmentRef,
+  type ChatSessionSortMode,
   type HarnessKind,
   type ReplyVia,
   type RoutableSession,
@@ -41,6 +42,7 @@ export interface SessionHistoryOption {
   turnCount: number;
   waitingCount: number;
   lastActivityAt: string | null;
+  lastSeenAt?: string | null;
   lastPreview: string | null;
 }
 
@@ -85,6 +87,46 @@ function normalizeAttachmentsKey(attachments: readonly AttachmentRef[] | undefin
     .map((att) => att.id)
     .sort()
     .join(',');
+}
+
+function parseValidTimestampMs(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const trimmed = iso.trim();
+  if (!trimmed) return null;
+  const ts = Date.parse(trimmed);
+  return Number.isNaN(ts) ? null : ts;
+}
+
+function pickLatestIso(candidates: readonly (string | null | undefined)[]): string | null {
+  let bestIso: string | null = null;
+  let bestTs = Number.NEGATIVE_INFINITY;
+  for (const raw of candidates) {
+    const ts = parseValidTimestampMs(raw);
+    if (ts === null || !raw) continue;
+    const trimmed = raw.trim();
+    if (bestIso === null || ts > bestTs || (ts === bestTs && trimmed > bestIso)) {
+      bestIso = trimmed;
+      bestTs = ts;
+    }
+  }
+  return bestIso;
+}
+
+function compareOptionalTimestampDesc(
+  aIso: string | null | undefined,
+  bIso: string | null | undefined,
+): number {
+  const aTs = parseValidTimestampMs(aIso);
+  const bTs = parseValidTimestampMs(bIso);
+  if (aTs !== null && bTs !== null && aTs !== bTs) {
+    return bTs - aTs;
+  }
+  if (aTs !== null && bTs === null) return -1;
+  if (aTs === null && bTs !== null) return 1;
+  if (aTs !== null && bTs !== null) {
+    return bIso!.trim().localeCompare(aIso!.trim());
+  }
+  return 0;
 }
 
 function compareTimestampAsc(aIso: string, bIso: string): number {
@@ -379,12 +421,21 @@ export function buildSessionHistoryOptions(
   for (const peer of peers) {
     const turns = buildSessionConversation(peer, messages, dispatches);
     const meta = resolveSessionDisplayMeta(peer, sessions, messages, dispatches, nicknames);
-    const waitingCount = messages.reduce(
-      (acc, m) => acc + (m.agent_peer === peer && m.status === 'waiting' ? 1 : 0),
+    const peerSessions = sessions.filter((s) => s.peer.trim() === peer);
+    const peerMessages = messages.filter((m) => m.agent_peer.trim() === peer);
+    const peerDispatches = dispatches.filter((d) => d.peer.trim() === peer);
+    const waitingCount = peerMessages.reduce(
+      (acc, m) => acc + (m.status === 'waiting' ? 1 : 0),
       0,
     );
     const lastTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
-    const lastActivityAt = lastTurn ? lastTurn.timestamp : null;
+    const lastActivityAt = pickLatestIso([
+      lastTurn?.timestamp,
+      ...peerSessions.map((s) => s.last_interaction_at),
+      ...peerMessages.flatMap((m) => [m.created_at, m.replied_at]),
+      ...peerDispatches.map((d) => d.created_at),
+    ]);
+    const lastSeenAt = pickLatestIso(peerSessions.map((s) => s.last_seen_at));
     const lastPreview = buildTurnPreview(lastTurn);
     if (turns.length === 0 && !meta.listening) continue;
 
@@ -403,6 +454,7 @@ export function buildSessionHistoryOptions(
       turnCount: turns.length,
       waitingCount,
       lastActivityAt,
+      lastSeenAt,
       lastPreview,
     });
   }
@@ -469,6 +521,42 @@ export function orderSessionOptions(
     if (labelCmp !== 0) return labelCmp;
     return a.peer.localeCompare(b.peer);
   });
+}
+
+/**
+ * Sorts session options by newest conversation activity descending (using the latest
+ * timestamp across messages, dispatches, and `session.last_interaction_at`),
+ * tie-breaking by listening status, waiting count, `lastSeenAt` descending, label, and peer.
+ */
+export function sortSessionOptionsByRecent(
+  options: readonly SessionHistoryOption[],
+): SessionHistoryOption[] {
+  return [...options].sort((a, b) => {
+    const actCmp = compareOptionalTimestampDesc(a.lastActivityAt, b.lastActivityAt);
+    if (actCmp !== 0) return actCmp;
+    if (a.listening !== b.listening) return a.listening ? -1 : 1;
+    if (a.waitingCount !== b.waitingCount) return b.waitingCount - a.waitingCount;
+    const seenCmp = compareOptionalTimestampDesc(a.lastSeenAt, b.lastSeenAt);
+    if (seenCmp !== 0) return seenCmp;
+    const labelCmp = a.label.toLowerCase().localeCompare(b.label.toLowerCase());
+    if (labelCmp !== 0) return labelCmp;
+    return a.peer.localeCompare(b.peer);
+  });
+}
+
+/**
+ * Sorts Chat sidebar session options according to the user's selected sort mode:
+ * - `'recent'`: newest conversation activity first (`sortSessionOptionsByRecent`).
+ * - `'custom'`: user's saved manual drag-and-drop order (`orderSessionOptions`).
+ */
+export function sortChatSessionOptions(
+  options: readonly SessionHistoryOption[],
+  mode: ChatSessionSortMode,
+  savedOrder: readonly string[],
+): SessionHistoryOption[] {
+  return mode === 'custom'
+    ? orderSessionOptions(options, savedOrder)
+    : sortSessionOptionsByRecent(options);
 }
 
 /**

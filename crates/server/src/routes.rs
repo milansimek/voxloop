@@ -176,6 +176,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions", get(list_sessions))
         .route("/sessions/register", post(register_session))
         .route("/sessions/{peer}/wait", get(wait_for_session_dispatch))
+        .route("/sessions/{peer}/stream", get(stream_session_dispatch))
         .route("/dispatches", get(list_dispatches_route))
         .route(
             "/dispatch/config",
@@ -4080,6 +4081,131 @@ async fn wait_for_session_dispatch(
             }
         }
     }
+}
+
+fn format_dispatch_sse_event(payload: &DispatchWaitResponse) -> Event {
+    Event::default()
+        .event("dispatch")
+        .json_data(payload)
+        .unwrap_or_else(|_| Event::default().event("dispatch").data("{}"))
+}
+
+async fn stream_session_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(peer): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    check_bearer_auth(&headers, state.config.token.as_deref())?;
+
+    let peer = peer.trim().to_string();
+    if peer.is_empty() {
+        return Err(ApiError::bad_request("peer must not be empty"));
+    }
+
+    // Hold ONE waiter guard for the entire SSE connection lifetime so `listening` stays stably true.
+    let guard = state.acquire_session_waiter(&peer)?;
+
+    // Subscribe BEFORE draining SQLite so no dispatch can race between initial drain and live stream.
+    let rx = state.dispatch_tx.subscribe();
+
+    let pending = drain_and_broadcast_delivered(&state, &peer)?;
+    let initial_event = if !pending.is_empty() {
+        let payload = build_dispatch_wait_response(&state, peer.clone(), pending, false).await;
+        format_dispatch_sse_event(&payload)
+    } else {
+        // Flush response stream immediately without emitting a spurious dispatch frame.
+        Event::default().comment("connected")
+    };
+    let initial = stream::once(async move { Ok::<Event, Infallible>(initial_event) });
+
+    let live = stream::unfold(
+        (state, peer, rx, guard),
+        |(state, peer, mut rx, guard)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(notified_peer) if notified_peer == peer => {
+                        match drain_and_broadcast_delivered(&state, &peer) {
+                            Ok(dispatches) if !dispatches.is_empty() => {
+                                let payload = build_dispatch_wait_response(
+                                    &state,
+                                    peer.clone(),
+                                    dispatches,
+                                    false,
+                                )
+                                .await;
+                                return Some((
+                                    Ok::<Event, Infallible>(format_dispatch_sse_event(&payload)),
+                                    (state, peer, rx, guard),
+                                ));
+                            }
+                            Ok(_) => continue,
+                            Err(err) => {
+                                warn!(
+                                    peer = %peer,
+                                    error = %err.message,
+                                    "failed draining dispatches on session stream"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(RecvError::Lagged(_)) => {
+                        match drain_and_broadcast_delivered(&state, &peer) {
+                            Ok(dispatches) if !dispatches.is_empty() => {
+                                let payload = build_dispatch_wait_response(
+                                    &state,
+                                    peer.clone(),
+                                    dispatches,
+                                    false,
+                                )
+                                .await;
+                                return Some((
+                                    Ok::<Event, Infallible>(format_dispatch_sse_event(&payload)),
+                                    (state, peer, rx, guard),
+                                ));
+                            }
+                            Ok(_) => continue,
+                            Err(err) => {
+                                warn!(
+                                    peer = %peer,
+                                    error = %err.message,
+                                    "failed draining dispatches after broadcast lag"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(RecvError::Closed) => {
+                        if let Ok(dispatches) = drain_and_broadcast_delivered(&state, &peer)
+                            && !dispatches.is_empty()
+                        {
+                            let payload = build_dispatch_wait_response(
+                                &state,
+                                peer.clone(),
+                                dispatches,
+                                false,
+                            )
+                            .await;
+                            return Some((
+                                Ok::<Event, Infallible>(format_dispatch_sse_event(&payload)),
+                                (state, peer, rx, guard),
+                            ));
+                        }
+                        drop(guard);
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+
+    let combined = initial.chain(live);
+    Ok(Sse::new(combined).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("keepalive"),
+    ))
 }
 
 async fn get_dispatch_config_route(

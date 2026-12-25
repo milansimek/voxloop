@@ -1,0 +1,11 @@
+{
+  "name": "voxloop-opencode-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.ts",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/plugin.test.mjs"
+  }
+}

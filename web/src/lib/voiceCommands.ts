@@ -7,7 +7,10 @@ declare global {
 }
 
 const MAX_SWITCH_TARGET_WORDS = 8;
+const MAX_EXPLICIT_DISPATCH_WORDS = 6;
 const MAX_BARE_ADDRESS_WORDS = 6;
+
+const MATCH_QUERY_DELIMITERS_RE = /[:,!\n]+|\s+[—–-]\s+/g;
 
 const LEADING_FILLER_RE =
   /^(?:(?:(?:ok|okay|alright|hey)[\s,:;—–-]+)?vox\s*loop[\s,:;—–-]+|(?:ok|okay|alright|hey|please)[\s,:;—–-]+)/i;
@@ -33,7 +36,7 @@ const TRAILING_CANCEL_SUFFIX_RE =
 const NEGATED_FORGET_PREFIX_RE = /\b(?:don['’]?t|do\s+not|never)$/i;
 
 const SWITCH_CHAT_RE =
-  /^(?:(?:switch(?:[\s,:-]+to)?[\s,:-]+(?:the[\s,:-]+)?(?:chat|thread|tab|session))|(?:(?:open|show|go[\s,:-]+to)[\s,:-]+(?:the[\s,:-]+)?chat))(?:[\s,:-]+(?:to|with|for)(?=[\s,:-]))?[\s,:-]+(.+)$/i;
+  /^(?:(?:switch(?:[\s,:-]+to)?)|(?:open|show|go[\s,:-]+to))[\s,:-]+(?:the[\s,:-]+)?(?:chat|thread|tab|session)(?:[\s,:-]+(?:to|with|for)(?=[\s,:-]))?[\s,:-]+(.+)$/i;
 
 const BARE_PREPOSITION_RE = /^(?:to|with|for|the|a|an|please)$/i;
 
@@ -179,6 +182,22 @@ export function parseSwitchChatCommand(transcript: string): string | null {
   }
 
   return rawTarget;
+}
+
+/**
+ * Formats a parsed switch-chat target query for `/api/v1/voice/dispatch/match` so the server's
+ * explicit phonetic/fuzzy matcher handles short names (e.g. "ops") and slightly misheard names
+ * (e.g. "Etlas", "box loop") cleanly in `Explicit` fuzzy mode.
+ */
+export function formatSwitchChatMatchQuery(targetQuery: string): string {
+  const cleaned = targetQuery
+    .trim()
+    .replace(MATCH_QUERY_DELIMITERS_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const wordCount = cleaned.split(' ').filter(Boolean).length;
+  return wordCount <= MAX_EXPLICIT_DISPATCH_WORDS ? `send to ${cleaned}: switch` : cleaned;
 }
 
 /**

@@ -51,6 +51,7 @@ import {
   screenshotModeLabel,
 } from './screenshotTrigger';
 import {
+  formatSwitchChatMatchQuery,
   isBareSessionAddress,
   isCancelVoiceCommand,
   isUnpinVoiceCommand,
@@ -104,6 +105,7 @@ import {
   STICKY_TARGET_TTL_MS,
   VOICE_PROVIDER_PREFERENCES,
   VOICE_SPEED_STEPS,
+  isAutoPinSupersededBySticky,
   isImageAttachment,
   isNotifyFreshForAutoReply,
   normalizeHandsFreeSensitivity,
@@ -952,6 +954,7 @@ export class VoxLoopStore {
   private disposed = false;
   private sharedAttachmentBound = false;
   private threadAutoPinnedPeer: string | null = null;
+  private threadAutoPinnedAt: number | null = null;
   private sessionOrderMutationSeq = 0;
   private hasSavedChatSessionSortMode = false;
   private wakeLockSentinel: WakeLockSentinel | null = null;
@@ -1426,11 +1429,27 @@ export class VoxLoopStore {
         : null;
     const stickyTarget = this.getActiveStickyTarget();
     const stickySession = stickyTarget ? this.resolveStickySession(stickyTarget) : null;
+    const pinnedIsAuto = Boolean(
+      this.pinnedDispatchTarget && this.threadAutoPinnedPeer === this.pinnedDispatchTarget.peer,
+    );
+    const pinnedSetAt = pinnedIsAuto ? this.threadAutoPinnedAt : null;
+    const effectivePinned =
+      this.pinnedDispatchTarget &&
+      !isAutoPinSupersededBySticky(
+        this.pinnedDispatchTarget,
+        pinnedIsAuto,
+        pinnedSetAt,
+        stickyTarget,
+      )
+        ? { ...this.pinnedDispatchTarget }
+        : null;
     return {
       composerMode,
       replyMessage,
       hardPinnedSession: this.hardPinnedSession ? { ...this.hardPinnedSession } : null,
-      pinnedDispatchTarget: this.pinnedDispatchTarget ? { ...this.pinnedDispatchTarget } : null,
+      pinnedDispatchTarget: effectivePinned,
+      pinnedDispatchTargetIsAuto: effectivePinned ? pinnedIsAuto : false,
+      pinnedDispatchTargetSetAt: effectivePinned ? pinnedSetAt : null,
       stickyTarget: stickyTarget ? { ...stickyTarget } : null,
       stickySession: stickySession ? { ...stickySession } : null,
       capturedAt: Date.now(),
@@ -1581,6 +1600,10 @@ export class VoxLoopStore {
     };
     this.pinnedDispatchTarget = targetSession;
     this.threadAutoPinnedPeer = cleanPeer;
+    this.threadAutoPinnedAt = Date.now();
+    if (this.stickyTarget && this.stickyTarget.peer !== cleanPeer) {
+      this.clearStickyTarget();
+    }
     void this.refreshSessions();
   }
 
@@ -1807,6 +1830,7 @@ export class VoxLoopStore {
     this.openChatView(session.peer);
     this.pinnedDispatchTarget = session;
     this.threadAutoPinnedPeer = session.peer;
+    this.threadAutoPinnedAt = Date.now();
     this.setStickyTarget(session.peer, session.source, label);
     this.showToast(`Switched chat to ${label}`, 'info');
   }
@@ -1863,6 +1887,7 @@ export class VoxLoopStore {
     const prevAutoPeer = this.threadAutoPinnedPeer;
     this.activeThreadPeer = null;
     this.threadAutoPinnedPeer = null;
+    this.threadAutoPinnedAt = null;
     if (prevAutoPeer && this.pinnedDispatchTarget?.peer === prevAutoPeer) {
       this.pinnedDispatchTarget = null;
     }
@@ -1892,6 +1917,7 @@ export class VoxLoopStore {
   setPinnedDispatchTarget(session: RoutableSession | null): void {
     this.pinnedDispatchTarget = session;
     this.threadAutoPinnedPeer = null;
+    this.threadAutoPinnedAt = null;
   }
 
   pinSession(session: RoutableSession): void {
@@ -3037,10 +3063,22 @@ export class VoxLoopStore {
       isWaitingNotify && lockedReply && isNotifyFreshForAutoReply(lockedReply, captureNow),
     );
 
-    if (!isReplyMode && snapshot.pinnedDispatchTarget) {
+    const sticky = snapshot.stickyTarget;
+    const effectivePinned =
+      snapshot.pinnedDispatchTarget &&
+      !isAutoPinSupersededBySticky(
+        snapshot.pinnedDispatchTarget,
+        snapshot.pinnedDispatchTargetIsAuto,
+        snapshot.pinnedDispatchTargetSetAt,
+        sticky,
+      )
+        ? snapshot.pinnedDispatchTarget
+        : null;
+
+    if (!isReplyMode && effectivePinned) {
       return {
-        peer: snapshot.pinnedDispatchTarget.peer,
-        label: this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget),
+        peer: effectivePinned.peer,
+        label: this.formatHandsFreeSessionLabel(effectivePinned),
         source: 'baseline',
       };
     }
@@ -3053,7 +3091,6 @@ export class VoxLoopStore {
       };
     }
 
-    const sticky = snapshot.stickyTarget;
     const newerNotifyBeatsSticky = Boolean(
       isWaitingNotify &&
         lockedReply &&
@@ -3077,10 +3114,10 @@ export class VoxLoopStore {
       };
     }
 
-    if (snapshot.pinnedDispatchTarget) {
+    if (effectivePinned) {
       return {
-        peer: snapshot.pinnedDispatchTarget.peer,
-        label: this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget),
+        peer: effectivePinned.peer,
+        label: this.formatHandsFreeSessionLabel(effectivePinned),
         source: 'baseline',
       };
     }
@@ -3393,7 +3430,14 @@ export class VoxLoopStore {
     this.handsFreePhase = 'sending';
     this.handsFreePendingTranscript = query;
     try {
-      const match = await matchDispatchTarget(this.baseUrl, query, { signal });
+      const matchQuery = formatSwitchChatMatchQuery(query);
+      if (!matchQuery) {
+        const msg = `No session matched "${query}"`;
+        this.setHandsFreeNotice(msg, 'warn', 3500);
+        this.showToast(msg, 'info');
+        return;
+      }
+      const match = await matchDispatchTarget(this.baseUrl, matchQuery, { signal });
       if (isCancelled()) return;
       const matchedSession = resolveMatchedSwitchSession(match);
       if (matchedSession) {
@@ -3532,7 +3576,18 @@ export class VoxLoopStore {
       return ok ? { text: trimmed, targetLabel } : null;
     }
 
-    if (!isReplyMode && snapshot.pinnedDispatchTarget) {
+    const effectivePinned =
+      snapshot.pinnedDispatchTarget &&
+      !isAutoPinSupersededBySticky(
+        snapshot.pinnedDispatchTarget,
+        snapshot.pinnedDispatchTargetIsAuto,
+        snapshot.pinnedDispatchTargetSetAt,
+        sticky,
+      )
+        ? snapshot.pinnedDispatchTarget
+        : null;
+
+    if (!isReplyMode && effectivePinned) {
       let pinnedMatch: DispatchMatchResponse | null = null;
       try {
         pinnedMatch = await matchDispatchTarget(this.baseUrl, trimmed, { signal });
@@ -3564,8 +3619,8 @@ export class VoxLoopStore {
           : null;
       }
       if (isCancelled()) return null;
-      const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
-      const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
+      const targetLabel = this.formatHandsFreeSessionLabel(effectivePinned);
+      const ok = await this.dispatchToSession(effectivePinned, trimmed, {
         silentToast: true,
         fromVoiceCommit: true,
       });
@@ -3591,7 +3646,7 @@ export class VoxLoopStore {
     } catch (err) {
       if (isCancelled()) return null;
       // Matcher error should never block replying to a locked card or locked sticky/pinned target
-      if (!isWaitingAsk && !isFreshNotify && !sticky && !snapshot.pinnedDispatchTarget) {
+      if (!isWaitingAsk && !isFreshNotify && !sticky && !effectivePinned) {
         const msg = err instanceof Error ? err.message : 'Could not route spoken message.';
         this.setHandsFreeNotice(msg, 'error', 3500);
         return null;
@@ -3720,10 +3775,10 @@ export class VoxLoopStore {
     }
 
     // 2d. Pinned target (e.g. open Chat thread with a stale waiting notify from that peer)
-    if (snapshot.pinnedDispatchTarget) {
+    if (effectivePinned) {
       if (isCancelled()) return null;
-      const targetLabel = this.formatHandsFreeSessionLabel(snapshot.pinnedDispatchTarget);
-      const ok = await this.dispatchToSession(snapshot.pinnedDispatchTarget, trimmed, {
+      const targetLabel = this.formatHandsFreeSessionLabel(effectivePinned);
+      const ok = await this.dispatchToSession(effectivePinned, trimmed, {
         silentToast: true,
         fromVoiceCommit: true,
       });

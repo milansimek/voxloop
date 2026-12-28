@@ -11,6 +11,7 @@ import {
 } from './tauri';
 import {
   DEFAULT_PREVIEW_SECS,
+  isAutoPinSupersededBySticky,
   isNotifyFreshForAutoReply,
   shouldStickyOverrideNotify,
   type ComposerMode,
@@ -26,6 +27,7 @@ import {
 } from './types';
 import { encodeMonoWav16k } from './vad.svelte';
 import {
+  formatSwitchChatMatchQuery,
   isBareSessionAddress,
   isPotentialBareSessionAddress,
   isUnpinVoiceCommand,
@@ -400,7 +402,7 @@ export class PttController {
       stickySession: null,
       capturedAt: Date.now(),
     };
-    const rerouted = await this.tryReplySmartOverride(
+    const override = await this.tryReplySmartOverride(
       trimmed,
       lockedReply,
       null,
@@ -409,7 +411,7 @@ export class PttController {
       false,
       this.lockedCapture.capturedAt,
     );
-    if (!rerouted) {
+    if (!override.handled) {
       this.lockedCapture = null;
       this.phase = 'idle';
       return false;
@@ -1196,25 +1198,33 @@ export class PttController {
       }
 
       const recordingMode = locked?.composerMode ?? this.recordingMode;
-      if (recordingMode === 'dispatch') {
+      const lockedReply = locked?.replyMessage ?? null;
+      const capturedAt = locked?.capturedAt ?? Date.now();
+      const isStaleNotify = Boolean(
+        lockedReply &&
+          lockedReply.mode === 'notify' &&
+          !isNotifyFreshForAutoReply(lockedReply, capturedAt),
+      );
+      if (recordingMode === 'dispatch' || isStaleNotify) {
         await this.resolveDispatchPreview(trimmed, true, locked);
         return;
       }
 
-      const lockedReply = locked?.replyMessage ?? null;
+      let replyText = trimmed;
       if (lockedReply) {
-        const rerouted = await this.tryReplySmartOverride(
+        const override = await this.tryReplySmartOverride(
           trimmed,
           lockedReply,
           locked?.stickyTarget ?? null,
           locked?.stickySession ?? null,
           true,
           lockedReply.mode === 'notify',
-          locked?.capturedAt ?? Date.now(),
+          capturedAt,
         );
-        if (rerouted) {
+        if (override.handled) {
           return;
         }
+        replyText = override.replyText;
       } else if (
         !(this.hooks.hasPendingAttachments?.() ?? false) &&
         isPotentialBareSessionAddress(trimmed)
@@ -1231,7 +1241,7 @@ export class PttController {
           status === 'replied'
             ? 'Original card was already answered — ready to send as follow-up.'
             : 'Original card was already resolved — ready to send as follow-up.';
-        await this.fallbackReplyToDispatchPreview(trimmed, locked, notice);
+        await this.fallbackReplyToDispatchPreview(replyText, locked, notice);
         return;
       }
 
@@ -1240,18 +1250,18 @@ export class PttController {
 
       const previewSecs = this.hooks.getPreviewSecs();
       if (previewSecs === 0) {
-        const ok = await this.hooks.onCommitReply(trimmed, 'voice', lockedReply);
+        const ok = await this.hooks.onCommitReply(replyText, 'voice', lockedReply);
         if (ok) {
           this.lockedCapture = null;
           this.phase = 'idle';
           return;
         }
         // If send failed, fall back to manual preview so the transcript is not lost
-        this.enterPreview(trimmed, -1);
+        this.enterPreview(replyText, -1);
         return;
       }
 
-      this.enterPreview(trimmed, previewSecs);
+      this.enterPreview(replyText, previewSecs);
     } catch (err) {
       this.lockedCapture = null;
       this.phase = 'idle';
@@ -1269,7 +1279,15 @@ export class PttController {
     this.phase = 'matching';
     this.error = null;
     try {
-      const res = await matchDispatchTarget(this.hooks.getBaseUrl(), query);
+      const matchQuery = formatSwitchChatMatchQuery(query);
+      if (!matchQuery) {
+        this.lockedCapture = null;
+        this.clearDispatchState();
+        this.phase = 'idle';
+        this.hooks.onNotice?.(`No session matched "${query}"`, 'info');
+        return;
+      }
+      const res = await matchDispatchTarget(this.hooks.getBaseUrl(), matchQuery);
       const matchedSession = resolveMatchedSwitchSession(res);
       this.lockedCapture = null;
       this.clearDispatchState();
@@ -1314,7 +1332,7 @@ export class PttController {
     allowAutoSendZero: boolean,
     allowStickyOverride: boolean,
     capturedAt: number,
-  ): Promise<boolean> {
+  ): Promise<{ handled: boolean; replyText: string }> {
     this.phase = 'matching';
     this.error = null;
 
@@ -1346,8 +1364,18 @@ export class PttController {
           this.clearDispatchState();
           this.phase = 'idle';
           this.hooks.onSwitchChat?.(bareTarget);
-          return true;
+          return { handled: true, replyText: transcript };
         }
+      }
+
+      if (
+        res.explicit_address &&
+        res.matched &&
+        res.matched.session.peer === lockedReply.agent_peer
+      ) {
+        const cleaned = (res.cleaned_body ?? '').trim();
+        const strippedBody = hasAttachments ? cleaned : cleaned || transcript;
+        return { handled: false, replyText: strippedBody };
       }
 
       let targetSession: RoutableSession | null = null;
@@ -1368,7 +1396,7 @@ export class PttController {
       }
 
       if (!targetSession) {
-        return false;
+        return { handled: false, replyText: transcript };
       }
 
       if (!hadSessions) {
@@ -1405,10 +1433,10 @@ export class PttController {
           this.lockedCapture = null;
           this.clearDispatchState();
           this.phase = 'idle';
-          return true;
+          return { handled: true, replyText: transcript };
         }
         this.enterPreview(body, -1);
-        return true;
+        return { handled: true, replyText: transcript };
       }
 
       if (canSendBody) {
@@ -1418,10 +1446,10 @@ export class PttController {
       } else {
         this.enterPreview('', -1);
       }
-      return true;
+      return { handled: true, replyText: transcript };
     } catch {
       // Matcher error should never break replying to a locked card
-      return false;
+      return { handled: false, replyText: transcript };
     }
   }
 
@@ -1468,6 +1496,8 @@ export class PttController {
       replyMessage: null,
       hardPinnedSession: locked?.hardPinnedSession ?? null,
       pinnedDispatchTarget: fallbackTarget,
+      pinnedDispatchTargetIsAuto: false,
+      pinnedDispatchTargetSetAt: null,
       stickyTarget: locked?.stickyTarget ?? null,
       stickySession: locked?.stickySession ?? null,
       capturedAt: locked?.capturedAt ?? Date.now(),
@@ -1508,6 +1538,17 @@ export class PttController {
     const previewSecs = this.hooks.getPreviewSecs();
     const hardPin = lockedSnapshot?.hardPinnedSession ?? null;
     const pinned = lockedSnapshot?.pinnedDispatchTarget ?? null;
+    const lockedSticky = lockedSnapshot?.stickyTarget ?? null;
+    const effectivePinned =
+      pinned &&
+      !isAutoPinSupersededBySticky(
+        pinned,
+        lockedSnapshot?.pinnedDispatchTargetIsAuto,
+        lockedSnapshot?.pinnedDispatchTargetSetAt,
+        lockedSticky,
+      )
+        ? pinned
+        : null;
     const hasAttachments = this.hooks.hasPendingAttachments?.() ?? false;
 
     if (hardPin) {
@@ -1543,11 +1584,11 @@ export class PttController {
       return;
     }
 
-    if (pinned && forcePaused) {
+    if (effectivePinned && forcePaused) {
       this.dispatchMatch = null;
       this.dispatchCandidates = [];
       this.addressPhrase = null;
-      this.selectedTarget = pinned;
+      this.selectedTarget = effectivePinned;
       if (this.hooks.getSessions().length === 0) {
         void this.hooks.refreshSessions();
       }
@@ -1562,13 +1603,13 @@ export class PttController {
       try {
         res = await matchDispatchTarget(this.hooks.getBaseUrl(), transcript);
       } catch (matchErr) {
-        if (!pinned) {
+        if (!effectivePinned && !lockedSnapshot?.stickySession) {
           throw matchErr;
         }
-        // Matcher error should never block dispatching to a pinned chat/target
+        // Matcher error should never block dispatching to a pinned chat/target or active sticky target
         res = null;
       }
-      if (!hadSessions && !pinned) {
+      if (!hadSessions && !effectivePinned) {
         await sessionsPromise;
       }
 
@@ -1584,9 +1625,8 @@ export class PttController {
       }
 
       let body: string;
-      const lockedSticky = lockedSnapshot?.stickyTarget ?? null;
       let sticky = !res?.explicit_address ? (lockedSnapshot?.stickySession ?? null) : null;
-      if (sticky && lockedSticky && !hadSessions && !pinned) {
+      if (sticky && lockedSticky && !hadSessions && !effectivePinned) {
         const refreshed = this.hooks.getSessions().find((s) => s.peer === lockedSticky.peer);
         if (refreshed) {
           sticky = refreshed;
@@ -1600,11 +1640,11 @@ export class PttController {
         this.selectedTarget = res.matched.session;
         this.routedBySticky = false;
         body = (res.cleaned_body ?? '').trim();
-      } else if (pinned) {
+      } else if (effectivePinned) {
         this.dispatchMatch = null;
         this.dispatchCandidates = [];
         this.addressPhrase = null;
-        this.selectedTarget = pinned;
+        this.selectedTarget = effectivePinned;
         this.routedBySticky = false;
         body = transcript;
       } else if (sticky) {

@@ -2818,7 +2818,7 @@ async fn transcribe_audio(
     } else {
         state
             .stt
-            .transcribe_pcm16k(pcm, duration_ms, stt_prompt.as_deref())
+            .transcribe_pcm16k(Arc::clone(&pcm), duration_ms, stt_prompt.as_deref())
             .await
             .map_err(map_stt_error)?
     };
@@ -2832,10 +2832,17 @@ async fn transcribe_audio(
     result.text = apply_dictionary(&result.text, &dict_config);
 
     if result.text.trim().is_empty() {
+        let raw_len = result.raw_text.as_deref().map_or(0, str::len);
+        let peak_abs = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        let clipped_samples = pcm.iter().filter(|s| s.abs() >= 0.995).count();
         tracing::info!(
             duration_ms,
             inference_ms = result.inference_ms,
             rms,
+            peak_abs,
+            clipped_samples,
+            raw_len,
+            strip_fillers = query.strip_fillers,
             bytes = bytes.len(),
             is_ptt,
             "transcribe returned empty transcript"

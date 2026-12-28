@@ -43,8 +43,8 @@ fn is_generic_project_name(name: &str) -> bool {
 
 /// Conversational lead-ins stripped before address extraction (longest phrases first).
 const CONVERSATIONAL_LEAD_INS: &[&str] = &[
-    "oh yeah", "oh well", "all right", "alright", "please", "hello", "okay", "well", "umm", "hey",
-    "ok", "oh", "yo", "hi", "uh", "um", "so",
+    "oh yeah", "oh well", "all right", "alright", "please", "hello", "okay", "yeah", "well",
+    "umm", "hey", "and", "ok", "oh", "yo", "hi", "uh", "um", "so",
 ];
 
 /// Pure greeting and hesitation lead-ins permitted at the start of a bare session-switch
@@ -89,6 +89,27 @@ const FALLBACK_STOPWORDS: &[&str] = &[
     "whats", "heres", "theres",
 ];
 
+/// Everyday English words and conversational openers that must never fuzzy-match a session
+/// name in 1-word direct addresses (`DirectPeriod` / `DirectVocative`) or trailing vocatives.
+const DIRECT_FUZZY_STOPWORDS: &[&str] = &[
+    "alright", "thanks", "thank", "right", "first", "second", "third", "next", "last", "finally",
+    "sure", "listen", "great", "good", "nice", "true", "false", "fine", "still", "know", "mean",
+    "totally", "deal", "gotcha", "details", "awesome", "cool", "perfect", "exactly", "basically",
+    "honestly", "anyway", "anyways", "look", "done", "nope", "yep", "yup", "morning", "evening",
+    "afternoon", "excuse", "pardon", "sounds", "looks", "works", "worked", "better", "best",
+    "worse", "worst", "wrong", "correct", "clear", "weird", "ready", "almost", "already", "always",
+    "never", "later", "soon", "again", "before", "after", "since", "while", "because", "though",
+    "however", "instead", "probably", "definitely", "obviously", "clearly", "simply", "seriously",
+    "hopefully", "interesting", "understand", "understood", "agreed", "agree", "remember",
+    "forget", "forgot", "wonder", "guess", "suppose", "believe", "quick", "short", "small",
+    "large", "start", "stop", "hold", "keep", "open", "close", "help", "show", "note", "going",
+    "doing", "coming", "trying", "making", "saying",
+];
+
+fn is_direct_fuzzy_stopword(word: &str) -> bool {
+    FALLBACK_STOPWORDS.contains(&word) || DIRECT_FUZZY_STOPWORDS.contains(&word)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtractionKind {
     Explicit,
@@ -102,6 +123,13 @@ enum FuzzyMode {
     DirectPeriod,
     DirectVocative,
     Explicit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FuzzyMatchPolicy {
+    None,
+    TightDirect,
+    Full,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,6 +460,15 @@ fn match_clause_or_opening(
         }
     }
 
+    // Unpunctuated opening exact nickname or unique non-stopword title address followed by body
+    // (e.g. "Beacon I've signed in the other one now.", "And Beacon so yeah...").
+    if !require_explicit_or_bare
+        && let Some(resp) =
+            match_unpunctuated_opening_address(stripped, original_trimmed, sessions, now)
+    {
+        return Some(resp);
+    }
+
     // Implicit opening-clause match ONLY (first 6 non-filler tokens before any content preposition).
     // Handles unpunctuated openings like "Main anti-gravity yeah please check..." while never
     // letting late body mentions (e.g. "...nice if agents can send..." matching "Agent Bus")
@@ -490,15 +527,228 @@ fn match_clause_or_opening(
         }
     }
 
+    // Trailing vocative fallback (", <1-2 words>[.!?]?", e.g. "Can you check the build, VoxLoop?").
+    if !require_explicit_or_bare
+        && let Some(resp) = match_trailing_vocative(original_trimmed, sessions, now)
+    {
+        return Some(resp);
+    }
+
     None
 }
 
-fn is_ambiguous_tie(scored: &[ScoredCandidate]) -> bool {
-    if scored.len() < 2 {
-        return false;
+fn match_unpunctuated_opening_address(
+    stripped: &str,
+    original_trimmed: &str,
+    sessions: &[RoutableSession],
+    now: DateTime<Utc>,
+) -> Option<DispatchMatchResponse> {
+    let words = word_spans(stripped);
+    if words.len() < 2 {
+        return None;
     }
-    let best = &scored[0];
-    let second = &scored[1];
+    let (_, w0_end, w0_raw) = words[0];
+    // Require a clean unpunctuated alphanumeric token so punctuated forms like
+    // "VoxLoop? Check the build." or contractions stay untouched.
+    if w0_raw.is_empty() || !w0_raw.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    let w0_lower = w0_raw.to_ascii_lowercase();
+    if is_direct_fuzzy_stopword(&w0_lower) || is_generic_project_name(&w0_lower) {
+        return None;
+    }
+    let body = stripped[w0_end..].trim_start();
+    if body.is_empty() {
+        return None;
+    }
+
+    let query = vec![w0_lower.clone()];
+    let scored = score_sessions(&query, sessions, now, FuzzyMode::None);
+    let best = scored.first()?;
+
+    let is_exact_nickname = best
+        .candidate
+        .session
+        .nickname
+        .as_deref()
+        .is_some_and(|nick| {
+            let ntoks = tokenize(nick);
+            ntoks.len() == 1 && ntoks[0] == w0_lower
+        });
+
+    let body_word_count = words.len() - 1;
+    let is_unique_exact_title =
+        if !is_exact_nickname && w0_lower.len() >= 5 && body_word_count >= 2 {
+            let best_title_tokens = best
+                .candidate
+                .session
+                .title
+                .as_deref()
+                .map(tokenize)
+                .unwrap_or_default();
+            let next_word = words[1]
+                .2
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase();
+            let next_continues_title =
+                !next_word.is_empty() && best_title_tokens.iter().any(|t| t == &next_word);
+            let exact_title_hit = best_title_tokens.iter().any(|t| t == &w0_lower);
+            if exact_title_hit && !next_continues_title {
+                let best_listening = best.candidate.session.listening;
+                let exact_title_holders = sessions
+                    .iter()
+                    .filter(|s| !best_listening || s.listening)
+                    .filter(|s| {
+                        s.title
+                            .as_deref()
+                            .map(tokenize)
+                            .is_some_and(|toks| toks.iter().any(|t| t == &w0_lower))
+                    })
+                    .count();
+                exact_title_holders == 1
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+    if !is_exact_nickname && !is_unique_exact_title {
+        return None;
+    }
+
+    let candidates: Vec<DispatchCandidate> = scored
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|s| s.candidate.clone())
+        .collect();
+    if is_ambiguous_tie(&scored) {
+        return Some(DispatchMatchResponse {
+            matched: None,
+            candidates,
+            address_phrase: Some(w0_raw.to_string()),
+            cleaned_body: original_trimmed.to_string(),
+            explicit_address: false,
+            routed_by: Some("none".to_string()),
+        });
+    }
+
+    Some(DispatchMatchResponse {
+        matched: candidates.first().cloned(),
+        candidates,
+        address_phrase: Some(w0_raw.to_string()),
+        cleaned_body: body.to_string(),
+        explicit_address: true,
+        routed_by: Some("rules".to_string()),
+    })
+}
+
+/// Extract a trailing comma-separated vocative `", <1-2 words>[.!?]?"` from the end of an
+/// utterance, returning `(address_phrase, cleaned_body)` with ending punctuation preserved.
+fn extract_trailing_vocative(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    let comma_idx = trimmed.rfind(',')?;
+    let before_comma = trimmed[..comma_idx].trim_end();
+    if !before_comma.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let before_lower = before_comma.to_ascii_lowercase();
+    if CONVERSATIONAL_LEAD_INS.contains(&before_lower.as_str()) {
+        return None;
+    }
+
+    let after_comma = trimmed[comma_idx + 1..].trim();
+    if after_comma.is_empty() {
+        return None;
+    }
+
+    let phrase_end = after_comma
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .len();
+    let phrase = after_comma[..phrase_end].trim();
+    let trailing_punct = &after_comma[phrase_end..];
+
+    if phrase.is_empty()
+        || phrase
+            .chars()
+            .any(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | '\n'))
+    {
+        return None;
+    }
+
+    let word_count = phrase.split_whitespace().count();
+    if !(1..=2).contains(&word_count) {
+        return None;
+    }
+
+    let cleaned_body = if trailing_punct.is_empty() || before_comma.ends_with(['.', '!', '?']) {
+        before_comma.to_string()
+    } else {
+        format!("{before_comma}{trailing_punct}")
+    };
+
+    Some((phrase.to_string(), cleaned_body))
+}
+
+fn match_trailing_vocative(
+    original_trimmed: &str,
+    sessions: &[RoutableSession],
+    now: DateTime<Utc>,
+) -> Option<DispatchMatchResponse> {
+    let (phrase, cleaned_body) = extract_trailing_vocative(original_trimmed)?;
+    let query_tokens = merge_compound_tokens(strip_target_fillers(&tokenize(&phrase)));
+    if query_tokens.is_empty()
+        || query_tokens
+            .iter()
+            .any(|tok| is_direct_fuzzy_stopword(tok))
+        || (query_tokens.len() == 1 && is_generic_project_name(&query_tokens[0]))
+    {
+        return None;
+    }
+
+    let scored = score_sessions(&query_tokens, sessions, now, FuzzyMode::DirectVocative);
+    let best = scored.first()?;
+    if best.lexical_score < DIRECT_CLAUSE_MIN_LEXICAL || best.matched_tokens < query_tokens.len() {
+        return None;
+    }
+
+    if is_ambiguous_tie(&scored) {
+        return None;
+    }
+
+    let candidates: Vec<DispatchCandidate> = scored
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|s| s.candidate.clone())
+        .collect();
+
+    Some(DispatchMatchResponse {
+        matched: candidates.first().cloned(),
+        candidates,
+        address_phrase: Some(phrase),
+        cleaned_body,
+        explicit_address: true,
+        routed_by: Some("rules".to_string()),
+    })
+}
+
+fn is_ambiguous_tie(scored: &[ScoredCandidate]) -> bool {
+    let Some(best) = scored.first() else {
+        return false;
+    };
+    if best.candidate.session.listening {
+        // Prefer a live listening session over stale non-listening sessions:
+        // only treat as ambiguous if another listening session is within the lexical margin.
+        return scored[1..].iter().any(|other| {
+            other.candidate.session.listening
+                && other.lexical_score > 0
+                && best.lexical_score.saturating_sub(other.lexical_score)
+                    < AMBIGUOUS_LEXICAL_MARGIN
+        });
+    }
+    let Some(second) = scored.get(1) else {
+        return false;
+    };
     second.lexical_score > 0
         && best.lexical_score.saturating_sub(second.lexical_score) < AMBIGUOUS_LEXICAL_MARGIN
 }
@@ -885,6 +1135,7 @@ fn extract_leading_clause(raw_input: &str, stripped_input: &str) -> Option<Extra
     // Check "hey <target>, <body>" on raw_input in case "hey" was stripped as a conversational lead-in.
     if let Some(rest) = strip_ci_prefix_word(raw_input, "hey") {
         let rest = rest.strip_prefix(',').map(str::trim_start).unwrap_or(rest);
+        let rest = strip_conversational_lead_ins(rest);
         if let Some(clause) = split_target_and_body(rest, 5, &[], ExtractionKind::Explicit) {
             return Some(clause);
         }
@@ -1422,8 +1673,39 @@ fn is_phonetic_or_edit_match(query: &str, target: &str) -> bool {
     false
 }
 
+/// Tight edit/phonetic matcher for 1-word direct addresses (`"Etlas, ..."`, `"Beakon. ..."`,
+/// `"Voxlub. ..."`, `"Kortex. ..."`) and trailing vocatives.
+/// Rejects everyday English stopwords, enforces a tight length ratio, and requires:
+/// - `damerau_levenshtein <= 1` for 4–5 char tokens
+/// - `damerau_levenshtein <= 2` or exact consonant skeleton (`len >= 4`, `dist <= 3`) for >= 6 char tokens
+fn is_tight_direct_fuzzy_match(query: &str, target: &str) -> bool {
+    let qlen = query.len();
+    let tlen = target.len();
+    if qlen < 4 || tlen < 4 || is_direct_fuzzy_stopword(query) {
+        return false;
+    }
+
+    let min_len = qlen.min(tlen);
+    let max_len = qlen.max(tlen);
+    if min_len * 4 < max_len * 3 {
+        return false;
+    }
+
+    let raw_dist = damerau_levenshtein(query, target);
+    if max_len <= 5 {
+        return raw_dist <= 1;
+    }
+    if raw_dist <= 2 {
+        return true;
+    }
+
+    let qk = phonetic_key(query);
+    let tk = phonetic_key(target);
+    !qk.is_empty() && qk == tk && qk.len() >= 4 && raw_dist <= 3
+}
+
 /// Phonetic/edit similarity for joined multi-word target phrases (e.g. "box loop" -> "voxloop",
-/// "fox loop" -> "voxloop"). Returns bonus points if matched.
+/// "fox loop" -> "voxloop", "vov loop" -> "voxloop"). Returns bonus points if matched.
 fn joined_phrase_fuzzy_bonus(query_joined: &str, target_joined: &str, exact_phonetic_pts: u32, near_phonetic_pts: u32) -> u32 {
     if query_joined.len() < 6 || target_joined.len() < 6 {
         return 0;
@@ -1451,7 +1733,7 @@ fn joined_phrase_fuzzy_bonus(query_joined: &str, target_joined: &str, exact_phon
     }
 
     let raw_dist = damerau_levenshtein(query_joined, target_joined);
-    if raw_dist <= 2 && max_len >= 8 {
+    if (raw_dist <= 1 && max_len >= 6) || (raw_dist <= 2 && max_len >= 8) {
         return near_phonetic_pts;
     }
 
@@ -1530,6 +1812,24 @@ fn score_one_session(
 
     let is_target_clause = fuzzy_mode != FuzzyMode::None;
     let allow_full_fuzzy = fuzzy_mode == FuzzyMode::Explicit;
+    let allow_tight_direct_fuzzy = matches!(
+        fuzzy_mode,
+        FuzzyMode::DirectVocative | FuzzyMode::DirectPeriod
+    ) && unique_query.len() == 1
+        && unique_query[0].len() >= 4
+        && !is_direct_fuzzy_stopword(unique_query[0]);
+    let name_proj_title_fuzzy = if allow_full_fuzzy {
+        FuzzyMatchPolicy::Full
+    } else if allow_tight_direct_fuzzy {
+        FuzzyMatchPolicy::TightDirect
+    } else {
+        FuzzyMatchPolicy::None
+    };
+    let peer_harness_fuzzy = if allow_full_fuzzy {
+        FuzzyMatchPolicy::Full
+    } else {
+        FuzzyMatchPolicy::None
+    };
     let mut matched_flags = vec![false; unique_query.len()];
 
     for (idx, &qt) in unique_query.iter().enumerate() {
@@ -1543,7 +1843,16 @@ fn score_one_session(
                 0
             }
         } else {
-            match_field_score(qt, &project_tokens, 60, 40, 40, 28, allow_full_fuzzy, false)
+            match_field_score(
+                qt,
+                &project_tokens,
+                60,
+                40,
+                40,
+                28,
+                name_proj_title_fuzzy,
+                false,
+            )
         };
 
         let peer_score = match_field_score(
@@ -1553,21 +1862,42 @@ fn score_one_session(
             34,
             35,
             24,
-            allow_full_fuzzy,
+            peer_harness_fuzzy,
             true,
         );
 
         let candidates = [
-            ("name", match_nickname_score(qt, &nickname_tokens, allow_full_fuzzy)),
+            (
+                "name",
+                match_nickname_score(qt, &nickname_tokens, name_proj_title_fuzzy),
+            ),
             ("project", project_score),
             (
                 "title",
-                match_field_score(qt, &title_tokens, 55, 36, 38, 28, allow_full_fuzzy, false),
+                match_field_score(
+                    qt,
+                    &title_tokens,
+                    55,
+                    36,
+                    38,
+                    28,
+                    name_proj_title_fuzzy,
+                    false,
+                ),
             ),
             ("peer", peer_score),
             (
                 "harness",
-                match_field_score(qt, &harness_tokens, 40, 28, 34, 24, allow_full_fuzzy, false),
+                match_field_score(
+                    qt,
+                    &harness_tokens,
+                    40,
+                    28,
+                    34,
+                    24,
+                    peer_harness_fuzzy,
+                    false,
+                ),
             ),
         ];
 
@@ -1611,18 +1941,48 @@ fn score_one_session(
             let project_disambig = if project_is_generic {
                 0
             } else {
-                match_field_score(qt, &project_tokens, 60, 40, 40, 28, true, false)
+                match_field_score(
+                    qt,
+                    &project_tokens,
+                    60,
+                    40,
+                    40,
+                    28,
+                    FuzzyMatchPolicy::Full,
+                    false,
+                )
             };
             let disambig_candidates = [
-                ("name", match_nickname_score(qt, &nickname_tokens, true)),
+                (
+                    "name",
+                    match_nickname_score(qt, &nickname_tokens, FuzzyMatchPolicy::Full),
+                ),
                 ("project", project_disambig),
                 (
                     "title",
-                    match_field_score(qt, &title_tokens, 55, 36, 38, 28, true, false),
+                    match_field_score(
+                        qt,
+                        &title_tokens,
+                        55,
+                        36,
+                        38,
+                        28,
+                        FuzzyMatchPolicy::Full,
+                        false,
+                    ),
                 ),
                 (
                     "harness",
-                    match_field_score(qt, &harness_tokens, 40, 28, 34, 24, true, false),
+                    match_field_score(
+                        qt,
+                        &harness_tokens,
+                        40,
+                        28,
+                        34,
+                        24,
+                        FuzzyMatchPolicy::Full,
+                        false,
+                    ),
                 ),
             ];
             if let Some((field, pts)) = disambig_candidates
@@ -1655,7 +2015,18 @@ fn score_one_session(
         let query_joined = unique_query.concat();
         let non_harness_joined: String = unique_query
             .iter()
-            .filter(|qt| match_field_score(qt, &harness_tokens, 40, 28, 34, 24, true, false) == 0)
+            .filter(|qt| {
+                match_field_score(
+                    qt,
+                    &harness_tokens,
+                    40,
+                    28,
+                    34,
+                    24,
+                    FuzzyMatchPolicy::Full,
+                    false,
+                ) == 0
+            })
             .copied()
             .collect();
         let nickname_joined = nickname_tokens.concat();
@@ -1716,14 +2087,53 @@ fn score_one_session(
                 if best_field.is_none() {
                     best_field = Some("title");
                 }
+            } else if allow_tight_direct_fuzzy && matched_tokens == 0 {
+                // Tight 1-word fuzzy match against joined multi-word nickname/project/title
+                // (e.g. "Voxlub. ..." against project "vox-loop" or title "Vox Loop").
+                let mut best_tight_joined: Option<(&'static str, u32)> = None;
+                if !nickname_joined.is_empty()
+                    && is_tight_direct_fuzzy_match(&query_joined, &nickname_joined)
+                {
+                    best_tight_joined = Some(("name", 70));
+                }
+                if !project_is_generic
+                    && !project_joined.is_empty()
+                    && is_tight_direct_fuzzy_match(&query_joined, &project_joined)
+                    && 40 > best_tight_joined.map(|(_, p)| p).unwrap_or(0)
+                {
+                    best_tight_joined = Some(("project", 40));
+                }
+                if !title_joined.is_empty()
+                    && is_tight_direct_fuzzy_match(&query_joined, &title_joined)
+                    && 38 > best_tight_joined.map(|(_, p)| p).unwrap_or(0)
+                {
+                    best_tight_joined = Some(("title", 38));
+                }
+                if let Some((field, pts)) = best_tight_joined {
+                    lexical_score = lexical_score.saturating_add(pts);
+                    matched_tokens = unique_query.len();
+                    matched_flags.fill(true);
+                    matched_first_token = true;
+                    if field == "name" {
+                        matched_nickname = true;
+                    }
+                    max_matched_token_len = max_matched_token_len.max(query_joined.len());
+                    if best_field.is_none() || (best_field != Some("name") && pts > best_field_score)
+                    {
+                        best_field = Some(field);
+                    }
+                    if matched_terms.is_empty() {
+                        matched_terms.push(query_joined.clone());
+                    }
+                }
             } else if allow_full_fuzzy
                 || (fuzzy_mode == FuzzyMode::DirectVocative
                     && unique_query.len() >= 2
-                    && !unique_query.iter().any(|qt| FALLBACK_STOPWORDS.contains(qt)))
+                    && !unique_query.iter().any(|qt| is_direct_fuzzy_stopword(qt)))
                 || (fuzzy_mode == FuzzyMode::DirectPeriod
                     && unique_query.len() >= 2
-                    && query_joined.len() >= 8
-                    && !unique_query.iter().any(|qt| FALLBACK_STOPWORDS.contains(qt)))
+                    && query_joined.len() >= 6
+                    && !unique_query.iter().any(|qt| is_direct_fuzzy_stopword(qt)))
             {
                 let mut best_joined_fuzzy: Option<(&'static str, u32)> = None;
                 if !nickname_joined.is_empty() {
@@ -1745,15 +2155,22 @@ fn score_one_session(
                         fuzzy_mode,
                         FuzzyMode::DirectVocative | FuzzyMode::DirectPeriod
                     ) && unique_query.len() >= 2
-                        && query_joined.len() >= 8)
+                        && query_joined.len() >= 6)
                 {
                     let title_fuzzy =
                         joined_phrase_fuzzy_bonus(&query_joined, &title_joined, 65, 55);
                     if title_fuzzy > best_joined_fuzzy.map(|(_, p)| p).unwrap_or(0) {
                         best_joined_fuzzy = Some(("title", title_fuzzy));
                     }
-                    // Also test contiguous windows of title tokens matching the query token count
-                    // (e.g. "box loop" against "VoxLoop Architecture").
+                    // Also check individual title tokens (e.g. "vov loop" -> "voxloop" inside
+                    // "VoxLoop Architecture") and contiguous windows matching query length.
+                    for tok in &title_tokens {
+                        let tok_fuzzy =
+                            joined_phrase_fuzzy_bonus(&query_joined, tok, 65, 55);
+                        if tok_fuzzy > best_joined_fuzzy.map(|(_, p)| p).unwrap_or(0) {
+                            best_joined_fuzzy = Some(("title", tok_fuzzy));
+                        }
+                    }
                     let win = unique_query.len();
                     if win >= 2 && title_tokens.len() > win {
                         for slice in title_tokens.windows(win) {
@@ -1838,23 +2255,32 @@ fn score_one_session(
 fn match_nickname_score(
     query_token: &str,
     nickname_tokens: &[String],
-    allow_fuzzy: bool,
+    fuzzy_policy: FuzzyMatchPolicy,
 ) -> u32 {
     let mut best = 0;
     for nt in nickname_tokens {
         if nt == query_token {
             return 95;
         }
-        if allow_fuzzy
-            && nt.len() >= 4
-            && query_token.len() >= 3
-            && !FALLBACK_STOPWORDS.contains(&query_token)
-        {
-            let dl_match = damerau_levenshtein(query_token, nt) <= 1;
-            let phonetic_match =
-                query_token.len() >= 4 && is_phonetic_or_edit_match(query_token, nt);
-            if dl_match || phonetic_match {
-                best = best.max(70);
+        match fuzzy_policy {
+            FuzzyMatchPolicy::None => {}
+            FuzzyMatchPolicy::TightDirect => {
+                if is_tight_direct_fuzzy_match(query_token, nt) {
+                    best = best.max(70);
+                }
+            }
+            FuzzyMatchPolicy::Full => {
+                if nt.len() >= 4
+                    && query_token.len() >= 3
+                    && !FALLBACK_STOPWORDS.contains(&query_token)
+                {
+                    let dl_match = damerau_levenshtein(query_token, nt) <= 1;
+                    let phonetic_match =
+                        query_token.len() >= 4 && is_phonetic_or_edit_match(query_token, nt);
+                    if dl_match || phonetic_match {
+                        best = best.max(70);
+                    }
+                }
             }
         }
     }
@@ -1902,7 +2328,7 @@ fn match_field_score(
     prefix_pts: u32,
     fuzzy_pts: u32,
     substr_pts: u32,
-    allow_fuzzy: bool,
+    fuzzy_policy: FuzzyMatchPolicy,
     restrict_generic_tokens: bool,
 ) -> u32 {
     let mut best = 0;
@@ -1910,7 +2336,7 @@ fn match_field_score(
     for ft in field_tokens {
         let generic_tok = restrict_generic_tokens && is_generic_project_name(ft);
         if ft == query_token {
-            if generic_tok && !allow_fuzzy {
+            if generic_tok && fuzzy_policy != FuzzyMatchPolicy::Full {
                 continue;
             }
             return exact_pts;
@@ -1950,12 +2376,18 @@ fn match_field_score(
         }
 
         // Phonetic + Damerau-Levenshtein fuzzy match inside explicit/direct address clauses.
-        if allow_fuzzy
-            && fuzzy_pts > 0
-            && !FALLBACK_STOPWORDS.contains(&query_token)
-            && is_phonetic_or_edit_match(query_token, ft)
-        {
-            best = best.max(fuzzy_pts);
+        if fuzzy_pts > 0 {
+            let fuzzy_matched = match fuzzy_policy {
+                FuzzyMatchPolicy::None => false,
+                FuzzyMatchPolicy::TightDirect => is_tight_direct_fuzzy_match(query_token, ft),
+                FuzzyMatchPolicy::Full => {
+                    !FALLBACK_STOPWORDS.contains(&query_token)
+                        && is_phonetic_or_edit_match(query_token, ft)
+                }
+            };
+            if fuzzy_matched {
+                best = best.max(fuzzy_pts);
+            }
         }
     }
     best
@@ -3654,5 +4086,271 @@ mod tests {
         assert!(!unaddressed.explicit_address);
         assert!(unaddressed.address_phrase.is_none());
         assert_eq!(unaddressed.cleaned_body, "Yes go ahead");
+    }
+
+    #[test]
+    fn matches_tight_one_word_direct_fuzzy_and_conversational_lead_ins() {
+        let now = Utc::now();
+        let make = |peer: &str,
+                    project: &str,
+                    title: &str,
+                    nickname: Option<&str>| RoutableSession {
+            id: format!("voxloop:{peer}"),
+            peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: project.to_string(),
+            title: Some(title.to_string()),
+            nickname: nickname.map(str::to_string),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now - ChronoDuration::seconds(10),
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        };
+        let sessions = vec![
+            make("agy-atlas-1111", "design-3d", "Atlas 3D Studio", Some("Atlas")),
+            make("agy-beacon-2222", "infra", "Main Antigravity", Some("Beacon")),
+            make("agy-voxloop-3333", "voxloop", "VoxLoop", None),
+            make("agy-cortex-4444", "cortex", "Cortex Storefront", None),
+        ];
+
+        // 1-word tight fuzzy for DirectVocative and DirectPeriod
+        for (transcript, expected_peer, expected_body) in [
+            ("Etlas, check the render.", "agy-atlas-1111", "check the render."),
+            ("Etlas. Check the render.", "agy-atlas-1111", "Check the render."),
+            ("Beakon. Check the logs.", "agy-beacon-2222", "Check the logs."),
+            ("Voxlub. Check the build.", "agy-voxloop-3333", "Check the build."),
+            ("Kortex. Check the storefront.", "agy-cortex-4444", "Check the storefront."),
+            // Conversational lead-ins before direct address (including fuzzy & period forms)
+            (
+                "All right, Etlas, I will send you an image now, Atlas.",
+                "agy-atlas-1111",
+                "I will send you an image now, Atlas.",
+            ),
+            ("Alright, Atlas. Check this.", "agy-atlas-1111", "Check this."),
+            ("Okay, VoxLoop, can you check the logs?", "agy-voxloop-3333", "can you check the logs?"),
+            ("Ok Beacon, I signed in.", "agy-beacon-2222", "I signed in."),
+            ("So VoxLoop, check the diff.", "agy-voxloop-3333", "check the diff."),
+            ("And Beacon, check the tunnel.", "agy-beacon-2222", "check the tunnel."),
+            ("Well, Atlas, try again.", "agy-atlas-1111", "try again."),
+            ("Yeah, VoxLoop, run the build.", "agy-voxloop-3333", "run the build."),
+            // DirectPeriod joined-phrase threshold lowered to >= 6 + regular DirectPeriod
+            ("Vov loop. Check this please.", "agy-voxloop-3333", "Check this please."),
+            ("VoxLoop. So I'm thinking about the layout.", "agy-voxloop-3333", "So I'm thinking about the layout."),
+        ] {
+            let resp = match_dispatch_at_with_fallback(
+                transcript,
+                &sessions,
+                now,
+                Some("Beacon"),
+                Some("agy-cortex-4444"),
+                Some(10),
+            );
+            assert_eq!(
+                resp.matched
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("expected match for '{transcript}'"))
+                    .session
+                    .peer,
+                expected_peer,
+                "wrong session for '{transcript}'"
+            );
+            assert!(
+                resp.explicit_address,
+                "expected explicit_address=true for '{transcript}'"
+            );
+            assert_eq!(
+                resp.cleaned_body, expected_body,
+                "wrong cleaned_body for '{transcript}'"
+            );
+        }
+
+        // Negative false-positive guards: everyday openers must NEVER false-match
+        for opener in [
+            "Alright, let's check the logs.",
+            "Sorry, that was for someone else.",
+            "First, let's run the build.",
+            "Okay, sounds good.",
+            "Yeah, I think so.",
+            "Listen, we should deploy later.",
+            "Thanks, that looks great.",
+            "Great. Let's ship it.",
+        ] {
+            let resp = match_dispatch_at(opener, &sessions, now);
+            assert!(
+                resp.matched.is_none() && !resp.explicit_address,
+                "expected no false-positive match for '{opener}', got: {:?}",
+                resp.matched
+            );
+        }
+    }
+
+    #[test]
+    fn matches_unpunctuated_opening_and_trailing_vocative_with_clean_body() {
+        let now = Utc::now();
+        let make = |peer: &str,
+                    project: &str,
+                    title: &str,
+                    nickname: Option<&str>| RoutableSession {
+            id: format!("voxloop:{peer}"),
+            peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: project.to_string(),
+            title: Some(title.to_string()),
+            nickname: nickname.map(str::to_string),
+            source: SessionSource::Voxloop,
+            listening: true,
+            last_seen_at: now - ChronoDuration::seconds(10),
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        };
+        let sessions = vec![
+            make("agy-beacon-2222", "infra", "Main Antigravity", Some("Beacon")),
+            make("agy-voxloop-3333", "voxloop", "VoxLoop", None),
+            make("agy-atlas-1111", "design-3d", "Atlas 3D Studio", Some("Atlas")),
+        ];
+
+        // Unpunctuated opening exact nickname address (bare or after 1-word connector)
+        let beacon = match_dispatch_at("Beacon I've signed in the other one now.", &sessions, now);
+        assert_eq!(
+            beacon.matched.as_ref().expect("expected Beacon").session.peer,
+            "agy-beacon-2222"
+        );
+        assert!(beacon.explicit_address);
+        assert_eq!(beacon.cleaned_body, "I've signed in the other one now.");
+
+        let and_beacon = match_dispatch_at("And Beacon so yeah, I signed in.", &sessions, now);
+        assert_eq!(
+            and_beacon
+                .matched
+                .as_ref()
+                .expect("expected Beacon after And")
+                .session
+                .peer,
+            "agy-beacon-2222"
+        );
+        assert!(and_beacon.explicit_address);
+        assert_eq!(and_beacon.cleaned_body, "so yeah, I signed in.");
+
+        // Trailing vocative fallback (exact and tight fuzzy)
+        let trailing_vox = match_dispatch_at("Can you check the build, VoxLoop?", &sessions, now);
+        assert_eq!(
+            trailing_vox
+                .matched
+                .as_ref()
+                .expect("expected trailing VoxLoop")
+                .session
+                .peer,
+            "agy-voxloop-3333"
+        );
+        assert!(trailing_vox.explicit_address);
+        assert_eq!(trailing_vox.address_phrase.as_deref(), Some("VoxLoop"));
+        assert_eq!(trailing_vox.cleaned_body, "Can you check the build?");
+
+        let trailing_beacon = match_dispatch_at("Send me another test, Beacon.", &sessions, now);
+        assert_eq!(
+            trailing_beacon
+                .matched
+                .as_ref()
+                .expect("expected trailing Beacon")
+                .session
+                .peer,
+            "agy-beacon-2222"
+        );
+        assert!(trailing_beacon.explicit_address);
+        assert_eq!(trailing_beacon.cleaned_body, "Send me another test.");
+
+        let trailing_atlas = match_dispatch_at(
+            "All right, I will send you an image now, Atlas.",
+            &sessions,
+            now,
+        );
+        assert_eq!(
+            trailing_atlas
+                .matched
+                .as_ref()
+                .expect("expected trailing Atlas")
+                .session
+                .peer,
+            "agy-atlas-1111"
+        );
+        assert!(trailing_atlas.explicit_address);
+        assert_eq!(
+            trailing_atlas.cleaned_body,
+            "All right, I will send you an image now."
+        );
+
+        let trailing_fuzzy = match_dispatch_at("Can you check the render, Etlas?", &sessions, now);
+        assert_eq!(
+            trailing_fuzzy
+                .matched
+                .as_ref()
+                .expect("expected trailing fuzzy Atlas")
+                .session
+                .peer,
+            "agy-atlas-1111"
+        );
+        assert!(trailing_fuzzy.explicit_address);
+        assert_eq!(trailing_fuzzy.cleaned_body, "Can you check the render?");
+    }
+
+    #[test]
+    fn prefers_live_listening_session_over_stale_non_listening_twin() {
+        let now = Utc::now();
+        let make = |peer: &str, listening: bool, age_mins: i64| RoutableSession {
+            id: format!("voxloop:{peer}"),
+            peer: peer.to_string(),
+            harness: HarnessKind::Agy,
+            host: "dev-box".to_string(),
+            project: "voxloop".to_string(),
+            title: Some("VoxLoop".to_string()),
+            nickname: None,
+            source: SessionSource::Voxloop,
+            listening,
+            last_seen_at: now - ChronoDuration::minutes(age_mins),
+            last_interaction_at: None,
+            last_voice_id: None,
+            assigned_voice: None,
+            voice_label: None,
+            voice_style_hint: None,
+        };
+
+        // Live listening session vs stale non-listening session with identical name -> live wins!
+        let live_vs_stale = vec![
+            make("agy-voxloop-live", true, 1),
+            make("agy-voxloop-stale", false, 180),
+        ];
+        let resp = match_dispatch_at("VoxLoop, check the build", &live_vs_stale, now);
+        assert_eq!(
+            resp.matched
+                .as_ref()
+                .expect("expected live listening VoxLoop to win")
+                .session
+                .peer,
+            "agy-voxloop-live"
+        );
+        assert!(resp.explicit_address);
+        assert_eq!(resp.cleaned_body, "check the build");
+
+        // Two live listening sessions with identical name -> still treated as ambiguous!
+        let two_live = vec![
+            make("agy-voxloop-live-a", true, 1),
+            make("agy-voxloop-live-b", true, 2),
+        ];
+        let ambiguous = match_dispatch_at("VoxLoop, check the build", &two_live, now);
+        assert!(
+            ambiguous.matched.is_none(),
+            "two live listening twins must remain ambiguous, got: {:?}",
+            ambiguous.matched
+        );
+        assert!(!ambiguous.explicit_address);
     }
 }

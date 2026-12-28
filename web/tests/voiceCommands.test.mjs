@@ -4,6 +4,7 @@ import { createServer } from 'vite';
 
 let viteServer;
 let parseSwitchChatCommand;
+let formatSwitchChatMatchQuery;
 let isCancelVoiceCommand;
 let isUnpinVoiceCommand;
 
@@ -16,6 +17,7 @@ before(async () => {
   });
   const mod = await viteServer.ssrLoadModule('/src/lib/voiceCommands.ts');
   parseSwitchChatCommand = mod.parseSwitchChatCommand;
+  formatSwitchChatMatchQuery = mod.formatSwitchChatMatchQuery;
   isCancelVoiceCommand = mod.isCancelVoiceCommand;
   isUnpinVoiceCommand = mod.isUnpinVoiceCommand;
 });
@@ -36,6 +38,24 @@ describe('parseSwitchChatCommand comma and punctuation tolerance', () => {
     assert.equal(parseSwitchChatCommand('Switch, to, the, session: Beta'), 'Beta');
     assert.equal(parseSwitchChatCommand('Switch, chat, to, Alpha!'), 'Alpha');
     assert.equal(parseSwitchChatCommand('Go, to, chat - Alpha'), 'Alpha');
+    assert.equal(parseSwitchChatCommand('Open session ops'), 'ops');
+    assert.equal(parseSwitchChatCommand('Show thread Growth Dashboard'), 'Growth Dashboard');
+    assert.equal(parseSwitchChatCommand('Go to tab Beacon'), 'Beacon');
+    assert.equal(parseSwitchChatCommand('Open the session Etlas'), 'Etlas');
+    assert.equal(parseSwitchChatCommand('Show the tab box loop'), 'box loop');
+    assert.equal(parseSwitchChatCommand('Go to the thread Alpha'), 'Alpha');
+  });
+
+  it('formats switch-chat match queries in Explicit fuzzy mode matching Android', () => {
+    assert.equal(formatSwitchChatMatchQuery('ops'), 'send to ops: switch');
+    assert.equal(formatSwitchChatMatchQuery('Etlas'), 'send to Etlas: switch');
+    assert.equal(formatSwitchChatMatchQuery('box loop'), 'send to box loop: switch');
+    assert.equal(formatSwitchChatMatchQuery('Three.js: app'), 'send to Three.js app: switch');
+    assert.equal(formatSwitchChatMatchQuery('  '), '');
+    assert.equal(
+      formatSwitchChatMatchQuery('one two three four five six seven'),
+      'one two three four five six seven',
+    );
   });
 
   it('still rejects multi-sentence instructions, normal sentences, and empty targets', () => {

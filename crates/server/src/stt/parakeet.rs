@@ -1,4 +1,4 @@
-use super::{SttError, clip_duration_ms, decode_audio_to_pcm16k, passes_speech_gate};
+use super::{SttError, clip_duration_ms, decode_audio_to_pcm16k, passes_speech_gate, rms_energy};
 use crate::ort_env::shared_ort_env;
 use ort::session::Session;
 use ort::value::{Tensor, ValueType};
@@ -12,6 +12,16 @@ use voxloop_core::TranscribeResponse;
 
 const TDT_DURATIONS: [usize; 5] = [0, 1, 2, 3, 4];
 const MAX_SYMS_PER_FRAME: usize = 10;
+
+const RETRY_FRAME_SAMPLES: usize = 320; // 20ms at 16 kHz
+const RETRY_PAD_FRAMES: usize = 4; // 80ms padding on each side
+const RETRY_MIN_SAVINGS_SAMPLES: usize = 4 * RETRY_FRAME_SAMPLES; // 80ms
+const RETRY_MIN_TRIMMED_SAMPLES: usize = 16 * RETRY_FRAME_SAMPLES; // 320ms
+const RETRY_MIN_ACTIVE_RMS: f32 = 0.015;
+const RETRY_THRESHOLD_RATIO: f32 = 0.15;
+const RETRY_THRESHOLD_FLOOR: f32 = 0.008;
+const RETRY_HOT_PEAK: f32 = 0.95;
+const RETRY_HOT_SCALE: f32 = 0.7;
 
 pub struct ParakeetOrtEngine {
     model_dir: PathBuf,
@@ -124,7 +134,23 @@ impl ParakeetOrtEngine {
                 *guard = Some(model);
             }
             let model = guard.as_mut().expect("parakeet model initialized");
-            model.infer_pcm(&pcm)
+            let mut text = model.infer_pcm(&pcm)?;
+            if text.trim().is_empty()
+                && rms_energy(&pcm) >= RETRY_MIN_ACTIVE_RMS
+                && let Some(retry_pcm) = trim_silence_for_parakeet_retry(&pcm)
+            {
+                let retry_text = model.infer_pcm(&retry_pcm)?;
+                info!(
+                    original_samples = pcm.len(),
+                    retry_samples = retry_pcm.len(),
+                    recovered = !retry_text.trim().is_empty(),
+                    "parakeet empty-transcript retry"
+                );
+                if !retry_text.trim().is_empty() {
+                    text = retry_text;
+                }
+            }
+            Ok(text)
         })
         .await
         .map_err(|e| SttError::Inference(format!("parakeet worker panicked: {e}")))??;
@@ -160,6 +186,8 @@ impl LoadedParakeet {
                 .map_err(|e| SttError::Inference(format!("ort session builder: {e}")))?
                 .with_intra_threads(threads)
                 .map_err(|e| SttError::Inference(format!("ort threads: {e}")))?
+                .with_config_entry("session.x64quantprecision", "1")
+                .map_err(|e| SttError::Inference(format!("ort config entry: {e}")))?
                 .commit_from_file(path)
                 .map_err(|e| SttError::Inference(format!("load {}: {e}", path.display())))
         };
@@ -427,6 +455,47 @@ pub fn detokenize_sentencepiece(vocab: &[String], token_ids: &[usize]) -> String
         .join(" ")
 }
 
+fn trim_silence_for_parakeet_retry(pcm: &[f32]) -> Option<Vec<f32>> {
+    if pcm.is_empty() {
+        return None;
+    }
+
+    let frame_rms: Vec<f32> = pcm.chunks(RETRY_FRAME_SAMPLES).map(rms_energy).collect();
+    let max_frame_rms = frame_rms.iter().copied().fold(0.0f32, f32::max);
+    if max_frame_rms < RETRY_MIN_ACTIVE_RMS {
+        return None;
+    }
+
+    let threshold = (max_frame_rms * RETRY_THRESHOLD_RATIO).max(RETRY_THRESHOLD_FLOOR);
+    let first_active = frame_rms.iter().position(|&r| r >= threshold)?;
+    let last_active = frame_rms.iter().rposition(|&r| r >= threshold)?;
+
+    let start_sample = (first_active.saturating_sub(RETRY_PAD_FRAMES) * RETRY_FRAME_SAMPLES)
+        .min(pcm.len());
+    let end_sample = ((last_active + 1 + RETRY_PAD_FRAMES) * RETRY_FRAME_SAMPLES).min(pcm.len());
+
+    let trimmed = &pcm[start_sample..end_sample];
+    let trimmed_meaningfully = pcm.len().saturating_sub(trimmed.len()) >= RETRY_MIN_SAVINGS_SAMPLES
+        && trimmed.len() >= RETRY_MIN_TRIMMED_SAMPLES;
+
+    let peak_abs = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    let is_hot = peak_abs > RETRY_HOT_PEAK;
+
+    let selected = if trimmed_meaningfully {
+        trimmed
+    } else if is_hot {
+        pcm
+    } else {
+        return None;
+    };
+
+    if is_hot {
+        Some(selected.iter().map(|&s| s * RETRY_HOT_SCALE).collect())
+    } else {
+        Some(selected.to_vec())
+    }
+}
+
 fn argmax(values: &[f32]) -> usize {
     let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
@@ -437,4 +506,77 @@ fn argmax(values: &[f32]) -> usize {
         }
     }
     best_idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine_samples(len: usize, amplitude: f32) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (2.0 * std::f32::consts::PI * 440.0 * t).sin() * amplitude
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parakeet_retry_trims_leading_and_trailing_silence_with_padding() {
+        // 25 silence frames (500ms) + 50 active frames (1000ms) + 25 silence frames (500ms)
+        let mut pcm = vec![0.0f32; 25 * RETRY_FRAME_SAMPLES];
+        pcm.extend(sine_samples(50 * RETRY_FRAME_SAMPLES, 0.2));
+        pcm.extend(vec![0.0f32; 25 * RETRY_FRAME_SAMPLES]);
+
+        let trimmed =
+            trim_silence_for_parakeet_retry(&pcm).expect("should trim leading/trailing silence");
+        // Expect 50 active frames + 4 leading pad frames + 4 trailing pad frames = 58 frames
+        assert_eq!(trimmed.len(), 58 * RETRY_FRAME_SAMPLES);
+        // Leading/trailing 4 frames are preserved silence, active interior is unscaled
+        assert!(trimmed[..RETRY_PAD_FRAMES * RETRY_FRAME_SAMPLES]
+            .iter()
+            .all(|&s| s == 0.0));
+        let peak = trimmed.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!((peak - 0.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn parakeet_retry_returns_none_on_pure_silence() {
+        let zeros = vec![0.0f32; 16_000];
+        assert!(trim_silence_for_parakeet_retry(&zeros).is_none());
+
+        let quiet = sine_samples(16_000, 0.005);
+        assert!(trim_silence_for_parakeet_retry(&quiet).is_none());
+    }
+
+    #[test]
+    fn parakeet_retry_scales_hot_clipped_audio() {
+        // Hot audio across the entire clip (no silence to trim), peak ~0.99
+        let hot = sine_samples(16_000, 0.99);
+        let retried =
+            trim_silence_for_parakeet_retry(&hot).expect("hot audio should get a scaled retry");
+        assert_eq!(retried.len(), hot.len());
+        let peak = retried.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            (peak - 0.99 * RETRY_HOT_SCALE).abs() < 0.01,
+            "expected peak ~{}, got {}",
+            0.99 * RETRY_HOT_SCALE,
+            peak
+        );
+
+        // Hot audio with leading/trailing silence should both trim and scale
+        let mut padded_hot = vec![0.0f32; 20 * RETRY_FRAME_SAMPLES];
+        padded_hot.extend(sine_samples(40 * RETRY_FRAME_SAMPLES, 1.0));
+        padded_hot.extend(vec![0.0f32; 20 * RETRY_FRAME_SAMPLES]);
+        let retried_padded = trim_silence_for_parakeet_retry(&padded_hot)
+            .expect("padded hot audio should trim and scale");
+        assert_eq!(retried_padded.len(), 48 * RETRY_FRAME_SAMPLES);
+        let padded_peak = retried_padded.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            (padded_peak - RETRY_HOT_SCALE).abs() < 0.01,
+            "expected peak ~{}, got {}",
+            RETRY_HOT_SCALE,
+            padded_peak
+        );
+    }
 }

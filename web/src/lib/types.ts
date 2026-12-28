@@ -238,10 +238,30 @@ export interface VoiceCaptureSnapshot {
   replyMessage: LockedReplyMessageSnapshot | null;
   hardPinnedSession: RoutableSession | null;
   pinnedDispatchTarget: RoutableSession | null;
+  pinnedDispatchTargetIsAuto?: boolean;
+  pinnedDispatchTargetSetAt?: number | null;
   stickyTarget: StickyTarget | null;
   stickySession: RoutableSession | null;
   capturedAt: number;
   liveTargetOverrideSession?: RoutableSession | null;
+}
+
+/**
+ * Returns true when `pinned` is only an automatic Chat-thread pin (not an explicit user pill pin
+ * or hard pin) and a fresher 5m `sticky` target is active for a different peer.
+ */
+export function isAutoPinSupersededBySticky(
+  pinned: RoutableSession | null | undefined,
+  pinnedIsAuto: boolean | undefined,
+  pinnedSetAt: number | null | undefined,
+  sticky: StickyTarget | null | undefined,
+): boolean {
+  if (!pinned || !pinnedIsAuto || !sticky) return false;
+  if (sticky.peer === pinned.peer) return false;
+  if (typeof pinnedSetAt === 'number' && Number.isFinite(pinnedSetAt)) {
+    return sticky.setAt >= pinnedSetAt;
+  }
+  return true;
 }
 
 /**

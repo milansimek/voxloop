@@ -538,20 +538,20 @@ describe('VoxLoopStore chat auto-follow toggles', () => {
 });
 
 describe('Voice "Switch chat <name>" interception', () => {
-  it('PttController intercepts "Switch chat Scotty.", calls /dispatch/match and onSwitchChat, and never sends dispatch or reply', async () => {
-    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+  it('PttController intercepts "Switch chat Beacon.", calls /dispatch/match and onSwitchChat, and never sends dispatch or reply', async () => {
+    const beacon = makeSession('beacon', { nickname: 'Beacon', title: 'Beacon Agent' });
     mockHandlers.transcribe = async () => ({
-      text: 'Switch chat Scotty.',
+      text: 'Switch chat Beacon.',
       inference_ms: 28,
       duration_ms: 850,
       language: 'en',
     });
     mockHandlers.matchDispatch = async (body) => {
-      assert.equal(body.transcript, 'Scotty');
+      assert.equal(body.transcript, 'send to Beacon: switch');
       return {
-        matched: { session: scotty, score: 130, reason: 'nickname match' },
-        candidates: [{ session: scotty, score: 130, reason: 'nickname match' }],
-        cleaned_body: 'Scotty',
+        matched: { session: beacon, score: 130, reason: 'nickname match' },
+        candidates: [{ session: beacon, score: 130, reason: 'nickname match' }],
+        cleaned_body: 'switch',
         explicit_address: true,
         routed_by: 'rules',
       };
@@ -576,8 +576,8 @@ describe('Voice "Switch chat <name>" interception', () => {
       }),
       canCommitReply: () => true,
       onNotice: (text, tone) => notices.push({ text, tone }),
-      getSessions: () => [makeSession('session-a'), scotty],
-      refreshSessions: async () => [makeSession('session-a'), scotty],
+      getSessions: () => [makeSession('session-a'), beacon],
+      refreshSessions: async () => [makeSession('session-a'), beacon],
       canRecord: () => true,
       onBeforeRecord: () => {},
       onCommitReply: async () => {
@@ -601,11 +601,15 @@ describe('Voice "Switch chat <name>" interception', () => {
     assert.equal(ptt.phase, 'idle');
     assert.equal(ptt.lockedCapture, null);
     assert.equal(switchedSessions.length, 1);
-    assert.equal(switchedSessions[0].peer, 'scotty');
+    assert.equal(switchedSessions[0].peer, 'beacon');
     assert.equal(replyCalls, 0);
     assert.equal(dispatchCalls, 0);
     assert.equal(
-      fetchLog.some((req) => req.url.includes('/dispatch/match') && req.body?.transcript === 'Scotty'),
+      fetchLog.some(
+        (req) =>
+          req.url.includes('/dispatch/match') &&
+          req.body?.transcript === 'send to Beacon: switch',
+      ),
       true,
     );
     assert.equal(
@@ -687,41 +691,123 @@ describe('Voice "Switch chat <name>" interception', () => {
     ptt.destroy();
   });
 
-  it('VoxLoopStore Hands-Free pipeline intercepts "Switch chat Scotty.", opens Chat view, pins sticky target, and never dispatches', async () => {
-    const scotty = makeSession('scotty', { nickname: 'Scotty', title: 'Scotty Agent' });
+  it('VoxLoopStore Hands-Free pipeline intercepts "Switch chat Beacon.", opens Chat view, pins sticky target, and never dispatches', async () => {
+    const beacon = makeSession('beacon', { nickname: 'Beacon', title: 'Beacon Agent' });
     mockHandlers.transcribe = async () => ({
-      text: 'hey voxloop, switch chat Scotty.',
+      text: 'hey voxloop, switch chat Beacon.',
       inference_ms: 30,
       duration_ms: 900,
       language: 'en',
     });
     mockHandlers.matchDispatch = async (body) => {
-      assert.equal(body.transcript, 'Scotty');
+      assert.equal(body.transcript, 'send to Beacon: switch');
       return {
-        matched: { session: scotty, score: 130, reason: 'nickname match' },
-        candidates: [{ session: scotty, score: 130, reason: 'nickname match' }],
-        cleaned_body: 'Scotty',
+        matched: { session: beacon, score: 130, reason: 'nickname match' },
+        candidates: [{ session: beacon, score: 130, reason: 'nickname match' }],
+        cleaned_body: 'switch',
         explicit_address: true,
         routed_by: 'rules',
       };
     };
-    mockHandlers.sessions = async () => [makeSession('session-a'), scotty];
+    mockHandlers.sessions = async () => [makeSession('session-a'), beacon];
 
     const store = new VoxLoopStore();
-    store.sessions = [makeSession('session-a'), scotty];
+    store.sessions = [makeSession('session-a'), beacon];
     assert.equal(store.viewMode, 'inbox');
 
     store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
     await flushMicrotasks(15);
 
     assert.equal(store.viewMode, 'chat');
-    assert.equal(store.activeThreadPeer, 'scotty');
-    assert.equal(store.stickyTarget?.peer, 'scotty');
-    assert.equal(store.toast?.text, 'Switched chat to Scotty');
+    assert.equal(store.activeThreadPeer, 'beacon');
+    assert.equal(store.stickyTarget?.peer, 'beacon');
+    assert.equal(store.toast?.text, 'Switched chat to Beacon');
     assert.equal(
       fetchLog.some((req) => req.url.endsWith('/dispatch/send') || req.url.includes('/reply')),
       false,
     );
+    store.destroy();
+  });
+
+  it('wraps short/fuzzy switch-chat queries ("ops", "Etlas", "box loop") and open/show/go-to session|tab|thread in Explicit mode', async () => {
+    const ops = makeSession('agy-ops', { nickname: 'Ops', title: 'Ops Agent' });
+    const voxloop = makeSession('voxloop', { title: 'VoxLoop' });
+    const matchedQueries = [];
+
+    mockHandlers.sessions = async () => [ops, voxloop];
+    mockHandlers.matchDispatch = async (body) => {
+      matchedQueries.push(body.transcript);
+      if (body.transcript === 'send to ops: switch') {
+        return {
+          matched: { session: ops, score: 120, reason: 'explicit' },
+          candidates: [{ session: ops, score: 120, reason: 'explicit' }],
+          cleaned_body: 'switch',
+          explicit_address: true,
+          routed_by: 'rules',
+        };
+      }
+      if (body.transcript === 'send to box loop: switch') {
+        return {
+          matched: { session: voxloop, score: 115, reason: 'explicit' },
+          candidates: [{ session: voxloop, score: 115, reason: 'explicit' }],
+          cleaned_body: 'switch',
+          explicit_address: true,
+          routed_by: 'rules',
+        };
+      }
+      return {
+        matched: null,
+        candidates: [],
+        cleaned_body: body.transcript,
+        explicit_address: false,
+        routed_by: 'none',
+      };
+    };
+
+    const store = new VoxLoopStore();
+    store.sessions = [ops, voxloop];
+
+    // Hands-Free: "Open session ops." -> sends "send to ops: switch"
+    mockHandlers.transcribe = async () => ({
+      text: 'Open session ops.',
+      inference_ms: 20,
+      duration_ms: 650,
+      language: 'en',
+    });
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+    assert.equal(store.activeThreadPeer, 'agy-ops');
+
+    // PTT: "Show thread box loop." -> sends "send to box loop: switch"
+    const switched = [];
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => store.captureVoiceTarget(),
+      canCommitReply: () => true,
+      getSessions: () => store.sessions,
+      refreshSessions: async () => store.sessions,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => true,
+      onCommitDispatch: async () => true,
+      onSwitchChat: (s) => switched.push(s),
+    });
+    mockHandlers.transcribe = async () => ({
+      text: 'Show thread box loop.',
+      inference_ms: 20,
+      duration_ms: 650,
+      language: 'en',
+    });
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(15);
+
+    assert.deepEqual(matchedQueries, ['send to ops: switch', 'send to box loop: switch']);
+    assert.equal(switched.length, 1);
+    assert.equal(switched[0].peer, 'voxloop');
+    ptt.destroy();
     store.destroy();
   });
 });
@@ -1961,5 +2047,228 @@ describe('Playback-synced chatFollowIncoming', () => {
     } finally {
       store.destroy();
     }
+  });
+});
+
+describe('Stale Chat auto-pin vs fresher 5m sticky switch', () => {
+  it('honors fresher 5m sticky over old Chat auto-pin in Hands-Free and PTT when chatFollowOutgoing is false, while clicking a Chat thread switches target cleanly', async () => {
+    const alpha = makeSession('agent-alpha', { title: 'Alpha' });
+    const beta = makeSession('agent-beta', { title: 'Beta' });
+    const gamma = makeSession('agent-gamma', { title: 'Gamma' });
+    mockHandlers.sessions = async () => [alpha, beta, gamma];
+
+    const store = new VoxLoopStore();
+    store.sessions = [alpha, beta, gamma];
+    store.updateSettings({ chatFollowOutgoing: false });
+    store.openChatView('agent-alpha');
+    assert.equal(store.activeThreadPeer, 'agent-alpha');
+
+    // 1. User switches via explicit voice to Beta while Chat Alpha stays open
+    mockHandlers.transcribe = async () => ({
+      text: 'Beta, run the tests.',
+      inference_ms: 20,
+      duration_ms: 700,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: { session: beta, score: 150, reason: 'explicit' },
+      candidates: [{ session: beta, score: 150, reason: 'explicit' }],
+      address_phrase: 'Beta',
+      cleaned_body: 'run the tests.',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+
+    assert.equal(store.activeThreadPeer, 'agent-alpha', 'chat stays on Alpha when chatFollowOutgoing=false');
+    assert.equal(store.stickyTarget?.peer, 'agent-beta');
+
+    // 2. Unaddressed Hands-Free follow-up must stay on fresher sticky Beta, NOT snap back to Alpha
+    fetchLog = [];
+    mockHandlers.transcribe = async () => ({
+      text: 'Now check the logs.',
+      inference_ms: 20,
+      duration_ms: 700,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'Now check the logs.',
+      explicit_address: false,
+      routed_by: 'none',
+    });
+    const hfSnap = store.beginHandsFreeSpeech();
+    assert.equal(store.liveTargetPeer, 'agent-beta', 'live target preview should show fresher sticky Beta');
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }), hfSnap);
+    await flushMicrotasks(15);
+
+    let dispatches = fetchLog.filter((r) => r.url.endsWith('/dispatch/send'));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].body.peer, 'agent-beta');
+    assert.equal(dispatches[0].body.text, 'Now check the logs.');
+
+    // 3. Unaddressed PTT follow-up must ALSO honor fresher sticky Beta instead of snapping back to Alpha
+    fetchLog = [];
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => store.captureVoiceTarget(),
+      canCommitReply: () => false,
+      getSessions: () => store.sessions,
+      refreshSessions: async () => store.sessions,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => false,
+      onCommitDispatch: async (target, text, opts) => store.dispatchToSession(target, text, opts),
+    });
+    mockHandlers.transcribe = async () => ({
+      text: 'And restart the worker.',
+      inference_ms: 20,
+      duration_ms: 700,
+      language: 'en',
+    });
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(15);
+
+    dispatches = fetchLog.filter((r) => r.url.endsWith('/dispatch/send'));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].body.peer, 'agent-beta');
+    assert.equal(dispatches[0].body.text, 'And restart the worker.');
+
+    // 4. User explicitly clicks Chat Gamma (and then Alpha) -> subsequent unaddressed speech routes to clicked chat!
+    store.selectChatSession('agent-gamma');
+    assert.equal(store.stickyTarget, null, 'clicking another chat thread clears conflicting sticky');
+    fetchLog = [];
+    mockHandlers.transcribe = async () => ({
+      text: 'Status update please.',
+      inference_ms: 20,
+      duration_ms: 700,
+      language: 'en',
+    });
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+
+    dispatches = fetchLog.filter((r) => r.url.endsWith('/dispatch/send'));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].body.peer, 'agent-gamma');
+    assert.equal(dispatches[0].body.text, 'Status update please.');
+
+    // Clicking back to Alpha after talking to Gamma -> PTT routes to Alpha
+    ptt.destroy();
+    const ptt2 = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => store.captureVoiceTarget(),
+      canCommitReply: () => false,
+      getSessions: () => store.sessions,
+      refreshSessions: async () => store.sessions,
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => false,
+      onCommitDispatch: async (target, text, opts) => store.dispatchToSession(target, text, opts),
+    });
+    store.selectChatSession('agent-alpha');
+    fetchLog = [];
+    mockHandlers.transcribe = async () => ({
+      text: 'Back to alpha now.',
+      inference_ms: 20,
+      duration_ms: 700,
+      language: 'en',
+    });
+    await ptt2.startExternal();
+    ptt2.stopExternal();
+    await flushMicrotasks(15);
+
+    dispatches = fetchLog.filter((r) => r.url.endsWith('/dispatch/send'));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].body.peer, 'agent-alpha');
+    assert.equal(dispatches[0].body.text, 'Back to alpha now.');
+
+    ptt2.destroy();
+    store.destroy();
+  });
+
+  it('keeps explicit user pill pin taking precedence over sticky while letting fresher sticky beat auto-pin in direct PttController snapshots', async () => {
+    const alpha = makeSession('agent-alpha', { title: 'Alpha' });
+    const beta = makeSession('agent-beta', { title: 'Beta' });
+    mockHandlers.sessions = async () => [alpha, beta];
+
+    const store = new VoxLoopStore();
+    store.sessions = [alpha, beta];
+    store.setPinnedDispatchTarget(alpha); // explicit user pill pin (NOT auto-pin)
+    store.setStickyTarget('agent-beta', 'voxloop', 'Beta');
+
+    mockHandlers.transcribe = async () => ({
+      text: 'Keep going on alpha.',
+      inference_ms: 20,
+      duration_ms: 600,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = async () => ({
+      matched: null,
+      candidates: [],
+      cleaned_body: 'Keep going on alpha.',
+      explicit_address: false,
+      routed_by: 'none',
+    });
+
+    // Explicit pill pin still beats sticky in Hands-Free
+    store.enqueueHandsFreeUtterance(new Blob([new Uint8Array(64)], { type: 'audio/wav' }));
+    await flushMicrotasks(15);
+    let dispatches = fetchLog.filter((r) => r.url.endsWith('/dispatch/send'));
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].body.peer, 'agent-alpha');
+
+    // Direct PttController snapshot with pinnedDispatchTargetIsAuto=true + fresher sticky -> routes to sticky Beta
+    const pttCommitted = [];
+    const now = Date.now();
+    const ptt = new PttController({
+      getBaseUrl: () => 'http://127.0.0.1:8787',
+      getPreviewSecs: () => 0,
+      getStripFillers: () => true,
+      captureVoiceTarget: () => ({
+        composerMode: 'dispatch',
+        replyMessage: null,
+        hardPinnedSession: null,
+        pinnedDispatchTarget: alpha,
+        pinnedDispatchTargetIsAuto: true,
+        pinnedDispatchTargetSetAt: now - 30_000,
+        stickyTarget: {
+          peer: 'agent-beta',
+          source: 'voxloop',
+          label: 'Beta',
+          setAt: now - 5_000,
+          expiresAt: now + 295_000,
+        },
+        stickySession: beta,
+        capturedAt: now,
+      }),
+      canCommitReply: () => false,
+      getSessions: () => [alpha, beta],
+      refreshSessions: async () => [alpha, beta],
+      canRecord: () => true,
+      onBeforeRecord: () => {},
+      onCommitReply: async () => false,
+      onCommitDispatch: async (target, text, opts) => {
+        pttCommitted.push({ peer: target.peer, text, routingNote: opts?.routingNote });
+        return true;
+      },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await flushMicrotasks(15);
+
+    assert.deepEqual(pttCommitted, [
+      { peer: 'agent-beta', text: 'Keep going on alpha.', routingNote: '5m lock' },
+    ]);
+
+    ptt.destroy();
+    store.destroy();
   });
 });

@@ -542,7 +542,7 @@ describe('Recording-start reply target locking', () => {
       mode: 'notify',
       agent_peer: 'claude-main-ws',
       session_title: 'Claude Main',
-      created_at: '2026-12-18T22:26:21.979Z',
+      created_at: new Date(Date.now() - 5_000).toISOString(),
     });
     store.messages = [msgClaude];
     store.selectedMessageId = msgClaude.id;
@@ -570,7 +570,7 @@ describe('Recording-start reply target locking', () => {
       mode: 'notify',
       agent_peer: 'agy-scratch-8d03',
       session_title: 'Agy Scratch',
-      created_at: '2026-12-18T22:26:33.049Z',
+      created_at: new Date().toISOString(),
     });
     store.applyStreamEvent({ type: 'message_created', message: msgAgy, unread_count: 2 });
     store.applyStreamEvent({
@@ -1410,13 +1410,16 @@ describe('Recording-start reply target locking', () => {
     );
   });
 
-  it('still allows manual PTT reply to an explicitly selected stale notify card when no sticky is active', async () => {
+  it('applies 60s freshness gate to stale notify cards in PTT (routes as dispatch instead of hijacking), while keeping waiting ask cards eligible regardless of age', async () => {
     const { store, ptt } = wireStoreAndPtt(0);
     const staleSession = makeSession('agent-stale', { title: 'Agent Stale' });
-    store.sessions = [staleSession];
+    const defaultSession = makeSession('voxloop', { title: 'VoxLoop' });
+    store.sessions = [staleSession, defaultSession];
+    store.defaultDispatchTarget = 'voxloop';
 
+    // 1. Stale (>60s) notify in Inbox: PTT must NOT reply to the stale notify; routes via normal dispatch
     const staleNotify = makeMessage({
-      id: 'msg-manual-stale',
+      id: 'msg-ptt-stale-notify',
       mode: 'notify',
       agent_peer: 'agent-stale',
       session_title: 'Agent Stale',
@@ -1427,7 +1430,7 @@ describe('Recording-start reply target locking', () => {
 
     let capturedMatchBody = null;
     mockHandlers.transcribe = () => ({
-      text: 'Thanks, noted',
+      text: 'Check the staging build',
       inference_ms: 22,
       duration_ms: 800,
       language: 'en',
@@ -1435,28 +1438,192 @@ describe('Recording-start reply target locking', () => {
     mockHandlers.matchDispatch = (body) => {
       capturedMatchBody = body;
       return {
-        matched: null,
+        matched: { session: defaultSession, score: 60, reason: 'default session' },
         candidates: [],
         cleaned_body: body.transcript,
         explicit_address: false,
+        routed_by: 'default',
       };
     };
     mockHandlers.sessions = () => store.sessions;
-    mockHandlers.reply = (msgId, body) => ({
-      message: { ...staleNotify, id: msgId, status: 'replied', reply_text: body.text },
-    });
 
     await ptt.startExternal();
     ptt.stopExternal();
     await waitUntil(() => ptt.phase === 'idle');
 
     assert.equal(capturedMatchBody?.active_notify_peer, undefined);
+    assert.equal(fetchLog.filter((c) => c.url.includes('/reply')).length, 0);
+    const dispatchCalls = fetchLog.filter((c) => c.url.endsWith('/dispatch/send'));
+    assert.equal(dispatchCalls.length, 1);
+    assert.equal(dispatchCalls[0].body.peer, 'voxloop');
+    assert.equal(dispatchCalls[0].body.text, 'Check the staging build');
+
+    // 2. Waiting `ask` message > 60s old (10m old) MUST STILL stay eligible as PTT reply target
+    ptt.destroy();
+    store.destroy();
+    const { store: storeAsk, ptt: pttAsk } = wireStoreAndPtt(0);
+    storeAsk.sessions = [staleSession, defaultSession];
+    storeAsk.defaultDispatchTarget = 'voxloop';
+    fetchLog = [];
+    const oldAsk = makeMessage({
+      id: 'msg-ptt-old-ask',
+      mode: 'ask',
+      agent_peer: 'agent-stale',
+      session_title: 'Agent Stale',
+      created_at: new Date(Date.now() - 600_000).toISOString(),
+    });
+    storeAsk.messages = [oldAsk];
+    storeAsk.selectMessage(oldAsk.id);
+
+    mockHandlers.transcribe = () => ({
+      text: 'Yes, approve it',
+      inference_ms: 22,
+      duration_ms: 700,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = (body) => ({
+      matched: { session: defaultSession, score: 60, reason: 'default session' },
+      candidates: [],
+      cleaned_body: body.transcript,
+      explicit_address: false,
+      routed_by: 'default',
+    });
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...oldAsk, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    await pttAsk.startExternal();
+    pttAsk.stopExternal();
+    await waitUntil(() => pttAsk.phase === 'idle');
+
+    const askReplyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    assert.equal(askReplyCalls.length, 1);
+    assert.match(askReplyCalls[0].url, /\/messages\/msg-ptt-old-ask\/reply$/);
+    assert.equal(askReplyCalls[0].body.text, 'Yes, approve it');
+
+    // 3. Fresh (<=60s) notify in Inbox STILL replies cleanly via PTT when unaddressed
+    pttAsk.destroy();
+    storeAsk.destroy();
+    const { store: storeFresh, ptt: pttFresh } = wireStoreAndPtt(0);
+    storeFresh.sessions = [staleSession, defaultSession];
+    storeFresh.defaultDispatchTarget = 'voxloop';
+    fetchLog = [];
+    const freshNotify = makeMessage({
+      id: 'msg-ptt-fresh-notify',
+      mode: 'notify',
+      agent_peer: 'agent-stale',
+      session_title: 'Agent Stale',
+      created_at: new Date(Date.now() - 10_000).toISOString(),
+    });
+    storeFresh.messages = [freshNotify];
+    storeFresh.selectMessage(freshNotify.id);
+
+    mockHandlers.transcribe = () => ({
+      text: 'Thanks, noted',
+      inference_ms: 22,
+      duration_ms: 700,
+      language: 'en',
+    });
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...freshNotify, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    await pttFresh.startExternal();
+    pttFresh.stopExternal();
+    await waitUntil(() => pttFresh.phase === 'idle');
+
+    const freshReplyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
+    assert.equal(freshReplyCalls.length, 1);
+    assert.match(freshReplyCalls[0].url, /\/messages\/msg-ptt-fresh-notify\/reply$/);
+    assert.equal(freshReplyCalls[0].body.text, 'Thanks, noted');
+
+    pttFresh.destroy();
+    storeFresh.destroy();
+  });
+
+  it('strips spoken same-peer explicit name prefix in PTT reply mode (matching Hands-Free and Android)', async () => {
+    const { store, ptt } = wireStoreAndPtt(0);
+    const voxloopSession = makeSession('voxloop', { title: 'VoxLoop' });
+    store.sessions = [voxloopSession];
+
+    // 1. Waiting `ask` from voxloop + explicit same-peer prefix ("VoxLoop. So I'm thinking...")
+    const askMsg = makeMessage({
+      id: 'msg-same-peer-ask',
+      mode: 'ask',
+      agent_peer: 'voxloop',
+      session_title: 'VoxLoop',
+      created_at: new Date(Date.now() - 15_000).toISOString(),
+    });
+    store.messages = [askMsg];
+    store.selectedMessageId = askMsg.id;
+
+    mockHandlers.transcribe = () => ({
+      text: "VoxLoop. So I'm thinking we should deploy.",
+      inference_ms: 24,
+      duration_ms: 1100,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: { session: voxloopSession, score: 150, reason: 'explicit' },
+      candidates: [{ session: voxloopSession, score: 150, reason: 'explicit' }],
+      address_phrase: 'VoxLoop',
+      cleaned_body: "So I'm thinking we should deploy.",
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+    mockHandlers.sessions = () => store.sessions;
+    mockHandlers.reply = (msgId, body) => ({
+      message: { ...askMsg, id: msgId, status: 'replied', reply_text: body.text },
+    });
+
+    await ptt.startExternal();
+    ptt.stopExternal();
+    await waitUntil(() => ptt.phase === 'idle');
+
     const replyCalls = fetchLog.filter((c) => c.url.includes('/reply'));
     assert.equal(replyCalls.length, 1);
-    assert.match(replyCalls[0].url, /\/messages\/msg-manual-stale\/reply$/);
-    assert.equal(replyCalls[0].body.text, 'Thanks, noted');
+    assert.match(replyCalls[0].url, /\/messages\/msg-same-peer-ask\/reply$/);
+    assert.equal(replyCalls[0].body.text, "So I'm thinking we should deploy.");
+    assert.equal(fetchLog.filter((c) => c.url.endsWith('/dispatch/send')).length, 0);
 
+    // 2. Fresh `notify` from voxloop + explicit same-peer prefix with preview countdown enabled
     ptt.destroy();
+    const { store: store2, ptt: pttPreview } = wireStoreAndPtt(3);
+    store2.sessions = [voxloopSession];
+    const notifyMsg = makeMessage({
+      id: 'msg-same-peer-notify',
+      mode: 'notify',
+      agent_peer: 'voxloop',
+      session_title: 'VoxLoop',
+      created_at: new Date(Date.now() - 10_000).toISOString(),
+    });
+    store2.messages = [notifyMsg];
+    store2.selectedMessageId = notifyMsg.id;
+
+    mockHandlers.transcribe = () => ({
+      text: 'VoxLoop, got it thanks.',
+      inference_ms: 20,
+      duration_ms: 800,
+      language: 'en',
+    });
+    mockHandlers.matchDispatch = () => ({
+      matched: { session: voxloopSession, score: 150, reason: 'explicit' },
+      candidates: [{ session: voxloopSession, score: 150, reason: 'explicit' }],
+      address_phrase: 'VoxLoop',
+      cleaned_body: 'got it thanks.',
+      explicit_address: true,
+      routed_by: 'rules',
+    });
+
+    await pttPreview.startExternal();
+    pttPreview.stopExternal();
+    await waitUntil(() => pttPreview.phase === 'preview');
+
+    assert.equal(pttPreview.previewMode, 'reply');
+    assert.equal(pttPreview.previewText, 'got it thanks.');
+
+    pttPreview.destroy();
+    store2.destroy();
     store.destroy();
   });
 });

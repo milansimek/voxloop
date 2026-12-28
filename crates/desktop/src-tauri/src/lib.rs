@@ -699,12 +699,42 @@ pub struct ScreenshotResponse {
 
 const SCREENSHOT_HIDE_SETTLE_MS: u64 = 220;
 
+/// Decide whether `"main"` should be temporarily hidden (and later restored) during a screenshot.
+///
+/// - Never hides `"main"` if it is already hidden or for full-screen / monitor / clipboard modes.
+/// - Always hides `"main"` in `WindowMode::Popover` (it is always-on-top over the active screen
+///   and has a compositor rule restoring its exact anchor).
+/// - In `WindowMode::Floating`, only hides `"main"` when it is currently focused; an unfocused
+///   floating window is left mapped so Wayland compositors preserve its dragged monitor/position.
+fn should_hide_main_window_for_screenshot(
+    mode: ScreenshotMode,
+    window_mode: WindowMode,
+    main_visible: bool,
+    main_focused: bool,
+) -> bool {
+    if !main_visible {
+        return false;
+    }
+    if !matches!(
+        mode,
+        ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow | ScreenshotMode::Region
+    ) {
+        return false;
+    }
+    match window_mode {
+        WindowMode::Popover => true,
+        WindowMode::Floating => main_focused,
+    }
+}
+
 /// Capture a native desktop screenshot (`active_window`, `current_monitor`, `region`, or `clipboard`)
 /// on a blocking worker thread so the UI never freezes.
 ///
-/// When triggered while VoxLoop's own main window is visible for `active_window` or `region`,
-/// the window is briefly hidden for 220 ms so the OS captures the underlying application and
-/// restored immediately after capture completes.
+/// When triggered for `active_window`, `strict_active_window`, or `region` while `"main"` is visible
+/// in Popover mode (or while a Floating `"main"` window itself is focused), the window is briefly
+/// hidden for 220 ms so the OS captures the underlying application and restored immediately after
+/// capture completes. An unfocused Floating window is left untouched so Wayland preserves its
+/// monitor and position.
 #[tauri::command]
 async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotResponse, String> {
     let parsed_mode = match ScreenshotMode::from_str(&mode) {
@@ -714,7 +744,7 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
             return Err(err);
         }
     };
-    let should_hide_main = matches!(
+    let may_hide_main = matches!(
         parsed_mode,
         ScreenshotMode::ActiveWindow | ScreenshotMode::StrictActiveWindow | ScreenshotMode::Region
     );
@@ -727,24 +757,42 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
             | ScreenshotMode::FullDesktop
     );
 
-    let (main_was_visible, hud_was_visible) = if should_hide_main || should_hide_hud {
+    let (main_was_hidden, hud_was_hidden) = if may_hide_main || should_hide_hud {
         let (tx, mut rx) = tauri::async_runtime::channel::<(bool, bool)>(1);
         let app_hide = app.clone();
         if app
             .run_on_main_thread(move || {
-                let main_visible = if should_hide_main {
-                    let visible = app_hide
+                let hid_main = if may_hide_main {
+                    let window_mode = app_hide
+                        .state::<AppState>()
+                        .tray
+                        .lock()
+                        .ok()
+                        .map(|t| t.window_mode)
+                        .unwrap_or(WindowMode::Popover);
+                    let (visible, focused) = app_hide
                         .get_webview_window(tray::MAIN_WINDOW_LABEL)
-                        .and_then(|w| w.is_visible().ok())
-                        .unwrap_or(false);
-                    if visible {
+                        .map(|w| {
+                            (
+                                w.is_visible().unwrap_or(false),
+                                w.is_focused().unwrap_or(false),
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    let hide = should_hide_main_window_for_screenshot(
+                        parsed_mode,
+                        window_mode,
+                        visible,
+                        focused,
+                    );
+                    if hide {
                         tray::hide_window(&app_hide);
                     }
-                    visible
+                    hide
                 } else {
                     false
                 };
-                let hud_visible = if should_hide_hud {
+                let hid_hud = if should_hide_hud {
                     let hud = app_hide.get_webview_window(tray::RECORDING_HUD_WINDOW_LABEL);
                     let visible = hud
                         .as_ref()
@@ -759,7 +807,7 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
                 } else {
                     false
                 };
-                let _ = tx.try_send((main_visible, hud_visible));
+                let _ = tx.try_send((hid_main, hid_hud));
             })
             .is_ok()
         {
@@ -771,7 +819,7 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
         (false, false)
     };
 
-    let hid_any = main_was_visible || hud_was_visible;
+    let hid_any = main_was_hidden || hud_was_hidden;
     let capture_res = tauri::async_runtime::spawn_blocking(move || {
         if hid_any {
             std::thread::sleep(Duration::from_millis(SCREENSHOT_HIDE_SETTLE_MS));
@@ -791,13 +839,13 @@ async fn capture_screenshot(app: AppHandle, mode: String) -> Result<ScreenshotRe
     .await
     .map_err(|e| format!("failed running screenshot capture task: {e}"));
 
-    if main_was_visible || hud_was_visible {
+    if main_was_hidden || hud_was_hidden {
         let app_show = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if main_was_visible {
+            if main_was_hidden {
                 tray::show_window(&app_show);
             }
-            if hud_was_visible {
+            if hud_was_hidden {
                 let hud_still_active = app_show
                     .state::<AppState>()
                     .tray
@@ -1390,7 +1438,84 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_EXTERNAL_URL_CHARS, validate_external_url};
+    use super::{
+        MAX_EXTERNAL_URL_CHARS, ScreenshotMode, WindowMode,
+        should_hide_main_window_for_screenshot, validate_external_url,
+    };
+
+    #[test]
+    fn hides_main_window_for_screenshot_only_when_needed() {
+        let hideable_modes = [
+            ScreenshotMode::ActiveWindow,
+            ScreenshotMode::StrictActiveWindow,
+            ScreenshotMode::Region,
+        ];
+        let non_hideable_modes = [
+            ScreenshotMode::CurrentMonitor,
+            ScreenshotMode::FullDesktop,
+            ScreenshotMode::Clipboard,
+        ];
+
+        // Unfocused Floating window must stay mapped (avoids KDE Wayland monitor jump on hide/show).
+        for mode in hideable_modes.into_iter().chain(non_hideable_modes) {
+            assert!(
+                !should_hide_main_window_for_screenshot(mode, WindowMode::Floating, true, false),
+                "expected unfocused Floating window NOT to hide for {mode:?}"
+            );
+        }
+
+        // Focused Floating window hides for ActiveWindow / StrictActiveWindow / Region only.
+        for mode in hideable_modes {
+            assert!(
+                should_hide_main_window_for_screenshot(mode, WindowMode::Floating, true, true),
+                "expected focused Floating window to hide for {mode:?}"
+            );
+        }
+        for mode in non_hideable_modes {
+            assert!(
+                !should_hide_main_window_for_screenshot(mode, WindowMode::Floating, true, true),
+                "expected focused Floating window NOT to hide for {mode:?}"
+            );
+        }
+
+        // Popover window (always-on-top) hides when visible regardless of focus for hideable modes.
+        for focused in [false, true] {
+            for mode in hideable_modes {
+                assert!(
+                    should_hide_main_window_for_screenshot(
+                        mode,
+                        WindowMode::Popover,
+                        true,
+                        focused
+                    ),
+                    "expected visible Popover window (focused={focused}) to hide for {mode:?}"
+                );
+            }
+            for mode in non_hideable_modes {
+                assert!(
+                    !should_hide_main_window_for_screenshot(
+                        mode,
+                        WindowMode::Popover,
+                        true,
+                        focused
+                    ),
+                    "expected visible Popover window (focused={focused}) NOT to hide for {mode:?}"
+                );
+            }
+        }
+
+        // Already-hidden window never needs hide/restore in any mode.
+        for window_mode in [WindowMode::Popover, WindowMode::Floating] {
+            for focused in [false, true] {
+                for mode in hideable_modes.into_iter().chain(non_hideable_modes) {
+                    assert!(
+                        !should_hide_main_window_for_screenshot(mode, window_mode, false, focused),
+                        "expected hidden window NOT to hide for {mode:?} / {window_mode:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn validates_external_http_urls_only() {

@@ -7,13 +7,15 @@ const TARGET_SAMPLE_RATE = 16000;
 const NATIVE_ANDROID_MIC_SETTLE_MS = 80;
 const PROCESSOR_BUFFER_SIZE = 1024;
 const PRE_ROLL_MS = 420;
+const BARGE_IN_PRE_ROLL_MS = 120;
 const ONSET_MIN_MS = 256;
-const BARGE_IN_ONSET_MIN_MS = 320;
-const BARGE_IN_THRESHOLD_MULT = 1.5;
+const BARGE_IN_ONSET_MIN_MS = 180;
+const BARGE_IN_THRESHOLD_MULT = 1.15;
 const BARGE_IN_MAX_START_THRESHOLD = 0.18;
+const MAX_ONSET_DIP_FRAMES = 1;
 const ONSET_SUBFRAME_COUNT = 4;
-const ONSET_SUBFRAME_MIN_ACTIVE = 3;
-const ONSET_SUBFRAME_RATIO = 0.55;
+const ONSET_SUBFRAME_MIN_ACTIVE = 2;
+const ONSET_SUBFRAME_RATIO = 0.45;
 const ONSET_MAX_CREST_FACTOR = 6.5;
 const ONSET_MIN_ZCR_16K = 0.015;
 const ONSET_MAX_ZCR_16K = 0.36;
@@ -35,10 +37,10 @@ interface SensitivityConfig {
 }
 
 const SENSITIVITY_CONFIG: Record<HandsFreeSensitivity, SensitivityConfig> = {
-  very_low: { absFloor: 0.068, floorMult: 4.8, continueRatio: 0.70 },
-  low: { absFloor: 0.040, floorMult: 3.8, continueRatio: 0.65 },
-  medium: { absFloor: 0.024, floorMult: 2.8, continueRatio: 0.60 },
-  high: { absFloor: 0.012, floorMult: 2.1, continueRatio: 0.56 },
+  very_low: { absFloor: 0.056, floorMult: 4.8, continueRatio: 0.70 },
+  low: { absFloor: 0.034, floorMult: 3.8, continueRatio: 0.65 },
+  medium: { absFloor: 0.018, floorMult: 2.8, continueRatio: 0.60 },
+  high: { absFloor: 0.010, floorMult: 2.1, continueRatio: 0.56 },
 };
 
 function getAudioContextCtor(): typeof AudioContext | null {
@@ -137,7 +139,7 @@ export function isSpeechLikeOnsetFrame(
     return false;
   }
 
-  // 1. Sub-frame steadiness: impulsive clicks only spike 1-2 of 4 sub-frames
+  // 1. Sub-frame steadiness: isolated clicks spike only 1 of 4 sub-frames
   const subLen = Math.floor(samples.length / ONSET_SUBFRAME_COUNT);
   const subThreshold = startThreshold * ONSET_SUBFRAME_RATIO;
   let activeSubFrames = 0;
@@ -461,6 +463,7 @@ export class ContinuousVadEngine {
   private preRollSamples = 0;
   private onsetFrames: Float32Array[] = [];
   private onsetMs = 0;
+  private onsetDipFrames = 0;
   private speechFrames: Float32Array[] = [];
   private speechDurationMs = 0;
   private silenceMs = 0;
@@ -709,12 +712,16 @@ export class ContinuousVadEngine {
 
     if (this.phase === 'listening') {
       if (isSpeechLikeOnsetFrame(frame, rms, startThreshold, this.sampleRate)) {
+        this.onsetDipFrames = 0;
         this.onsetFrames.push(frame);
         this.onsetMs += frameMs;
 
         if (this.onsetMs >= onsetMinMs) {
           this.phase = 'speaking';
-          this.speechFrames = [...this.preRollFrames, ...this.onsetFrames];
+          const keptPreRoll = bargeInGuard
+            ? this.slicePreRollTail(BARGE_IN_PRE_ROLL_MS)
+            : this.preRollFrames;
+          this.speechFrames = [...keptPreRoll, ...this.onsetFrames];
           this.speechDurationMs = this.onsetMs;
           this.speakingMs = this.onsetMs;
           this.silenceMs = 0;
@@ -723,8 +730,13 @@ export class ContinuousVadEngine {
           this.preRollSamples = 0;
           this.onsetFrames = [];
           this.onsetMs = 0;
+          this.onsetDipFrames = 0;
           this.hooks.onSpeechStart?.();
         }
+      } else if (this.onsetFrames.length > 0 && this.onsetDipFrames < MAX_ONSET_DIP_FRAMES) {
+        // Tolerate a single brief consonant/plosive dip during onset confirmation without advancing onsetMs.
+        this.onsetDipFrames += 1;
+        this.onsetFrames.push(frame);
       } else {
         if (this.onsetFrames.length > 0) {
           for (const f of this.onsetFrames) {
@@ -732,6 +744,7 @@ export class ContinuousVadEngine {
           }
           this.onsetFrames = [];
           this.onsetMs = 0;
+          this.onsetDipFrames = 0;
         }
         this.pushPreRollFrame(frame);
         // Adapt ambient noise floor slowly only on quiet background frames while agent is quiet
@@ -814,6 +827,7 @@ export class ContinuousVadEngine {
     this.preRollSamples = 0;
     this.onsetFrames = [];
     this.onsetMs = 0;
+    this.onsetDipFrames = 0;
     this.phase = nextPhase;
 
     if (capturedFrames.length === 0 || totalSpeechMs < MIN_UTTERANCE_MS) {
@@ -847,11 +861,35 @@ export class ContinuousVadEngine {
     }
   }
 
+  private slicePreRollTail(maxMs: number): Float32Array[] {
+    if (this.preRollFrames.length === 0 || maxMs <= 0) {
+      return [];
+    }
+    const maxSamples = Math.floor((this.sampleRate * maxMs) / 1000);
+    if (maxSamples <= 0) {
+      return [];
+    }
+    const kept: Float32Array[] = [];
+    let keptSamples = 0;
+    for (let i = this.preRollFrames.length - 1; i >= 0; i -= 1) {
+      const frame = this.preRollFrames[i];
+      if (keptSamples + frame.length <= maxSamples) {
+        kept.push(frame);
+        keptSamples += frame.length;
+      } else {
+        break;
+      }
+    }
+    kept.reverse();
+    return kept;
+  }
+
   private resetSpeechBuffers(): void {
     this.preRollFrames = [];
     this.preRollSamples = 0;
     this.onsetFrames = [];
     this.onsetMs = 0;
+    this.onsetDipFrames = 0;
     this.speechFrames = [];
     this.speechDurationMs = 0;
     this.speakingMs = 0;

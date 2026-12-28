@@ -116,6 +116,99 @@ function makeQuietFrame(length = 1024) {
   return new Float32Array(length);
 }
 
+/**
+ * Generates an impulsive single-subframe click/pop (e.g. keyboard clack or mouse click):
+ * high peak localized to ~6 ms (96 samples) within a 1024-sample (64 ms) frame so only 1 of 4
+ * subframes has energy.
+ */
+function makeImpulsiveClickFrame(peak = 0.6, length = 1024, sampleRate = 16000) {
+  const out = new Float32Array(length);
+  const burstLen = Math.min(96, Math.floor(length / 8));
+  for (let i = 0; i < burstLen; i += 1) {
+    const env = Math.sin((Math.PI * i) / burstLen);
+    out[32 + i] = peak * env * Math.sin((2 * Math.PI * 1400 * i) / sampleRate);
+  }
+  return out;
+}
+
+/**
+ * Generates a sine frame at a specific frequency and RMS amplitude (useful for testing
+ * sub-100 Hz desk thumps or high-frequency hiss).
+ */
+function makeToneFrame(targetRms, freq, length = 1024, sampleRate = 16000) {
+  const out = new Float32Array(length);
+  const peak = targetRms * Math.SQRT2;
+  for (let i = 0; i < length; i += 1) {
+    out[i] = peak * Math.sin((2 * Math.PI * freq * i) / sampleRate);
+  }
+  return out;
+}
+
+/**
+ * Computes audio duration in milliseconds from a 16 kHz 16-bit mono WAV Blob.
+ */
+function wavDurationMs16k(blob) {
+  const pcmBytes = Math.max(0, blob.size - 44);
+  const samples = pcmBytes / 2;
+  return (samples / 16000) * 1000;
+}
+
+function installFakeMicAudioContext(sampleRate = 16000) {
+  let processorCallback = null;
+
+  class FakeAudioContext {
+    constructor() {
+      this.sampleRate = sampleRate;
+      this.state = 'running';
+      this.destination = {};
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      return Promise.resolve();
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} };
+    }
+    createScriptProcessor() {
+      return {
+        connect() {},
+        disconnect() {},
+        set onaudioprocess(fn) {
+          processorCallback = fn;
+        },
+        get onaudioprocess() {
+          return processorCallback;
+        },
+      };
+    }
+    createGain() {
+      return { gain: { value: 0 }, connect() {}, disconnect() {} };
+    }
+  }
+
+  globalThis.AudioContext = FakeAudioContext;
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => ({
+          getTracks: () => [{ stop() {} }],
+          getAudioTracks: () => [{ addEventListener() {}, stop() {} }],
+        }),
+      },
+    },
+  });
+
+  return {
+    pushFrame(samples) {
+      assert.equal(typeof processorCallback, 'function');
+      processorCallback({ inputBuffer: { getChannelData: () => samples } });
+    },
+  };
+}
+
 async function waitMs(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -123,6 +216,7 @@ async function waitMs(ms) {
 let viteServer;
 let AudioQueue;
 let ContinuousVadEngine;
+let isSpeechLikeOnsetFrame;
 let VoxLoopStore;
 
 describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () => {
@@ -141,6 +235,7 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
     AudioQueue = audioMod.AudioQueue;
     const vadMod = await viteServer.ssrLoadModule('/src/lib/vad.svelte.ts');
     ContinuousVadEngine = vadMod.ContinuousVadEngine;
+    isSpeechLikeOnsetFrame = vadMod.isSpeechLikeOnsetFrame;
     const storeMod = await viteServer.ssrLoadModule('/src/lib/store.svelte.ts');
     VoxLoopStore = storeMod.VoxLoopStore;
   });
@@ -380,59 +475,8 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
     queue.destroy();
   });
 
-  it('ContinuousVadEngine gates agent speech when barge-in is off, and requires stricter threshold & 320ms onset when barge-in is on', async () => {
-    let processorCallback = null;
-
-    class FakeAudioContext {
-      constructor() {
-        this.sampleRate = 16000;
-        this.state = 'running';
-        this.destination = {};
-      }
-      resume() {
-        return Promise.resolve();
-      }
-      close() {
-        return Promise.resolve();
-      }
-      createMediaStreamSource() {
-        return { connect() {}, disconnect() {} };
-      }
-      createScriptProcessor() {
-        const node = {
-          connect() {},
-          disconnect() {},
-          set onaudioprocess(fn) {
-            processorCallback = fn;
-          },
-          get onaudioprocess() {
-            return processorCallback;
-          },
-        };
-        return node;
-      }
-      createGain() {
-        return { gain: { value: 0 }, connect() {}, disconnect() {} };
-      }
-    }
-
-    globalThis.AudioContext = FakeAudioContext;
-    Object.defineProperty(globalThis, 'navigator', {
-      configurable: true,
-      value: {
-        mediaDevices: {
-          getUserMedia: async () => ({
-            getTracks: () => [{ stop() {} }],
-            getAudioTracks: () => [{ addEventListener() {}, stop() {} }],
-          }),
-        },
-      },
-    });
-
-    const pushFrame = (samples) => {
-      assert.equal(typeof processorCallback, 'function');
-      processorCallback({ inputBuffer: { getChannelData: () => samples } });
-    };
+  it('ContinuousVadEngine gates agent speech when barge-in is off, and triggers responsive barge-in (~180-200ms) with 1.15x threshold and 1-frame dip tolerance when on', async () => {
+    const { pushFrame } = installFakeMicAudioContext(16000);
 
     // --- Case 1: Barge-in OFF -> enters echo gate while agent speaks + enforces 450ms cooldown ---
     let agentSpeaking = true;
@@ -469,14 +513,14 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
     assert.equal(speechStarts, 0);
     vadOff.destroy();
 
-    // --- Case 2: Barge-in ON -> stays listening during agent speech, requires >= 1.5x threshold & >= 320ms ---
+    // --- Case 2: Barge-in ON -> responsive 180ms onset + 1.15x threshold + 1-frame consonant dip tolerance ---
     agentSpeaking = true;
     bargeIn = true;
     speechStarts = 0;
 
     const vadOn = new ContinuousVadEngine({
       getSilenceMs: () => 2000,
-      getSensitivity: () => 'medium', // baseStartThreshold = max(0.024, 0.008 * 2.8) = 0.024 -> 1.5x = 0.036
+      getSensitivity: () => 'medium', // startup base = max(0.018, 0.008 * 2.8) = 0.0224 -> 1.15x = 0.02576
       isAgentSpeaking: () => agentSpeaking,
       isBargeInEnabled: () => bargeIn,
       onSpeechStart: () => {
@@ -490,29 +534,256 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
     await vadOn.start();
     assert.equal(vadOn.phase, 'listening', 'barge-in on must stay listening even when agent is speaking');
 
-    // Moderate bleed frame (RMS 0.030): above normal 0.024 threshold, below 1.5x (0.036) barge-in threshold
-    const softBleedFrame = makeSpeechFrame(0.03);
+    // Soft bleed frame (RMS 0.024): above normal 0.0224 threshold, below 1.15x (0.02576) barge-in threshold
+    const softBleedFrame = makeSpeechFrame(0.024);
     for (let i = 0; i < 8; i += 1) {
       pushFrame(softBleedFrame);
     }
-    assert.equal(vadOn.phase, 'listening', 'soft speech/bleed below 1.5x threshold must not trigger barge-in');
+    assert.equal(vadOn.phase, 'listening', 'soft bleed below 1.15x threshold must not trigger barge-in');
     assert.equal(speechStarts, 0);
 
-    // Reset with quiet frame, then send 4 loud frames = 256ms (passes normal 256ms, below 320ms barge-in min)
+    // Normal speaking voice (RMS 0.032) with a 1-frame consonant dip inside the onset window:
+    // 1 speech (64ms) + 1 dip (still 64ms) + 1 speech (128ms) -> not yet >= 180ms;
+    // 3rd speech frame reaches 192ms -> triggers barge-in!
+    const normalVoiceFrame = makeSpeechFrame(0.032);
     pushFrame(makeQuietFrame());
-    for (let i = 0; i < 4; i += 1) {
-      pushFrame(loudFrame);
-    }
-    assert.equal(vadOn.phase, 'listening', '256ms must not yet confirm barge-in (needs 320ms)');
+    pushFrame(makeQuietFrame());
+    pushFrame(normalVoiceFrame); // 64ms
+    pushFrame(makeQuietFrame()); // 1-frame consonant dip (tolerated)
+    pushFrame(normalVoiceFrame); // 128ms
+    assert.equal(vadOn.phase, 'listening', '128ms accumulated speech must not yet confirm barge-in (< 180ms)');
     assert.equal(speechStarts, 0);
 
-    // 5th loud frame reaches 320ms -> confirms barge-in onset!
-    pushFrame(loudFrame);
+    pushFrame(normalVoiceFrame); // 192ms >= 180ms -> barge-in confirmed!
     assert.equal(vadOn.phase, 'speaking');
     assert.equal(speechStarts, 1);
     assert.equal(agentSpeaking, false);
 
+    // Two consecutive non-speech frames must still reset onset rather than accumulating across silence
+    vadOn.cancelCurrentUtterance();
+    // Fresh instance to avoid cancel cooldown
     vadOn.destroy();
+
+    agentSpeaking = true;
+    speechStarts = 0;
+    const vadReset = new ContinuousVadEngine({
+      getSilenceMs: () => 2000,
+      getSensitivity: () => 'medium',
+      isAgentSpeaking: () => agentSpeaking,
+      isBargeInEnabled: () => true,
+      onSpeechStart: () => {
+        speechStarts += 1;
+      },
+      onUtterance: () => {},
+    });
+    await vadReset.start();
+
+    pushFrame(normalVoiceFrame); // 64ms
+    pushFrame(normalVoiceFrame); // 128ms
+    pushFrame(makeQuietFrame()); // dip 1 (tolerated)
+    pushFrame(makeQuietFrame()); // dip 2 -> resets onset!
+    pushFrame(normalVoiceFrame); // fresh 64ms (would have triggered if onset had not reset)
+    assert.equal(vadReset.phase, 'listening', 'two consecutive quiet frames must reset onset accumulator');
+    assert.equal(speechStarts, 0);
+    pushFrame(normalVoiceFrame); // 128ms
+    assert.equal(vadReset.phase, 'listening');
+    pushFrame(normalVoiceFrame); // 192ms -> triggers now
+    assert.equal(vadReset.phase, 'speaking');
+    assert.equal(speechStarts, 1);
+    vadReset.destroy();
+  });
+
+  it('ContinuousVadEngine trims pre-roll to <= 120ms on barge-in while keeping full 420ms pre-roll in quiet-room speech', async () => {
+    // --- 16 kHz sample rate (64 ms/frame) ---
+    {
+      const { pushFrame } = installFakeMicAudioContext(16000);
+      const agentBleedFrame = makeSpeechFrame(0.012); // below startThreshold, accumulates in pre-roll
+      const speechFrame = makeSpeechFrame(0.08);
+
+      // 1) Barge-in utterance: 8 bleed pre-roll frames (512ms) + 3 onset frames (192ms) + 2 speech frames (128ms)
+      let agentSpeaking = true;
+      const bargeInBlobs = [];
+      const vadBargeIn = new ContinuousVadEngine({
+        getSilenceMs: () => 2000,
+        getSensitivity: () => 'medium',
+        isAgentSpeaking: () => agentSpeaking,
+        isBargeInEnabled: () => true,
+        onSpeechStart: () => {
+          agentSpeaking = false;
+        },
+        onUtterance: (blob) => bargeInBlobs.push(blob),
+      });
+      await vadBargeIn.start();
+      for (let i = 0; i < 8; i += 1) {
+        pushFrame(agentBleedFrame);
+      }
+      for (let i = 0; i < 3; i += 1) {
+        pushFrame(speechFrame);
+      }
+      assert.equal(vadBargeIn.phase, 'speaking');
+      pushFrame(speechFrame);
+      pushFrame(speechFrame);
+      assert.equal(vadBargeIn.flushCurrentUtterance(), true);
+      assert.equal(bargeInBlobs.length, 1);
+
+      const bargeInSpeechMs = 5 * 64; // 320ms
+      const bargeInPreRollMs = wavDurationMs16k(bargeInBlobs[0]) - bargeInSpeechMs;
+      assert.ok(
+        bargeInPreRollMs > 0 && bargeInPreRollMs <= 120,
+        `expected barge-in pre-roll in (0, 120] ms, got ${bargeInPreRollMs} ms`,
+      );
+      vadBargeIn.destroy();
+
+      // 2) Quiet-room utterance: 8 pre-roll frames (512ms) + 4 onset frames (256ms) + 1 speech frame (64ms)
+      const quietBlobs = [];
+      const vadQuiet = new ContinuousVadEngine({
+        getSilenceMs: () => 2000,
+        getSensitivity: () => 'medium',
+        isAgentSpeaking: () => false,
+        isBargeInEnabled: () => true,
+        onUtterance: (blob) => quietBlobs.push(blob),
+      });
+      await vadQuiet.start();
+      for (let i = 0; i < 8; i += 1) {
+        pushFrame(makeQuietFrame());
+      }
+      for (let i = 0; i < 4; i += 1) {
+        pushFrame(speechFrame);
+      }
+      assert.equal(vadQuiet.phase, 'speaking');
+      pushFrame(speechFrame);
+      assert.equal(vadQuiet.flushCurrentUtterance(), true);
+      assert.equal(quietBlobs.length, 1);
+
+      const quietSpeechMs = 5 * 64; // 320ms
+      const quietPreRollMs = wavDurationMs16k(quietBlobs[0]) - quietSpeechMs;
+      assert.ok(
+        quietPreRollMs >= 420,
+        `expected quiet-room pre-roll >= 420 ms, got ${quietPreRollMs} ms`,
+      );
+      vadQuiet.destroy();
+    }
+
+    // --- 48 kHz sample rate (21.33 ms/frame): confirms multi-frame tail stays <= 120 ms ---
+    {
+      const { pushFrame } = installFakeMicAudioContext(48000);
+      const frameMs = (1024 / 48000) * 1000;
+      const agentBleedFrame = makeSpeechFrame(0.012, 1024, 48000);
+      const speechFrame = makeSpeechFrame(0.08, 1024, 48000);
+
+      let agentSpeaking = true;
+      const bargeInBlobs = [];
+      const vad48k = new ContinuousVadEngine({
+        getSilenceMs: () => 2000,
+        getSensitivity: () => 'medium',
+        isAgentSpeaking: () => agentSpeaking,
+        isBargeInEnabled: () => true,
+        onSpeechStart: () => {
+          agentSpeaking = false;
+        },
+        onUtterance: (blob) => bargeInBlobs.push(blob),
+      });
+      await vad48k.start();
+      for (let i = 0; i < 25; i += 1) {
+        pushFrame(agentBleedFrame);
+      }
+      const onsetFramesNeeded = Math.ceil(180 / frameMs); // 9 frames = 192ms
+      const extraSpeechFrames = 3; // total 12 frames = 256ms >= 220ms MIN_UTTERANCE_MS
+      for (let i = 0; i < onsetFramesNeeded; i += 1) {
+        pushFrame(speechFrame);
+      }
+      assert.equal(vad48k.phase, 'speaking');
+      for (let i = 0; i < extraSpeechFrames; i += 1) {
+        pushFrame(speechFrame);
+      }
+      assert.equal(vad48k.flushCurrentUtterance(), true);
+      assert.equal(bargeInBlobs.length, 1);
+
+      const speechMs = (onsetFramesNeeded + extraSpeechFrames) * frameMs;
+      const preRollMs = wavDurationMs16k(bargeInBlobs[0]) - speechMs;
+      assert.ok(
+        preRollMs >= 80 && preRollMs <= 120.5,
+        `expected 48 kHz barge-in pre-roll in [80, 120] ms, got ${preRollMs.toFixed(1)} ms`,
+      );
+      vad48k.destroy();
+    }
+  });
+
+  it('still rejects impulsive single-frame clicks, desk thumps, and high-frequency hiss in both barge-in and quiet-room modes', async () => {
+    const clickFrame = makeImpulsiveClickFrame(0.7, 1024, 16000);
+    const deskThumpFrame = makeToneFrame(0.12, 40, 1024, 16000); // ZCR ≈ 0.005 < 0.015
+    const hissFrame = makeToneFrame(0.12, 4000, 1024, 16000); // ZCR ≈ 0.50 > 0.36
+
+    const computeRms = (arr) => {
+      let s = 0;
+      for (let i = 0; i < arr.length; i += 1) s += arr[i] * arr[i];
+      return Math.sqrt(s / arr.length);
+    };
+
+    assert.equal(
+      isSpeechLikeOnsetFrame(clickFrame, computeRms(clickFrame), 0.018, 16000),
+      false,
+      'single-subframe impulsive click must be rejected by onset classifier',
+    );
+    assert.equal(
+      isSpeechLikeOnsetFrame(deskThumpFrame, computeRms(deskThumpFrame), 0.018, 16000),
+      false,
+      'sub-100 Hz desk thump must be rejected by ZCR floor',
+    );
+    assert.equal(
+      isSpeechLikeOnsetFrame(hissFrame, computeRms(hissFrame), 0.018, 16000),
+      false,
+      'high-frequency hiss must be rejected by ZCR ceiling',
+    );
+
+    // Speech starting halfway through a frame (2 of 4 subframes active) passes with relaxed 2/4 steadiness
+    const halfFrameSpeech = new Float32Array(1024);
+    const tail = makeToneFrame(0.08, 440, 512, 16000);
+    halfFrameSpeech.set(tail, 512);
+    assert.equal(
+      isSpeechLikeOnsetFrame(halfFrameSpeech, computeRms(halfFrameSpeech), 0.018, 16000),
+      true,
+      'speech starting mid-frame (2/4 active subframes) should pass onset classifier',
+    );
+
+    // Feed bursts of clicks/thumps/hiss into ContinuousVadEngine under both barge-in and quiet-room modes
+    for (const agentSpeaking of [true, false]) {
+      const { pushFrame } = installFakeMicAudioContext(16000);
+      let speechStarts = 0;
+      const vad = new ContinuousVadEngine({
+        getSilenceMs: () => 2000,
+        getSensitivity: () => 'high',
+        isAgentSpeaking: () => agentSpeaking,
+        isBargeInEnabled: () => true,
+        onSpeechStart: () => {
+          speechStarts += 1;
+        },
+        onUtterance: () => {},
+      });
+      await vad.start();
+
+      for (let i = 0; i < 8; i += 1) {
+        pushFrame(clickFrame);
+      }
+      for (let i = 0; i < 8; i += 1) {
+        pushFrame(deskThumpFrame);
+      }
+      for (let i = 0; i < 8; i += 1) {
+        pushFrame(hissFrame);
+      }
+      // Single isolated speech-like pop followed by silence must also never trigger
+      pushFrame(makeSpeechFrame(0.09));
+      pushFrame(makeQuietFrame());
+      pushFrame(makeQuietFrame());
+
+      assert.equal(
+        vad.phase,
+        'listening',
+        `impulsive noise must not trigger speaking (agentSpeaking=${agentSpeaking})`,
+      );
+      assert.equal(speechStarts, 0);
+      vad.destroy();
+    }
   });
 
   it('VoxLoopStore persists bargeInEnabled to localStorage and syncs androidBargeInMode with VoxLoopAndroid bridge', () => {

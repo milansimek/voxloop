@@ -128,7 +128,7 @@ describe('VAD sensitivity (very_low)', () => {
       processorCallback({ inputBuffer: { getChannelData: () => samples } });
     };
 
-    // Frame at RMS 0.052: triggers on 'low' (>= 0.040) but must NOT trigger on 'very_low' (< 0.068)
+    // Frame at RMS 0.052: triggers on 'low' (>= 0.034) but must NOT trigger on 'very_low' (< 0.056)
     const moderateFrame = makeSpeechFrame(0.052);
     const directSpeechFrame = makeSpeechFrame(0.09);
 
@@ -183,6 +183,46 @@ describe('VAD sensitivity (very_low)', () => {
     );
     assert.equal(veryLowStarts, 1);
     vadVeryLow.destroy();
+
+    // Verify monotonic separation across all 4 sensitivity presets in a settled quiet room
+    const presets = ['high', 'medium', 'low', 'very_low'];
+    const quietFrame = new Float32Array(1024);
+    const probeCases = [
+      { rms: 0.014, expectedTrigger: ['high'] },
+      { rms: 0.024, expectedTrigger: ['high', 'medium'] },
+      { rms: 0.044, expectedTrigger: ['high', 'medium', 'low'] },
+      { rms: 0.070, expectedTrigger: ['high', 'medium', 'low', 'very_low'] },
+    ];
+
+    for (const { rms, expectedTrigger } of probeCases) {
+      const probeFrame = makeSpeechFrame(rms);
+      const triggered = [];
+      for (const preset of presets) {
+        const vad = new ContinuousVadEngine({
+          getSilenceMs: () => 2000,
+          getSensitivity: () => preset,
+          isAgentSpeaking: () => false,
+          onUtterance: () => {},
+        });
+        await vad.start();
+        // Settle noise floor in a quiet room (~40 frames -> noiseFloor ≈ 0.003)
+        for (let i = 0; i < 40; i += 1) {
+          pushFrame(quietFrame);
+        }
+        for (let i = 0; i < 5; i += 1) {
+          pushFrame(probeFrame);
+        }
+        if (vad.phase === 'speaking') {
+          triggered.push(preset);
+        }
+        vad.destroy();
+      }
+      assert.deepEqual(
+        triggered,
+        expectedTrigger,
+        `RMS ${rms} should trigger presets [${expectedTrigger.join(', ')}], got [${triggered.join(', ')}]`,
+      );
+    }
     } finally {
       Object.defineProperty(globalThis, 'navigator', {
         configurable: true,

@@ -231,6 +231,173 @@ describe('VAD sensitivity (very_low)', () => {
     }
   });
 
+  it('triggers faster per sensitivity preset (high 128ms < medium 160ms < low 192ms < very_low 224ms) while still rejecting impulsive clicks and honoring barge-in onset floor', async () => {
+    const prevNavigator = globalThis.navigator;
+    const prevAudioContext = globalThis.AudioContext;
+
+    const installContext = (sampleRate) => {
+      let processorCallback = null;
+      class FakeAudioContext {
+        constructor() {
+          this.sampleRate = sampleRate;
+          this.state = 'running';
+          this.destination = {};
+        }
+        resume() {
+          return Promise.resolve();
+        }
+        close() {
+          return Promise.resolve();
+        }
+        createMediaStreamSource() {
+          return { connect() {}, disconnect() {} };
+        }
+        createScriptProcessor() {
+          return {
+            connect() {},
+            disconnect() {},
+            set onaudioprocess(fn) {
+              processorCallback = fn;
+            },
+            get onaudioprocess() {
+              return processorCallback;
+            },
+          };
+        }
+        createGain() {
+          return { gain: { value: 0 }, connect() {}, disconnect() {} };
+        }
+      }
+      globalThis.AudioContext = FakeAudioContext;
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+          mediaDevices: {
+            getUserMedia: async () => ({
+              getTracks: () => [{ stop() {} }],
+              getAudioTracks: () => [{ addEventListener() {}, stop() {} }],
+            }),
+          },
+        },
+      });
+      return (samples) => {
+        assert.equal(typeof processorCallback, 'function');
+        processorCallback({ inputBuffer: { getChannelData: () => samples } });
+      };
+    };
+
+    const makeImpulsiveClickFrame = (peak = 0.7, length = 1024, sampleRate = 16000) => {
+      const out = new Float32Array(length);
+      const burstLen = Math.min(96, Math.floor(length / 8));
+      for (let i = 0; i < burstLen; i += 1) {
+        const env = Math.sin((Math.PI * i) / burstLen);
+        out[32 + i] = peak * env * Math.sin((2 * Math.PI * 1400 * i) / sampleRate);
+      }
+      return out;
+    };
+
+    try {
+      // 48 kHz (21.333 ms/frame) distinguishes all 4 per-sensitivity onset thresholds cleanly:
+      // high=128ms (6 frames), medium=160ms (8 frames), low=192ms (9 frames), very_low=224ms (11 frames).
+      const pushFrame48k = installContext(48000);
+      const frameMs48k = (1024 / 48000) * 1000;
+      const speech48k = makeSpeechFrame(0.09, 1024, 48000);
+
+      const measureOnsetFrames = async (preset, { agentSpeaking = false } = {}) => {
+        const vad = new ContinuousVadEngine({
+          getSilenceMs: () => 2000,
+          getSensitivity: () => preset,
+          isAgentSpeaking: () => agentSpeaking,
+          isBargeInEnabled: () => true,
+          onUtterance: () => {},
+        });
+        await vad.start();
+        let frames = 0;
+        while (vad.phase !== 'speaking' && frames < 20) {
+          pushFrame48k(speech48k);
+          frames += 1;
+        }
+        const reachedSpeaking = vad.phase === 'speaking';
+        vad.destroy();
+        assert.equal(reachedSpeaking, true, `${preset} should reach speaking`);
+        return frames;
+      };
+
+      const quietFrames = {
+        high: await measureOnsetFrames('high'),
+        medium: await measureOnsetFrames('medium'),
+        low: await measureOnsetFrames('low'),
+        very_low: await measureOnsetFrames('very_low'),
+      };
+
+      assert.equal(quietFrames.high, Math.ceil(128 / frameMs48k));
+      assert.equal(quietFrames.medium, Math.ceil(160 / frameMs48k));
+      assert.equal(quietFrames.low, Math.ceil(192 / frameMs48k));
+      assert.equal(quietFrames.very_low, Math.ceil(224 / frameMs48k));
+      assert.ok(
+        quietFrames.high < quietFrames.medium &&
+          quietFrames.medium < quietFrames.low &&
+          quietFrames.low < quietFrames.very_low,
+        `expected strictly increasing onset frames across sensitivities, got ${JSON.stringify(quietFrames)}`,
+      );
+
+      // During barge-in, onsetMinMs = Math.max(sensitivity.onsetMinMs, 180):
+      // high & medium step up to 180ms (9 frames), while low (192ms, 9 frames) and very_low (224ms, 11 frames) keep their stricter threshold.
+      const bargeInFrames = {
+        high: await measureOnsetFrames('high', { agentSpeaking: true }),
+        medium: await measureOnsetFrames('medium', { agentSpeaking: true }),
+        low: await measureOnsetFrames('low', { agentSpeaking: true }),
+        very_low: await measureOnsetFrames('very_low', { agentSpeaking: true }),
+      };
+      assert.equal(bargeInFrames.high, Math.ceil(180 / frameMs48k));
+      assert.equal(bargeInFrames.medium, Math.ceil(180 / frameMs48k));
+      assert.equal(bargeInFrames.low, Math.ceil(192 / frameMs48k));
+      assert.equal(bargeInFrames.very_low, Math.ceil(224 / frameMs48k));
+
+      // Impulsive clicks and single-frame pops are still rejected even on the fastest preset ('high', 128ms)
+      const pushFrame16k = installContext(16000);
+      const click16k = makeImpulsiveClickFrame(0.7, 1024, 16000);
+      const quiet16k = new Float32Array(1024);
+      const speech16k = makeSpeechFrame(0.09, 1024, 16000);
+
+      let highStarts = 0;
+      const vadHigh = new ContinuousVadEngine({
+        getSilenceMs: () => 2000,
+        getSensitivity: () => 'high',
+        isAgentSpeaking: () => false,
+        onSpeechStart: () => {
+          highStarts += 1;
+        },
+        onUtterance: () => {},
+      });
+      await vadHigh.start();
+      for (let i = 0; i < 8; i += 1) {
+        pushFrame16k(click16k);
+      }
+      // Single 64ms speech-like pop followed by silence must not trigger 128ms high onset
+      pushFrame16k(speech16k);
+      pushFrame16k(quiet16k);
+      pushFrame16k(quiet16k);
+      assert.equal(vadHigh.phase, 'listening', 'impulsive clicks and single-frame pops must not trigger high sensitivity');
+      assert.equal(highStarts, 0);
+
+      // Two consecutive 64ms speech frames (128ms) trigger high sensitivity immediately
+      pushFrame16k(speech16k);
+      assert.equal(vadHigh.phase, 'listening');
+      pushFrame16k(speech16k);
+      assert.equal(vadHigh.phase, 'speaking');
+      assert.equal(highStarts, 1);
+      vadHigh.destroy();
+    } finally {
+      globalThis.AudioContext = prevAudioContext;
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: prevNavigator,
+      });
+    }
+  });
+
   it('persists and reloads very_low in VoxLoopStore localStorage and rejects invalid values', () => {
     const store = new VoxLoopStore();
     store.updateSettings({ handsFreeSensitivity: 'very_low' });

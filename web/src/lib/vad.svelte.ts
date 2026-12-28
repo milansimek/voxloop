@@ -6,9 +6,8 @@ export type VadPhase = 'off' | 'starting' | 'listening' | 'speaking' | 'gated' |
 const TARGET_SAMPLE_RATE = 16000;
 const NATIVE_ANDROID_MIC_SETTLE_MS = 80;
 const PROCESSOR_BUFFER_SIZE = 1024;
-const PRE_ROLL_MS = 420;
+const PRE_ROLL_MS = 750;
 const BARGE_IN_PRE_ROLL_MS = 120;
-const ONSET_MIN_MS = 256;
 const BARGE_IN_ONSET_MIN_MS = 180;
 const BARGE_IN_THRESHOLD_MULT = 1.15;
 const BARGE_IN_MAX_START_THRESHOLD = 0.18;
@@ -34,13 +33,14 @@ interface SensitivityConfig {
   absFloor: number;
   floorMult: number;
   continueRatio: number;
+  onsetMinMs: number;
 }
 
 const SENSITIVITY_CONFIG: Record<HandsFreeSensitivity, SensitivityConfig> = {
-  very_low: { absFloor: 0.056, floorMult: 4.8, continueRatio: 0.70 },
-  low: { absFloor: 0.034, floorMult: 3.8, continueRatio: 0.65 },
-  medium: { absFloor: 0.018, floorMult: 2.8, continueRatio: 0.60 },
-  high: { absFloor: 0.010, floorMult: 2.1, continueRatio: 0.56 },
+  very_low: { absFloor: 0.056, floorMult: 4.8, continueRatio: 0.70, onsetMinMs: 224 },
+  low: { absFloor: 0.034, floorMult: 3.8, continueRatio: 0.65, onsetMinMs: 192 },
+  medium: { absFloor: 0.018, floorMult: 2.8, continueRatio: 0.60, onsetMinMs: 160 },
+  high: { absFloor: 0.010, floorMult: 2.1, continueRatio: 0.56, onsetMinMs: 128 },
 };
 
 function getAudioContextCtor(): typeof AudioContext | null {
@@ -707,7 +707,9 @@ export class ContinuousVadEngine {
     const startThreshold = bargeInGuard
       ? Math.min(BARGE_IN_MAX_START_THRESHOLD, baseStartThreshold * BARGE_IN_THRESHOLD_MULT)
       : baseStartThreshold;
-    const onsetMinMs = bargeInGuard ? BARGE_IN_ONSET_MIN_MS : ONSET_MIN_MS;
+    const onsetMinMs = bargeInGuard
+      ? Math.max(sensitivity.onsetMinMs, BARGE_IN_ONSET_MIN_MS)
+      : sensitivity.onsetMinMs;
     const keepThreshold = baseStartThreshold * sensitivity.continueRatio;
 
     if (this.phase === 'listening') {
@@ -716,7 +718,7 @@ export class ContinuousVadEngine {
         this.onsetFrames.push(frame);
         this.onsetMs += frameMs;
 
-        if (this.onsetMs >= onsetMinMs) {
+        if (this.onsetMs + 1e-3 >= onsetMinMs) {
           this.phase = 'speaking';
           const keptPreRoll = bargeInGuard
             ? this.slicePreRollTail(BARGE_IN_PRE_ROLL_MS)

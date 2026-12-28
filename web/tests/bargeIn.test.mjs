@@ -593,14 +593,33 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
     vadReset.destroy();
   });
 
-  it('ContinuousVadEngine trims pre-roll to <= 120ms on barge-in while keeping full 420ms pre-roll in quiet-room speech', async () => {
+  it('ContinuousVadEngine trims pre-roll to <= 120ms on barge-in while keeping >= 750ms pre-roll in quiet-room speech (preserving opening short words across a 450ms pause)', async () => {
+    const readWavSamples16k = async (blob) => {
+      const buf = await blob.arrayBuffer();
+      const view = new DataView(buf);
+      const count = Math.max(0, Math.floor((buf.byteLength - 44) / 2));
+      const out = new Float32Array(count);
+      for (let i = 0; i < count; i += 1) {
+        out[i] = view.getInt16(44 + i * 2, true) / 0x8000;
+      }
+      return out;
+    };
+    const windowRms = (samples, startIdx, endIdx) => {
+      let sumSq = 0;
+      const len = Math.max(1, endIdx - startIdx);
+      for (let i = startIdx; i < endIdx; i += 1) {
+        sumSq += samples[i] * samples[i];
+      }
+      return Math.sqrt(sumSq / len);
+    };
+
     // --- 16 kHz sample rate (64 ms/frame) ---
     {
       const { pushFrame } = installFakeMicAudioContext(16000);
       const agentBleedFrame = makeSpeechFrame(0.012); // below startThreshold, accumulates in pre-roll
       const speechFrame = makeSpeechFrame(0.08);
 
-      // 1) Barge-in utterance: 8 bleed pre-roll frames (512ms) + 3 onset frames (192ms) + 2 speech frames (128ms)
+      // 1) Barge-in utterance: 16 bleed pre-roll frames (1024ms) + 3 onset frames (192ms) + 2 speech frames (128ms)
       let agentSpeaking = true;
       const bargeInBlobs = [];
       const vadBargeIn = new ContinuousVadEngine({
@@ -614,7 +633,7 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
         onUtterance: (blob) => bargeInBlobs.push(blob),
       });
       await vadBargeIn.start();
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 16; i += 1) {
         pushFrame(agentBleedFrame);
       }
       for (let i = 0; i < 3; i += 1) {
@@ -634,7 +653,7 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
       );
       vadBargeIn.destroy();
 
-      // 2) Quiet-room utterance: 8 pre-roll frames (512ms) + 4 onset frames (256ms) + 1 speech frame (64ms)
+      // 2) Quiet-room utterance: 16 pre-roll frames (1024ms -> capped to >= 750ms) + 3 onset frames (192ms on medium) + 2 speech frames (128ms)
       const quietBlobs = [];
       const vadQuiet = new ContinuousVadEngine({
         getSilenceMs: () => 2000,
@@ -644,13 +663,14 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
         onUtterance: (blob) => quietBlobs.push(blob),
       });
       await vadQuiet.start();
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 16; i += 1) {
         pushFrame(makeQuietFrame());
       }
-      for (let i = 0; i < 4; i += 1) {
+      for (let i = 0; i < 3; i += 1) {
         pushFrame(speechFrame);
       }
       assert.equal(vadQuiet.phase, 'speaking');
+      pushFrame(speechFrame);
       pushFrame(speechFrame);
       assert.equal(vadQuiet.flushCurrentUtterance(), true);
       assert.equal(quietBlobs.length, 1);
@@ -658,13 +678,72 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
       const quietSpeechMs = 5 * 64; // 320ms
       const quietPreRollMs = wavDurationMs16k(quietBlobs[0]) - quietSpeechMs;
       assert.ok(
-        quietPreRollMs >= 420,
-        `expected quiet-room pre-roll >= 420 ms, got ${quietPreRollMs} ms`,
+        quietPreRollMs >= 750,
+        `expected quiet-room pre-roll >= 750 ms, got ${quietPreRollMs} ms`,
       );
       vadQuiet.destroy();
+
+      // 3) Opening short word (2 frames = 128ms, below medium 160ms onset) + 448ms pause (7 quiet frames)
+      //    followed by rest of sentence (5 speech frames = 320ms): opening word MUST remain in emitted WAV.
+      const openingWordBlobs = [];
+      const vadOpening = new ContinuousVadEngine({
+        getSilenceMs: () => 2000,
+        getSensitivity: () => 'medium',
+        isAgentSpeaking: () => false,
+        isBargeInEnabled: () => true,
+        onUtterance: (blob) => openingWordBlobs.push(blob),
+      });
+      await vadOpening.start();
+      // Background quiet lead-in
+      for (let i = 0; i < 4; i += 1) {
+        pushFrame(makeQuietFrame());
+      }
+      // Short opening name/word (2 frames = 128ms < 160ms medium onset)
+      const openingWordFrame = makeSpeechFrame(0.07);
+      pushFrame(openingWordFrame);
+      pushFrame(openingWordFrame);
+      assert.equal(vadOpening.phase, 'listening', '128ms opening word alone should still be in onset/listening on medium');
+      // ~450ms natural pause after name (7 frames = 448ms)
+      for (let i = 0; i < 7; i += 1) {
+        pushFrame(makeQuietFrame());
+      }
+      assert.equal(vadOpening.phase, 'listening');
+      // Rest of sentence (3 onset frames = 192ms >= 160ms, plus 2 more speech frames)
+      for (let i = 0; i < 5; i += 1) {
+        pushFrame(speechFrame);
+      }
+      assert.equal(vadOpening.phase, 'speaking');
+      assert.equal(vadOpening.flushCurrentUtterance(), true);
+      assert.equal(openingWordBlobs.length, 1);
+
+      const wavSamples = await readWavSamples16k(openingWordBlobs[0]);
+      // Total pre-roll kept is capped to 12 frames (768ms). The 9 frames immediately before the main sentence
+      // are [2 opening-word frames, 7 pause frames], so the opening word starts at (totalFrames - 14) * 1024.
+      const totalFrames = Math.round(wavSamples.length / 1024);
+      assert.ok(totalFrames >= 14, `expected >= 14 frames (opening word + 448ms pause + sentence), got ${totalFrames}`);
+      const openingStartFrame = totalFrames - 14;
+      const openingRms = windowRms(
+        wavSamples,
+        openingStartFrame * 1024,
+        (openingStartFrame + 2) * 1024,
+      );
+      const pauseRms = windowRms(
+        wavSamples,
+        (openingStartFrame + 2) * 1024,
+        (openingStartFrame + 9) * 1024,
+      );
+      const sentenceRms = windowRms(
+        wavSamples,
+        (openingStartFrame + 9) * 1024,
+        totalFrames * 1024,
+      );
+      assert.ok(openingRms > 0.05, `opening word energy should be preserved in WAV pre-roll, got RMS ${openingRms.toFixed(4)}`);
+      assert.ok(pauseRms < 0.005, `448ms pause between opening word and sentence should remain quiet, got RMS ${pauseRms.toFixed(4)}`);
+      assert.ok(sentenceRms > 0.06, `main sentence energy should be present, got RMS ${sentenceRms.toFixed(4)}`);
+      vadOpening.destroy();
     }
 
-    // --- 48 kHz sample rate (21.33 ms/frame): confirms multi-frame tail stays <= 120 ms ---
+    // --- 48 kHz sample rate (21.33 ms/frame): confirms multi-frame tail stays <= 120 ms on barge-in and >= 750 ms in quiet room ---
     {
       const { pushFrame } = installFakeMicAudioContext(48000);
       const frameMs = (1024 / 48000) * 1000;
@@ -684,7 +763,7 @@ describe('Voice Barge-In (AudioQueue, ContinuousVadEngine, VoxLoopStore)', () =>
         onUtterance: (blob) => bargeInBlobs.push(blob),
       });
       await vad48k.start();
-      for (let i = 0; i < 25; i += 1) {
+      for (let i = 0; i < 40; i += 1) {
         pushFrame(agentBleedFrame);
       }
       const onsetFramesNeeded = Math.ceil(180 / frameMs); // 9 frames = 192ms
